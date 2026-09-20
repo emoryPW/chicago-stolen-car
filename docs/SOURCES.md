@@ -1,0 +1,59 @@
+# Source investigation — 2026-09-20
+
+## Chicago Police Find My Car: verified live
+
+Search: https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Search
+Blank results: https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Results?VIN=&LCS_PLT=&LCS_PLT_ST=&YEAR=&MAKE=&RD_NUM=&RECORD_TYPE=&TOP_COLOR=&BOTTOM_COLOR=&submit=Results
+
+The blank search returned **557,352 records** during this investigation, **20 rows per page**. This is a changing operational result count, not a guarantee of complete historical records. Ordinary GET pagination is `&page=2` (1-based). Page 2 also worked using only `?page=2` **without cookies**. The cookie jar stayed empty for Search and Results requests. No special cookie or private database access is needed for these verified requests. Preserve full query filters on every page rather than relying on server state.
+
+HTML is server rendered. Table columns are Record Type, RD Number, Inventory Number, VIN, License Plate, License Plate State, Vehicle Year, Vehicle Make, Top Color, Bottom Color, Tow Date, Tow Block Occurence (source spelling), Pound Location. Useful td class names: `recordType`, `rdnumber`, `inventorynumber`, `vin`, `licenseplatestate`, `vehicleyear`, `vehiclemake`, `towdate`, `towoccurence`. Parse by table headers/known classes, not guessed column positions alone. Some cells lack classes. A `Total Count` badge precedes the table. Pagination is `ul.pagination`, next link is `li.next a`.
+
+- Sorting links expose `sort=TOW_DATE&sortdir=ASC|DESC`, `HDVEHICLE_TYPE_CODE_CD`, `RD_NO`, `INVENTORY_NO`, `LDVIN`, `LDLIC`, `LDLIS`, `LDVYR`, `LDVMA`.
+- `?RECORD_TYPE=TOW&sort=TOW_DATE&sortdir=ASC&page=1` returned **57,593** TOW records; earliest sampled tow dates were **2000-01-06, 2002-08-01, 2003-02-16**. Thus some records are older than three years, but retention/completeness is unverified.
+- Sampled STLVEH rows have **blank Tow Date**. Do not invent event dates or use ingestion dates as incident dates. Preserve undated records and explain exclusion when date filters apply. Official crime data is needed for historical dated thefts.
+- Tow Block Occurence includes street numbers rather than consistently masked blocks. Normalize public output to hundred-block geography. Do not expose precise addresses merely because upstream does.
+- No event date filters were found in the search form. `YEAR` is vehicle model year, NOT event year.
+- No bulk download link was found. At 20 rows/page, observed blank-search snapshot would take about 27,868 requests. A default 2-second delay alone is over 15 hours, plus network time. Do not silently launch this as a quick job or promise a static snapshot from a changing offset-paginated source.
+- Root robots.txt returned HTTP 404, not a disallow policy. This is not blanket authorization for unrestricted scraping. Use modest sequential requests, descriptive user agent, retry/backoff for 429/5xx, halt on 401/403/CAPTCHA, and safe resume/reconciliation. No authentication or access-control bypass.
+- Raw pages and cookie files are retained only in ignored `data/research/` for implementation inspection; never commit them or log their vehicle identifiers.
+
+### Record types officially confirmed by form option values
+
+| Code | Official label |
+|---|---|
+| LSTPLT | Lost Plates |
+| PVTTOW | Private Tow |
+| REPOSS | Repossession |
+| STLPLT | Stolen Plates |
+| STLVEH | Stolen Vehicle |
+| TOW | Tow |
+
+Unknown future codes must be preserved, not dropped. Plate reports are not vehicle thefts. Repossessions are not automatically police or private tow records. A theft record does not establish that the vehicle is still missing today.
+
+## Historical thefts: Chicago Data Portal
+
+Metadata: https://data.cityofchicago.org/api/views/ijzp-q8t2.json
+Dataset: https://data.cityofchicago.org/Public-Safety/Crimes-2001-to-Present/ijzp-q8t2
+API: https://data.cityofchicago.org/resource/ijzp-q8t2.json
+
+Official **Crimes — 2001 to Present** dataset; documented daily refresh, latest seven days excluded, preliminary reported incidents and block-level privacy transformations. Filter `primary_type='MOTOR VEHICLE THEFT'`. The category can include attempts and associated descriptions; surface descriptions, do not claim all are completed thefts or exactly equivalent to CPD STLVEH operational status.
+
+Live aggregate query for date >= 2021-09-20T00:00:00 returned **106,190** records, earliest **2021-09-20T00:00:00.000**, latest **2026-09-11T23:34:00.000**. These numbers are observations, not hard-coded UI data. Five years is feasible in roughly 22 requests at 5,000 records/request. Source fields include id, case_number, date, block, primary_type, description, latitude, longitude, updated_on; case number can support internal cross-source dedup, but is omitted from public API. Coordinates are approximate and can be absent. Preserve both coordinates as null when invalid; never drop entire records because unmapped.
+
+Use stable keyset pagination, transactional checkpoints and idempotent source IDs. Re-running from start reconciles corrections; a checkpoint resumes a interrupted initial load, not a general all-future-changes sync. Maintain source-specific imported counts, loaded date bounds and partial/complete state. City data is Chicago proper, NOT comprehensive coverage of surrounding suburbs.
+
+## Municipal Towed Vehicles feed is NOT a tow-origin archive
+
+Metadata: https://data.cityofchicago.org/api/views/ygr5-vcbg.json
+Dataset: https://data.cityofchicago.org/Transportation/Towed-Vehicles/ygr5-vcbg
+
+Description says towed and impounded by City of Chicago **within the last 90 days**. `Towed to Address` is a city pound destination, not occurrence location. This cannot honestly supply a 3-year tow-origin heatmap. Do not geocode pound addresses onto the event map. Retain as a documented supplementary option rather than silently substituting it for Find My Car.
+
+## Location strategy
+
+Map Find My Car Tow Block Occurence, NOT Pound Location. For historical crime rows use published coordinates. For CPD rows, normalize to hundred-block and match a locally derived block centroid from official crime coordinates; label as approximate `block-centroid`, keep unmatched records `unmapped`. Coordinate availability is a separate coverage metric. No bulk Nominatim calls. A licensed/local street-centerline geocoder can improve coverage later.
+
+## Outstanding limits
+
+Operational retention and completeness are unknown. Offset pagination can shift during long collection; first-seen snapshots cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.

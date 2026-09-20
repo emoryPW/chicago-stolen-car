@@ -1,55 +1,77 @@
 # API contract v1
 
-All endpoints return JSON. Errors: `{ "error": "human-readable message" }` with HTTP 400/500. No vehicle identifiers. Dates are Chicago local calendar strings `YYYY-MM-DD` / timestamps `YYYY-MM-DDTHH:mm:ss` without a fabricated UTC suffix. Missing values null.
+All endpoints return JSON. Errors: `{ "error": "human-readable message" }` with HTTP 400/500; sanitize errors, never echo raw source responses or private identifiers. Use explicit public-field allowlists. No VINs, plates, case/RD numbers, inventory numbers, precise occurrence addresses, pound addresses, cookies or internal matching keys. Missing values are null.
 
-## Common filters
-`types=TOW,PVTTOW,STLVEH` (omitted = all, empty = none); `from=YYYY-MM-DD`; `to=YYYY-MM-DD` (inclusive); `q=` occurrence block substring; `source=` exact source id (omitted = all). Types unknown to the app are allowed if a safe short code. All database values parameterized. Date range inversion/invalid inputs return 400. Counts exclude deduplicated CPD theft records if cross-source matching is supported; otherwise never claim unique incidents and explain possible overlaps.
+Event dates are Chicago local calendar strings `YYYY-MM-DD` / timestamps `YYYY-MM-DDTHH:mm:ss` without a fabricated UTC suffix. Import/observation timestamps (`lastUpdated`, `lastSeenAt`, run timestamps) are actual UTC instants with `Z`. Never substitute an import timestamp for an unknown event date.
+
+## Common filters and counting semantics
+`types=TOW,PVTTOW,STLVEH` (omitted = all, empty = none); `from=YYYY-MM-DD`; `to=YYYY-MM-DD` (inclusive); `q=` normalized occurrence block substring; `source=` exact source id (omitted = all); `view=analytics|records` (default analytics). Types unknown to the app are allowed if a safe short code. All database values parameterized. Invalid inputs, unknown view or inverted date bounds return 400.
+
+- `analytics`: exclude CPD STLVEH rows with a nonempty exact normalized RD/case-number match to any loaded official motor-vehicle-theft report. Normalize case and surrounding whitespace only. Apply this rule globally **before** source/date/type filters; a CPD-only analytics view still excludes matched CPD theft rows even when the corresponding crime row falls outside the filters. Never suppress tow/other types, or infer matches from dates, locations or vehicle attributes.
+- `records`: retain all distinct source rows after within-source idempotent upserts. Provide this explicit source-inspection view in the UI. Cross-source links do not delete records. Recompute links when either source is added or corrected. Several vehicle rows can share one case, so neither view guarantees unique incidents or vehicles.
+- All totals, charts, tables, points and heatmap weights use the same selected view and filters. Unknown dates remain null and are excluded by either date bound. Without date bounds they count toward totals but not monthly buckets; summary exposes `undated`.
+- Summary, events and map responses include `counting: {"view":"analytics","unit":"source_records","suppressed":0}` and `warnings: []`. `suppressed` is the number of raw rows satisfying those same filters that analytics excludes (zero in records view). Warn in both views about residual overlap and record-versus-incident differences; in records view explicitly warn that matched overlap is retained. Include selected-source partial/stale coverage warnings, also when results are empty.
 
 ## GET /api/meta
+Unfiltered metadata; headline total/type counts use analytics. Per-source `count` is stored raw records; `analyticsCount` is that source's contribution after suppression. Counts and loaded bounds describe the actual database, not upstream claims.
 ```
 {
   "total": 0,
   "dateRange": {"from": null, "to": null},
   "lastUpdated": null,
+  "counting": {"view":"analytics","unit":"source_records","suppressed":0},
   "types": [{"code":"STLVEH","label":"Stolen vehicle","description":"...","confidence":"confirmed","count":0}],
-  "sources": [{"id":"chicago-crimes","name":"Chicago crime reports","url":"https://data.cityofchicago.org/...","status":"not_imported","count":0,"lastUpdated":null,"coverage":"..."}],
-  "warnings": ["..."]
+  "sources": [{
+    "id":"chicago-crimes","name":"Chicago crime reports","url":"https://data.cityofchicago.org/...",
+    "status":"not_imported","count":0,"analyticsCount":0,"lastUpdated":null,"lastCompletedAt":null,
+    "loadedDateRange":{"from":null,"to":null},"undated":0,"mapped":0,"unmapped":0,
+    "coverage":"...","freshnessTtlSeconds":null,"staleCount":0,"latestRun":null
+  }],
+  "warnings": []
 }
 ```
-`status` is an informative string (e.g. ready, partial, unavailable, not_imported). Known types appear at zero; preserve extra types found. Meanings/confidence will be finalized from research. Source count/coverage reflect actual database, not upstream claims.
+Known types appear at zero; preserve extra types found. Use verified labels from SOURCES.md. Official crime reports use STLVEH as the UI category, with description/source warnings that this is not equivalent to CPD operational status.
+
+Source `status` enum: `not_imported`, `importing`, `partial`, `ready`, `failed`, `unavailable`. `ready` means the last requested bounded scope finished successfully, not complete historical coverage or current vehicle status. `lastUpdated` means last committed data write, not last successful reconciliation. `lastCompletedAt` remains unchanged on a failed/partial refresh. `staleCount` reflects TTL expiry at request time, independently of run status; historical crime rows have no operational freshness TTL.
+
+When present, `latestRun` is a sanitized object with `id`, `status` (`running|partial|complete|failed|unavailable`), `startedAt`, `finishedAt`, `requestedDateRange`, `pageBudget`, `pagesCommitted`, `rowsSeen`, `reason`. Counts describe run processing, not additional unique events. `reason` uses safe codes such as `budget_reached`, `schema_changed`, `access_denied`, `interrupted`, `request_failed`; never expose raw errors or request URLs containing private filters. Persist full replay parameters/cursors privately. Recover abandoned running runs as interrupted/partial, not permanently importing. Loaded bounds alone do not prove gap-free coverage. For CPD, even a complete traversal must carry an offset-pagination/unknown-retention warning.
 
 ## GET /api/summary (+ common filters)
 ```
 {
-  "total": 0, "mapped": 0, "unmapped": 0,
+  "total": 0, "mapped": 0, "unmapped": 0, "undated": 0,
   "byType": [{"code":"STLVEH","count":0}],
   "monthly": [{"month":"2026-01","count":0}],
-  "dateRange":{"from":null,"to":null}
+  "dateRange":{"from":null,"to":null},
+  "counting":{"view":"analytics","unit":"source_records","suppressed":0},
+  "warnings":[]
 }
 ```
-Monthly counts include all selected records, not just mapped records. Return zero-filled months within selected/observed bounds, bounded to a reasonable supported historical span.
+`mapped + unmapped = total`. Monthly counts include all selected dated records, not just mapped records. Return zero-filled months within selected/observed bounds, capped to the supported dataset span (2001 through the current Chicago calendar date). When no dated records or date bounds supply a range, return an empty monthly array. Undated records are counted separately, never assigned a synthetic month.
 
 ## GET /api/events (+ common filters)
-`limit` default 25, max 100; `offset` default 0. Returns `{ "total":0, "limit":25, "offset":0, "events": [] }`. Sort occurredAt descending then id.
+`limit` default 25, max 100; `offset` default 0. Nonnegative integers required. Returns `{ "total":0, "limit":25, "offset":0, "events": [], "counting":{"view":"analytics","unit":"source_records","suppressed":0}, "warnings":[] }`. Sort occurredAt descending, nulls last, then id ascending. Pagination is deterministic for unchanged data, not a snapshot across concurrent writes.
 
 Event:
 ```
-{"id":"source:stable-id","recordType":"STLVEH","occurredAt":"2026-01-01T12:00:00","block":"001XX W EXAMPLE ST","latitude":null,"longitude":null,"locationMethod":"unmapped","source":"chicago-crimes","description":"MOTOR VEHICLE THEFT","make":null,"year":null}
+{"id":"opaque-public-id","recordType":"STLVEH","occurredAt":"2026-01-01T12:00:00","block":"001XX W EXAMPLE ST","latitude":null,"longitude":null,"locationMethod":"unmapped","source":"chicago-crimes","description":"MOTOR VEHICLE THEFT","make":null,"year":null,"lastSeenAt":null,"freshness":"not_applicable","overlap":"none"}
 ```
-`locationMethod`: source / block-centroid / unmapped; approximate geography explicitly labeled. Unknown dates stay null; date filters exclude undated records.
+Public IDs must not encode private identifiers; use a persistent opaque ID where source identity includes sensitive fields. `year` is vehicle model year, never event year. `block` is normalized hundred-block occurrence text or null; never expose precise CPD numbers or pound/storage locations. Search uses this same normalized text. `locationMethod`: source / block-centroid / unmapped. `source` coordinates are permitted only for verified official block-level crime geography; CPD maps only to a local block centroid. Invalid/ambiguous locations have both coordinates null. Approximate geography must be labeled.
+
+`overlap`: `matched_crime_case|none`; matched CPD rows are visible only in records view, without exposing matching identifiers. `none` means no known match, not proof of uniqueness. `freshness`: `recent_observation|stale|unknown|not_applicable`. CPD uses last-seen time and a configured, documented TTL evaluated on every read; missing observation evidence is unknown, expired evidence is stale. Historical crime rows use not_applicable. Even recent_observation does not mean currently missing/held. Retained stale observations remain historical records with clear labels, never a current inventory. Partial runs cannot establish that unseen rows disappeared.
 
 ## GET /api/map (+ common filters)
-`mode=points|heatmap` (default points). Points limit fixed at 3000; response includes `truncated` and full matched mapped total. Grid aggregation uses every matching mapped row, not the first 3000. `cell` numeric optional .002 to .05 degrees, default .005.
+`mode=points|heatmap` (default points). Points limit fixed at 3000; response includes `truncated` and full matched mapped total. Grid aggregation uses every matching mapped row, not the first 3000. `cell` numeric optional .002 to .05 degrees, default .005; invalid values return 400.
 ```
-{"mode":"points","total":0,"truncated":false,"points":[{"id":"...","latitude":41.88,"longitude":-87.63,"recordType":"STLVEH","block":"...","occurredAt":"...","source":"chicago-crimes","locationMethod":"source"}],"cells":[]}
+{"mode":"points","total":1,"truncated":false,"points":[{"id":"opaque-public-id","latitude":41.88,"longitude":-87.63,"recordType":"STLVEH","block":"001XX W EXAMPLE ST","occurredAt":null,"source":"chicago-crimes","locationMethod":"source","freshness":"not_applicable","overlap":"none"}],"cells":[],"counting":{"view":"analytics","unit":"source_records","suppressed":0},"warnings":[]}
 ```
 ```
-{"mode":"heatmap","total":0,"truncated":false,"points":[],"cells":[{"latitude":41.88,"longitude":-87.63,"count":25}],"cellSize":0.005}
+{"mode":"heatmap","total":0,"truncated":false,"points":[],"cells":[],"cellSize":0.005,"counting":{"view":"analytics","unit":"source_records","suppressed":0},"warnings":[]}
 ```
-Heatmap cells use a sequential single-hue ramp and explain counts are not population/parking-adjusted rates. No claim of precise addresses.
+Each cell is `{ "latitude":41.88, "longitude":-87.63, "count":25 }`; cell counts sum to mapped total. Points use the same ordering as events. Heatmap cells use a sequential single-hue ramp and explain counts are not population/parking-adjusted rates or current vehicle locations. No claim of precise addresses. Per-response queries should share one database read snapshot so totals and returned rows/cells agree during ingestion.
 
 ## GET /api/health
-`{"ok":true}` after successful database query.
+`{"ok":true}` after successful database query. Database health does not imply imports are complete or fresh; use meta for coverage.
 
 ## Runtime
 Vite dev port 5173 proxies /api to Express port 3001. `npm run dev` starts both. `npm run build` typechecks and builds UI. `npm start` starts API serving dist/. `DATABASE_PATH` defaults to data/vehicles.sqlite; init creates schema on empty DB. `PORT` defaults 3001; bind localhost by default with configurable HOST for deployment.
