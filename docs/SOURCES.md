@@ -29,7 +29,7 @@ HTML is server rendered. Table columns are Record Type, RD Number, Inventory Num
 | STLVEH | Stolen Vehicle |
 | TOW | Tow |
 
-Unknown future codes must be preserved, not dropped. Plate reports are not vehicle thefts. Repossessions are not automatically police or private tow records. A theft record does not establish that the vehicle is still missing today.
+A direct request to `Results?page=27868` returned the final 12 rows with no Next link, verifying that the observed endpoint exposes deep pagination, not only the first few pages. Those rows contained **CTYTAG** and **SIRVEH**, neither offered in the six-option Search dropdown; their meanings remain unconfirmed. These and future codes must be preserved, not dropped or assigned invented definitions. Plate reports are not vehicle thefts. Repossessions are not automatically police or private tow records. A theft record does not establish that the vehicle is still missing today.
 
 ## Historical thefts: Chicago Data Portal
 
@@ -40,6 +40,8 @@ API: https://data.cityofchicago.org/resource/ijzp-q8t2.json
 Official **Crimes — 2001 to Present** dataset; documented daily refresh, latest seven days excluded, preliminary reported incidents and block-level privacy transformations. Filter `primary_type='MOTOR VEHICLE THEFT'`. The category can include attempts and associated descriptions; surface descriptions, do not claim all are completed thefts or exactly equivalent to CPD STLVEH operational status.
 
 Live aggregate query for date >= 2021-09-20T00:00:00 returned **106,190** records, earliest **2021-09-20T00:00:00.000**, latest **2026-09-11T23:34:00.000**. These numbers are observations, not hard-coded UI data. Five years is feasible in roughly 22 requests at 5,000 records/request. Source fields include id, case_number, date, block, primary_type, description, latitude, longitude, updated_on; case number can support internal cross-source dedup, but is omitted from public API. Coordinates are approximate and can be absent. Preserve both coordinates as null when invalid; never drop entire records because unmapped.
+
+A second aggregate over **all available MOTOR VEHICLE THEFT records** returned **447,609** reports spanning **2001-01-01T00:01:00.000 through 2026-09-11T23:34:00.000**. Full available theft history may therefore be practical at roughly 90 pages of 5,000 records, unlike the 27,868-request CPD search. After validating the five-year importer, consider extending it to 2001 rather than stopping at the minimum.
 
 Use stable keyset pagination, transactional checkpoints and idempotent source IDs. Re-running from start reconciles corrections; a checkpoint resumes a interrupted initial load, not a general all-future-changes sync. Maintain source-specific imported counts, loaded date bounds and partial/complete state. City data is Chicago proper, NOT comprehensive coverage of surrounding suburbs.
 

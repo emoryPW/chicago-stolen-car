@@ -1,0 +1,390 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { all, get, num, str } from './db';
+import { CPD_SOURCE_ID, CRIME_SOURCE_ID } from './catalog';
+import { likePattern, MAP_POINT_LIMIT, type Filters, type Paging, type View } from './validate';
+
+/**
+ * Default analytics suppression, expressed once and reused by every endpoint so totals,
+ * tables, maps and monthly buckets cannot drift apart.
+ *
+ * Only Find My Car STLVEH rows whose nonempty normalized case key exactly matches a loaded
+ * official motor-vehicle-theft report are suppressed. Tows, other types and other sources are
+ * never suppressed, and nothing is inferred from dates, locations or vehicle attributes.
+ * Because it is evaluated live, adding or correcting either side relinks automatically.
+ */
+const SUPPRESSED_SQL = `(
+  e.source_id = '${CPD_SOURCE_ID}' AND e.record_type = 'STLVEH' AND EXISTS (
+    SELECT 1
+      FROM event_case_keys ck
+      JOIN event_case_keys mk ON mk.case_key = ck.case_key
+      JOIN events ce ON ce.id = mk.event_id AND ce.source_id = '${CRIME_SOURCE_ID}'
+     WHERE ck.event_id = e.id AND ck.case_key <> ''
+  )
+)`;
+
+export interface WhereClause {
+  sql: string;
+  params: unknown[];
+}
+
+/**
+ * Suppression is applied before the user filters: a CPD-only analytics view still excludes
+ * matched theft rows even when the matching crime row falls outside the selected filters.
+ */
+export function buildWhere(filters: Filters, view: View): WhereClause {
+  const parts: string[] = ['1 = 1'];
+  const params: unknown[] = [];
+
+  if (view === 'analytics') {
+    parts.push(`NOT ${SUPPRESSED_SQL}`);
+  }
+
+  if (filters.types !== null) {
+    if (filters.types.length === 0) {
+      parts.push('1 = 0');
+    } else {
+      parts.push(`e.record_type IN (${filters.types.map(() => '?').join(', ')})`);
+      params.push(...filters.types);
+    }
+  }
+
+  if (filters.from) {
+    parts.push('e.occurred_date IS NOT NULL AND e.occurred_date >= ?');
+    params.push(filters.from);
+  }
+  if (filters.to) {
+    parts.push('e.occurred_date IS NOT NULL AND e.occurred_date <= ?');
+    params.push(filters.to);
+  }
+  if (filters.q) {
+    parts.push("e.block IS NOT NULL AND UPPER(e.block) LIKE ? ESCAPE '\\'");
+    params.push(likePattern(filters.q));
+  }
+  if (filters.source) {
+    parts.push('e.source_id = ?');
+    params.push(filters.source);
+  }
+
+  return { sql: parts.join(' AND '), params };
+}
+
+export interface CountingBlock {
+  view: View;
+  unit: 'source_records';
+  suppressed: number;
+}
+
+/** Rows that satisfy the same filters but are excluded by analytics suppression. */
+export function countSuppressed(db: DatabaseSync, filters: Filters, view: View): number {
+  if (view === 'records') return 0;
+  const raw = buildWhere(filters, 'records');
+  const row = get(
+    db,
+    `SELECT COUNT(*) AS c FROM events e WHERE ${raw.sql} AND ${SUPPRESSED_SQL}`,
+    raw.params,
+  );
+  return num(row?.c);
+}
+
+export function counting(db: DatabaseSync, filters: Filters, view: View): CountingBlock {
+  return { view, unit: 'source_records', suppressed: countSuppressed(db, filters, view) };
+}
+
+export interface Totals {
+  total: number;
+  mapped: number;
+  unmapped: number;
+  undated: number;
+}
+
+export function totals(db: DatabaseSync, where: WhereClause): Totals {
+  const row = get(
+    db,
+    `SELECT COUNT(*) AS total,
+            SUM(CASE WHEN e.latitude IS NOT NULL AND e.longitude IS NOT NULL THEN 1 ELSE 0 END) AS mapped,
+            SUM(CASE WHEN e.occurred_date IS NULL THEN 1 ELSE 0 END) AS undated
+       FROM events e
+      WHERE ${where.sql}`,
+    where.params,
+  );
+  const total = num(row?.total);
+  const mapped = num(row?.mapped);
+  return { total, mapped, unmapped: total - mapped, undated: num(row?.undated) };
+}
+
+export function byType(db: DatabaseSync, where: WhereClause, selected: string[] | null) {
+  const rows = all(
+    db,
+    `SELECT e.record_type AS code, COUNT(*) AS count
+       FROM events e
+      WHERE ${where.sql}
+      GROUP BY e.record_type`,
+    where.params,
+  );
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(String(row.code), num(row.count));
+  // Explicitly selected types stay visible at zero so the UI can reflect the selection.
+  if (selected) for (const code of selected) if (!counts.has(code)) counts.set(code, 0);
+  return Array.from(counts.entries())
+    .map(([code, count]) => ({ code, count }))
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+}
+
+export function dateBounds(db: DatabaseSync, where: WhereClause): { from: string | null; to: string | null } {
+  const row = get(
+    db,
+    `SELECT MIN(e.occurred_date) AS lo, MAX(e.occurred_date) AS hi
+       FROM events e
+      WHERE ${where.sql} AND e.occurred_date IS NOT NULL`,
+    where.params,
+  );
+  return { from: str(row?.lo), to: str(row?.hi) };
+}
+
+/** Current Chicago calendar date; monthly buckets never run past it. */
+export function chicagoToday(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Chicago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
+function nextMonth(month: string): string {
+  const year = Number(month.slice(0, 4));
+  const value = Number(month.slice(5, 7));
+  return value === 12
+    ? `${year + 1}-01`
+    : `${year}-${String(value + 1).padStart(2, '0')}`;
+}
+
+export interface MonthlyBucket {
+  month: string;
+  count: number;
+}
+
+/**
+ * Zero-filled monthly buckets across the selected or observed bounds, capped to the supported
+ * dataset span (2001 through the current Chicago month). Undated records are never given a
+ * synthetic month; they are reported separately as `undated`.
+ */
+export function monthly(
+  db: DatabaseSync,
+  where: WhereClause,
+  filters: Filters,
+  now: Date = new Date(),
+): MonthlyBucket[] {
+  const observed = dateBounds(db, where);
+  const startDate = filters.from ?? observed.from;
+  const endDate = filters.to ?? observed.to;
+  if (!startDate || !endDate) return [];
+
+  const supportedEnd = chicagoToday(now).slice(0, 7);
+  let month = startDate.slice(0, 7);
+  const end = endDate.slice(0, 7);
+  if (month < '2001-01') month = '2001-01';
+  const last = end > supportedEnd ? supportedEnd : end;
+  if (month > last) return [];
+
+  const rows = all(
+    db,
+    `SELECT substr(e.occurred_date, 1, 7) AS month, COUNT(*) AS count
+       FROM events e
+      WHERE ${where.sql} AND e.occurred_date IS NOT NULL
+      GROUP BY month`,
+    where.params,
+  );
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(String(row.month), num(row.count));
+
+  const buckets: MonthlyBucket[] = [];
+  while (month <= last) {
+    buckets.push({ month, count: counts.get(month) ?? 0 });
+    month = nextMonth(month);
+  }
+  return buckets;
+}
+
+/** Public field allowlist. No VIN, plate, RD/case, inventory number or precise address. */
+const EVENT_COLUMNS = `e.public_id        AS publicId,
+       e.record_type      AS recordType,
+       e.occurred_at      AS occurredAt,
+       e.block            AS block,
+       e.latitude         AS latitude,
+       e.longitude        AS longitude,
+       e.location_method  AS locationMethod,
+       e.source_id        AS source,
+       e.description      AS description,
+       e.vehicle_make     AS make,
+       e.vehicle_year     AS year,
+       e.last_seen_at     AS lastSeenAt,
+       ${SUPPRESSED_SQL}  AS matchedCase`;
+
+const EVENT_ORDER = 'ORDER BY (e.occurred_at IS NULL) ASC, e.occurred_at DESC, e.id ASC';
+
+export interface SerializeContext {
+  /** source id -> observation TTL in seconds (null = freshness not applicable). */
+  ttlBySource: Map<string, number | null>;
+  nowMs: number;
+}
+
+export type Freshness = 'recent_observation' | 'stale' | 'unknown' | 'not_applicable';
+
+export function freshnessFor(
+  sourceId: string,
+  lastSeenAt: string | null,
+  ctx: SerializeContext,
+): Freshness {
+  const ttl = ctx.ttlBySource.get(sourceId) ?? null;
+  if (ttl === null) return 'not_applicable';
+  if (!lastSeenAt) return 'unknown';
+  const seen = Date.parse(lastSeenAt.endsWith('Z') ? lastSeenAt : `${lastSeenAt}Z`);
+  if (!Number.isFinite(seen)) return 'unknown';
+  // Evaluated on every read, so observations expire without any collector run.
+  return ctx.nowMs - seen <= ttl * 1000 ? 'recent_observation' : 'stale';
+}
+
+function utc(value: string | null): string | null {
+  if (!value) return null;
+  return value.endsWith('Z') ? value : `${value}Z`;
+}
+
+export interface PublicEvent {
+  id: string;
+  recordType: string;
+  occurredAt: string | null;
+  block: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  locationMethod: string;
+  source: string;
+  description: string | null;
+  make: string | null;
+  year: number | null;
+  lastSeenAt: string | null;
+  freshness: Freshness;
+  overlap: 'matched_crime_case' | 'none';
+}
+
+function toPublicEvent(row: Record<string, unknown>, ctx: SerializeContext): PublicEvent {
+  const source = String(row.source);
+  const lastSeenAt = utc(str(row.lastSeenAt));
+  const latitude = row.latitude === null || row.latitude === undefined ? null : Number(row.latitude);
+  const longitude = row.longitude === null || row.longitude === undefined ? null : Number(row.longitude);
+  const mapped = latitude !== null && longitude !== null;
+  return {
+    id: String(row.publicId),
+    recordType: String(row.recordType),
+    occurredAt: str(row.occurredAt),
+    block: str(row.block),
+    latitude: mapped ? latitude : null,
+    longitude: mapped ? longitude : null,
+    locationMethod: mapped ? String(row.locationMethod) : 'unmapped',
+    source,
+    description: str(row.description),
+    make: str(row.make),
+    year: row.year === null || row.year === undefined ? null : num(row.year),
+    lastSeenAt,
+    freshness: freshnessFor(source, lastSeenAt, ctx),
+    overlap: num(row.matchedCase) === 1 ? 'matched_crime_case' : 'none',
+  };
+}
+
+export function listEvents(
+  db: DatabaseSync,
+  where: WhereClause,
+  paging: Paging,
+  ctx: SerializeContext,
+): PublicEvent[] {
+  if (paging.limit === 0) return [];
+  const rows = all(
+    db,
+    `SELECT ${EVENT_COLUMNS} FROM events e WHERE ${where.sql} ${EVENT_ORDER} LIMIT ? OFFSET ?`,
+    [...where.params, paging.limit, paging.offset],
+  );
+  return rows.map((row) => toPublicEvent(row, ctx));
+}
+
+export interface MapPoint {
+  id: string;
+  latitude: number;
+  longitude: number;
+  recordType: string;
+  block: string | null;
+  occurredAt: string | null;
+  source: string;
+  locationMethod: string;
+  freshness: Freshness;
+  overlap: 'matched_crime_case' | 'none';
+}
+
+const MAPPED_SQL = 'e.latitude IS NOT NULL AND e.longitude IS NOT NULL';
+
+export function countMapped(db: DatabaseSync, where: WhereClause): number {
+  const row = get(
+    db,
+    `SELECT COUNT(*) AS c FROM events e WHERE ${where.sql} AND ${MAPPED_SQL}`,
+    where.params,
+  );
+  return num(row?.c);
+}
+
+export function listMapPoints(
+  db: DatabaseSync,
+  where: WhereClause,
+  ctx: SerializeContext,
+): MapPoint[] {
+  const rows = all(
+    db,
+    `SELECT ${EVENT_COLUMNS} FROM events e WHERE ${where.sql} AND ${MAPPED_SQL} ${EVENT_ORDER} LIMIT ?`,
+    [...where.params, MAP_POINT_LIMIT],
+  );
+  return rows.map((row) => {
+    const event = toPublicEvent(row, ctx);
+    return {
+      id: event.id,
+      latitude: event.latitude as number,
+      longitude: event.longitude as number,
+      recordType: event.recordType,
+      block: event.block,
+      occurredAt: event.occurredAt,
+      source: event.source,
+      locationMethod: event.locationMethod,
+      freshness: event.freshness,
+      overlap: event.overlap,
+    };
+  });
+}
+
+export interface MapCell {
+  latitude: number;
+  longitude: number;
+  count: number;
+}
+
+/**
+ * Grid aggregation over every matching mapped row, not just the first 3000 points.
+ * FLOOR() is emulated so the query works on SQLite builds without math functions.
+ */
+function floorDiv(column: string): string {
+  return `(CAST(${column} / ? AS INTEGER) - CASE WHEN ${column} < 0 AND ${column} / ? <> CAST(${column} / ? AS INTEGER) THEN 1 ELSE 0 END)`;
+}
+
+export function listMapCells(db: DatabaseSync, where: WhereClause, cell: number): MapCell[] {
+  const rows = all(
+    db,
+    `SELECT ${floorDiv('e.latitude')} AS gy, ${floorDiv('e.longitude')} AS gx, COUNT(*) AS count
+       FROM events e
+      WHERE ${where.sql} AND ${MAPPED_SQL}
+      GROUP BY gy, gx
+      ORDER BY count DESC, gy ASC, gx ASC`,
+    [cell, cell, cell, cell, cell, cell, ...where.params],
+  );
+  const round = (value: number) => Number(value.toFixed(6));
+  return rows.map((row) => ({
+    latitude: round((num(row.gy) + 0.5) * cell),
+    longitude: round((num(row.gx) + 0.5) * cell),
+    count: num(row.count),
+  }));
+}

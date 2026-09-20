@@ -19,3 +19,31 @@
 - Preserved the coordinator's concurrent foundation-ledger update after the first append was rejected for a changed file.
 - Restart: `cd /Users/qaxlaptop567423/Documents/chicago_stolen_car && git status --short --branch`; then `git diff -- docs/PLAN.md docs/API.md docs/PROGRESS.md` and `cat docs/PLANNING-REVIEW.md` (new review file may be untracked).
 - Next: coordinator reviews the live changes, then starts milestone 2 shared schema, run ledger and synthetic ingestion/privacy/replay tests using the reviewed contract. Use bounded historical ingestion first; do not launch a full CPD crawl. Commit/push after the completed milestone under the existing authorization.
+
+## 2026-09-20 — steps 2–3: implementation in progress
+- Pushed reviewed plan/contract/research as 7552016.
+- Exact `gpt-6-astra --effort high` planning review completed successfully. Exact `claude-opus-5 --effort high` is generating frontend and backend in separate file-owned processes.
+- Permission boundary: executable child agents with acceptEdits/Bash approvals were denied; replaced with safer Read/Write/Edit-only generation. No approval-disabling mode or Bash tools in coding children. Coordinator performs dependency installation, code review, tests and live collection through normal tool permissions.
+- Frontend owns src/, package files and Vite/TypeScript configuration; backend owns server/, shared/, ingestion/, tests/. Results and prompts live locally under ignored data/research/. Source-code generation is in progress, not yet verified.
+- Confirmed deepest observed CPD page 27,868 returns 12 records with CTYTAG/SIRVEH codes absent from dropdown. Definitions unconfirmed; preserve codes. Updated SOURCES.md.
+- Chart palettes validated in light and dark modes; light green has a contrast warning requiring labels/table alternative. UI must satisfy that requirement.
+- Next exact actions once generators finish: read their docs/*-STEPS.md and package.json; run Python tests and npm test/build; repair any failures using exact Opus 5; run the historical collector then a bounded CPD sample; validate real API/browser; push separate data/UI/final milestones. Do not treat pending generated code as tested.
+
+## 2026-09-20 — early integration checks (completed, generators still running)
+- Applied shared/schema.sql twice to in-memory SQLite: idempotent, two registered sources, no foreign-key violations.
+- Reviewed package scripts and installed dependencies. npm audit found GHSA-82fw-gwwq-j7x9 in Vitest 3; upgraded to compatible vitest ^4.1.11. `npm audit` now reports zero vulnerabilities.
+- Verified Playwright can launch installed Google Chrome headlessly (channel `chrome`); no browser binary download needed.
+- Started `npm start` on http://127.0.0.1:3001 with an empty default database. Live smoke checks passed: health/meta/summary/events/heatmap, types= empty selection, invalid 2026-02-30 and limit=101 both HTTP400. Both sources report not_imported. No fabricated rows.
+- Live official archive aggregate confirms 447,609 motor-vehicle-theft reports since 2001; full available theft history is a feasible extension after validating import behavior.
+- Review queue is in ignored data/research/integration-notes.md: config injected-env issue and test discovery must be checked after generation. Backend/frontend generation was still in progress at this checkpoint.
+
+## 2026-09-20 — data-layer baseline and first real build
+- Both file-only generators completed successfully; result metadata confirms exact claude-opus-5 and zero tool-permission denials. Their detailed file logs are docs/BACKEND-STEPS.md and docs/FRONTEND-STEPS.md.
+- `npm run typecheck` and `npm run build` passed. Initial `npm test` passed 77 frontend helper tests; backend tests were incorrectly omitted by config and are being enabled, so this is NOT the full suite. Complete initial Python suite: 93 tests passed.
+- Live CPD parser verified against all four archived actual HTML page structures, including the final deep page. No raw source fixtures committed.
+- Five-year official theft import succeeded: 106,190 rows in 22 requests, 2021-09-20 through 2026-09-11.
+- Extended to all available official theft history: 447,609 stored rows in 90 requests, 2001-01-01 through 2026-09-11; 443,960 currently have source coordinates. Command: `python3 -u -m ingestion crimes --since 2001-01-01 --until 2026-09-20 --max-pages 100 --refresh`. Local database remains ignored.
+- First bounded CPD TOW import failed on a 30-second socket timeout. Python3.9 socket.timeout was not caught; zero CPD rows committed. This is being repaired before retry, not treated as successful ingestion.
+- Browser pass against actual app/data: desktop renders with no JS errors or horizontal overflow; mobile found chart SVG overflowing 390px viewport. Heatmap integration review found center-versus-corner mismatch. Repairs in progress on exact Opus5 file-only processes.
+- Additional verified fixes queued: injected env and integer validation; conservative case whitespace; official single-X masked blocks (e.g. 0000X) being lost; cross-block address-range ambiguity; latest failed-run resume; concurrent collector locking; advancing-keyset guard; invalidated geocodes; safe reason-code projection; test discovery. Exact findings retained in local integration notes, with source/line evidence.
+- Next: finish focused fixes, rerun ALL tests/build, refresh historical rows for corrected single-X normalization, retry CPD with bounded higher timeout, geocode, inspect populated API and desktop/mobile behavior, then push validated UI/final milestones.

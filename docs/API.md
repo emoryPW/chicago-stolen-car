@@ -68,7 +68,7 @@ Public IDs must not encode private identifiers; use a persistent opaque ID where
 ```
 {"mode":"heatmap","total":0,"truncated":false,"points":[],"cells":[],"cellSize":0.005,"counting":{"view":"analytics","unit":"source_records","suppressed":0},"warnings":[]}
 ```
-Each cell is `{ "latitude":41.88, "longitude":-87.63, "count":25 }`; cell counts sum to mapped total. Points use the same ordering as events. Heatmap cells use a sequential single-hue ramp and explain counts are not population/parking-adjusted rates or current vehicle locations. No claim of precise addresses. Per-response queries should share one database read snapshot so totals and returned rows/cells agree during ingestion.
+Each cell is `{ "latitude":41.88, "longitude":-87.63, "count":25 }`; coordinates denote the **cell center**, not its south-west anchor. Render bounds at center ± cellSize/2 in both dimensions. Cell counts sum to mapped total. Points use the same ordering as events. Heatmap cells use a sequential single-hue ramp and explain counts are not population/parking-adjusted rates or current vehicle locations. No claim of precise addresses. Per-response queries should share one database read snapshot so totals and returned rows/cells agree during ingestion.
 
 ## GET /api/health
 `{"ok":true}` after successful database query. Database health does not imply imports are complete or fresh; use meta for coverage.
