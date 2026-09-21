@@ -231,3 +231,21 @@ Python **263 tests pass**; frontend/API **143 tests pass**; `npm run build` pass
 ### Next exact action
 
 Let the crawl finish (~41 h), then geocode the new rows and verify actual loaded date bounds against the advertised count before publishing any completeness claim.
+
+### Revised traversal estimate and unattended-run hardening (2026-09-21 17:20Z)
+
+Measured against the live run rather than a probe: **6.0 s per page**, so the full 27,881-page traversal needs about **46 hours**, not the 41 estimated from the 1.5-second-delay probe. Progress is checked read-only:
+
+```bash
+python3 -B -c "import json,sqlite3;c=sqlite3.connect('file:data/vehicles.sqlite?mode=ro',uri=True);print(json.loads(c.execute(\"SELECT cursor FROM import_runs WHERE source_id='cpd-find-my-car' ORDER BY started_at DESC LIMIT 1\").fetchone()[0]))"
+```
+
+Three changes to `data/research/crawl_driver.py` (ignored) so a multi-day run survives being left alone:
+
+- An unparseable page is retried four times at five-minute intervals before being treated as a schema change. Page 85 halted the run and then parsed normally minutes later, so one occurrence is an upstream hiccup, not a contract change. The checkpoint still never advances past a page that was not parsed.
+- Transient failures now tolerate twelve consecutive attempts with backoff capped at ten minutes, roughly ninety minutes of unreachable network, instead of five attempts over ten minutes. A sleeping machine suspends the process rather than burning attempts, so the real cost of a closed lid is one failed in-flight request on wake.
+- A block-centroid geocode pass runs after every successful chunk. Without it the map stayed empty while counts climbed: only 78 of 2,319 collected rows had coordinates. After one pass, **87.5%** were mapped. The pass is local SQL over the existing centroid table, about a second, and idempotent.
+
+The run is launched under `caffeinate -is` so the machine does not idle-sleep mid-traversal. It does not survive a reboot; relaunch with the command recorded above.
+
+**Power note:** at the time of writing the machine was on battery with about 14 hours remaining against a 46-hour job. A run this long needs mains power.
