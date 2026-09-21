@@ -65,4 +65,25 @@
 - Final build and all292tests pass (142Vitest +150Python), npm auditclean. Browser checks repeated against built production UI on port3001 after all CSS fixes: no horizontal or blank vertical overflow at390px, no header overlap, controls/themes/filters/chart remount/map modes work, no JS errors. Desktop/mobile screenshots visually inspected.
 - Added README with actual setup/import/resume/long-crawl commands, data privacy/coverage limits, and verification counts. Added Node24/Python3.12 GitHub Actions workflow. Full verification evidence is in docs/VALIDATION.md.
 - Runtime remains local at http://127.0.0.1:3001. Source database is data/vehicles.sqlite and is intentionally ignored; fresh clones have no data until ingestion. No scheduler or cloud deployment was created.
-- Publishing UI/CI/docs milestone next; GitHub CI and final branch/commit state are recorded in the next entry.
+- UI/CI/docs milestone pushed as213dcfe. GitHub CI and final release state follow.
+
+## 2026-09-21 — delivery and resume checkpoint
+- GitHub Actions passed on Node24/Python3.12 for213dcfe: https://github.com/emoryPW/chicago-stolen-car/actions/runs/35563354552 (npm ci,142frontend/APItests,build,150Python tests).
+- All requested first-release website features are implemented and locally verified. No known failing tests/build/browser checks remain. This does NOT mean complete tow history: CPD remains174normalizedsample rows with missing dates and unverified retention; historical theft data contains447609reports since2001.
+- Final documentation checkpoint is committed after213dcfe; the validated release is fast-forwarded to main without rewriting history, and build/initial-platform is retained. Use `git log -6 --oneline` for exact milestone hashes.
+- Repository: https://github.com/emoryPW/chicago-stolen-car (private). Actual application: http://127.0.0.1:3001 while `npm start` is running. Only one server is required for the built UI/API.
+- Optional read-only preview: artifacts/vehicle-atlas-preview.html with artifacts/dashboard.png (both local/ignored). Hosted Artifact publication was refused because this session uses ANTHROPIC_AUTH_TOKEN rather than a claude.ai login; no hosted preview URL was created. Do not retry until authentication is deliberately changed by the user.
+- Durable handoff files: CLAUDE.md, docs/PLAN.md, docs/SOURCES.md, docs/API.md, docs/BACKEND-STEPS.md, docs/FRONTEND-STEPS.md, docs/VALIDATION.md and this ledger. The model-result logs and screenshots are local under ignored data/research/.
+
+### Exact restart checklist
+1. Read the handoff files and run `git status --short --branch`; do not overwrite unrelated user changes.
+2. `npm ci && npm run build && npm start` serves port3001. Do not start a second server on the same port; inspect the listener first.
+3. `python3 -m ingestion status` reports actual local data and run checkpoints. A fresh clone needs imports because the database is intentionally not committed.
+4. Verify with `npm test`, `python3 -m unittest discover -s tests -p 'test_*.py' -q`, and `npm audit`.
+5. Continue a partial source run with identical filters/date bounds and no --refresh; replay uses a page, so budget at least2pages. For a new scope use --refresh. Never use destructive --reset for routine continuation.
+
+### Remaining scope (not silently completed)
+- Complete CPD traversal / reliable3+year tow archive: long-running collection or official archival export/records request; use an explicit budget and retain unknown/missing dates. Today's search cannot prove all past records existed or survived.
+- Verify CTYTAG/SIRVEH meanings through authoritative documentation; do not guess.
+- Optional scheduled refresh, production hosting/TLS/rate limits, durable database backups, broader suburban sources and improved licensed/local geocoding. None were provisioned or charged.
+- Requested model workflow: exact GPT-6Astra reviewed the plan; exact Opus5high-effort generated/repaired application code. Do not use the generic Opus alias in this gateway; it previously resolved to an older model.

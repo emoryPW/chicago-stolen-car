@@ -1,6 +1,6 @@
 # Validation record
 
-Snapshot date: September 20, 2026 (Chicago calendar). Final local verification completed September 21, 2026. All local checks and screenshot inspections passed; GitHub CI is checked after the publication milestone.
+Snapshot date: September 20, 2026 (Chicago calendar). Final local verification completed September 21, 2026. All local checks and screenshot inspections passed. GitHub Actions also passed on Node24/Python3.12: [run35563354552](https://github.com/emoryPW/chicago-stolen-car/actions/runs/35563354552), commit213dcfe.
 
 ## Automated verification
 
