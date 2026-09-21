@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Chicago Vehicle Atlas — tow and stolen-vehicle records map</title>
+    <meta
+      name="description"
+      content="An independent explorer for Chicago tow and stolen-vehicle source records: block-level map, density grid, date and record-type filters, and full source provenance. Not affiliated with any police department or the City of Chicago."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f9f9f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0d0d0d" media="(prefers-color-scheme: dark)" />
+    <script>
+      // Stamp the stored theme before first paint so the UI never flashes the wrong mode.
+      (function () {
+        try {
+          var stored = localStorage.getItem('cva.theme');
+          var mode = stored === 'light' || stored === 'dark' ? stored : null;
+          if (!mode) {
+            mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          document.documentElement.setAttribute('data-theme', mode);
+        } catch (err) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      Chicago Vehicle Atlas needs JavaScript to draw the map and query the local records API.
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

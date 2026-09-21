@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Chicago Vehicle Atlas">
+  <rect width="32" height="32" rx="8" fill="#2a78d6" />
+  <path
+    d="M23.2 8.8 9.6 14.1a.9.9 0 0 0 .05 1.69l5.1 1.72 1.72 5.1a.9.9 0 0 0 1.69.05L23.2 8.8Z"
+    fill="#fcfcfb"
+  />
+</svg>

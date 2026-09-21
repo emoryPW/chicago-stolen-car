@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import { columnLayout, evenIndexes, monthTickPlan, niceTicks, roundedTopBarPath } from './chart';
+
+/** Synthetic month keys: `monthsFrom('2001-01', 300)` is the full 25-year span. */
+function monthsFrom(start: string, count: number): string[] {
+  const [year, month] = start.split('-').map(Number);
+  return Array.from({ length: count }, (_, offset) => {
+    const absolute = month - 1 + offset;
+    const y = year + Math.floor(absolute / 12);
+    return `${y}-${String((absolute % 12) + 1).padStart(2, '0')}`;
+  });
+}
+
+describe('niceTicks', () => {
+  it('degrades to a single zero tick with no data', () => {
+    expect(niceTicks(0)).toEqual([0]);
+    expect(niceTicks(Number.NaN)).toEqual([0]);
+  });
+
+  it('starts at zero and covers the maximum with round steps', () => {
+    const ticks = niceTicks(870);
+    expect(ticks[0]).toBe(0);
+    expect(ticks[ticks.length - 1]).toBeGreaterThanOrEqual(870);
+    expect(ticks).toEqual([0, 250, 500, 750, 1000]);
+  });
+
+  it('handles small maxima', () => {
+    expect(niceTicks(3)).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe('columnLayout', () => {
+  it('caps the painted column at 24px and centres it in its band', () => {
+    const layout = columnLayout(0, 2, 400);
+    expect(layout.bandWidth).toBe(200);
+    expect(layout.width).toBe(24);
+    expect(layout.x).toBe(88);
+  });
+
+  it('keeps a surface gap when bands are narrow', () => {
+    const layout = columnLayout(3, 40, 400); // 10px bands
+    expect(layout.width).toBe(8);
+    expect(layout.bandX).toBe(30);
+  });
+
+  it('never returns a zero-width column', () => {
+    expect(columnLayout(0, 1000, 100).width).toBeGreaterThan(0);
+  });
+});
+
+describe('roundedTopBarPath', () => {
+  it('returns nothing for a zero-height column', () => {
+    expect(roundedTopBarPath(0, 10, 12, 0)).toBe('');
+  });
+
+  it('rounds the data end and keeps the baseline square', () => {
+    const path = roundedTopBarPath(10, 20, 24, 80);
+    expect(path.startsWith('M10 100')).toBe(true);
+    expect(path).toContain('A4 4');
+    expect(path.endsWith('Z')).toBe(true);
+  });
+
+  it('shrinks the radius for very short columns', () => {
+    expect(roundedTopBarPath(0, 98, 24, 2)).toContain('A2 2');
+  });
+});
+
+describe('evenIndexes', () => {
+  it('labels every band when they fit', () => {
+    expect(evenIndexes(4, 8)).toEqual([0, 1, 2, 3]);
+  });
+
+  it('spreads the requested labels evenly across both ends', () => {
+    expect(evenIndexes(300, 3)).toEqual([0, 150, 299]);
+    expect(evenIndexes(60, 6)).toEqual([0, 12, 24, 35, 47, 59]);
+  });
+
+  it('is empty with no bands', () => {
+    expect(evenIndexes(0, 6)).toEqual([]);
+    expect(evenIndexes(5, 0)).toEqual([0]);
+  });
+});
+
+describe('monthTickPlan', () => {
+  const overlaps = (ticks: { index: number; anchor: string }[], count: number, width: number, labelWidth: number) => {
+    const band = width / count;
+    const spans = ticks.map(({ index, anchor }): [number, number] =>
+      anchor === 'start'
+        ? [0, labelWidth]
+        : anchor === 'end'
+          ? [width - labelWidth, width]
+          : [(index + 0.5) * band - labelWidth / 2, (index + 0.5) * band + labelWidth / 2],
+    );
+    return spans.some((span, i) => i > 0 && span[0] < spans[i - 1][1]);
+  };
+
+  it('puts the year on every tick of a multi-year axis', () => {
+    // The live defect: 300 months labelled "Jan 2001", then bare "Aug", "Mar", "Oct".
+    const ticks = monthTickPlan(monthsFrom('2001-01', 300), 900);
+    expect(ticks.length).toBeGreaterThan(2);
+    for (const tick of ticks) expect(tick.label).toMatch(/^[A-Z][a-z]{2} \d{4}$/);
+  });
+
+  it('keeps both ends of the range and does not let labels collide', () => {
+    const months = monthsFrom('2001-01', 300);
+    for (const width of [278, 420, 640, 900, 1400]) {
+      const ticks = monthTickPlan(months, width);
+      expect(ticks[0].index).toBe(0);
+      expect(ticks[0].anchor).toBe('start');
+      expect(ticks[ticks.length - 1].index).toBe(299);
+      expect(ticks[ticks.length - 1].anchor).toBe('end');
+      expect(overlaps(ticks, months.length, width, 74)).toBe(false);
+    }
+  });
+
+  it('shows fewer labels on a narrow chart than on a wide one', () => {
+    const months = monthsFrom('2001-01', 300);
+    expect(monthTickPlan(months, 278).length).toBeLessThan(monthTickPlan(months, 1200).length);
+    expect(monthTickPlan(months, 278).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('drops the repeated year inside a single-year range but keeps it on the first tick', () => {
+    const ticks = monthTickPlan(monthsFrom('2026-01', 12), 640);
+    expect(ticks[0].label).toBe('Jan 2026');
+    expect(ticks.slice(1).every((tick) => /^[A-Z][a-z]{2}$/.test(tick.label))).toBe(true);
+  });
+
+  it('handles degenerate input', () => {
+    expect(monthTickPlan([], 640)).toEqual([]);
+    expect(monthTickPlan(['2026-01'], 640)).toEqual([
+      { index: 0, label: 'Jan 2026', anchor: 'start' },
+    ]);
+    expect(monthTickPlan(monthsFrom('2020-01', 24), Number.NaN).length).toBeGreaterThan(0);
+  });
+});

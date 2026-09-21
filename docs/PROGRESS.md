@@ -58,4 +58,11 @@
 - Full local verification:142Vitest frontend/API tests,150Python tests, production build/typecheck, npm audit0vulnerabilities. Populated API checks: mapped+unmapped=total; monthly+undated=total; heat cells sum to mapped total; points cap3000; five-year theft count106190; raw-minus-analytics=17.
 - Production site running via npm start at http://127.0.0.1:3001 after user asked Continue. No public hosting or automatic refresh installed.
 - Browser flow checks passed for empty/type/date filters, heatmap, chart/table remount, mobile filter sheet, light/dark, and zero JS errors. Screenshot review additionally caught offscreen accessibility-label scroll leakage (fixed with a positioned scroller) and one final mobile header overlap (final CSS verification underway).
-- Next: finish final screenshot check, push the UI/CI/documentation milestone, verify GitHub CI, and record final repository state. No more bulk data collection needed for this release.
+- Next at that checkpoint: final screenshot check, UI/CI/docs publication and GitHub verification (results below). No more bulk data collection needed for this release.
+
+## 2026-09-21 — website milestone verified
+- Hardened backend/data-quality milestone pushed as b9436ff.
+- Final build and all292tests pass (142Vitest +150Python), npm auditclean. Browser checks repeated against built production UI on port3001 after all CSS fixes: no horizontal or blank vertical overflow at390px, no header overlap, controls/themes/filters/chart remount/map modes work, no JS errors. Desktop/mobile screenshots visually inspected.
+- Added README with actual setup/import/resume/long-crawl commands, data privacy/coverage limits, and verification counts. Added Node24/Python3.12 GitHub Actions workflow. Full verification evidence is in docs/VALIDATION.md.
+- Runtime remains local at http://127.0.0.1:3001. Source database is data/vehicles.sqlite and is intentionally ignored; fresh clones have no data until ingestion. No scheduler or cloud deployment was created.
+- Publishing UI/CI/docs milestone next; GitHub CI and final branch/commit state are recorded in the next entry.
