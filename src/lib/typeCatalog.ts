@@ -25,8 +25,11 @@ export interface TypeCatalogEntry {
   /** Unfiltered database count from /api/meta, or null when meta has no entry. */
   totalCount: number | null;
   /**
-   * Count under the current filters from /api/summary, or null only when no summary
-   * has been loaded. A loaded summary that omits a code means zero, not unknown.
+   * Count from /api/summary under every filter except the type selection, or null only
+   * when no summary has been loaded. A loaded summary that omits a code means zero, not
+   * unknown. Because the type selection is excluded, these do not sum to the summary total
+   * while a type filter is active — that is deliberate, so an unchecked type reports what it
+   * holds rather than the zero its own exclusion would produce.
    */
   selectedCount: number | null;
   primary: boolean;

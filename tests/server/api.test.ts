@@ -185,10 +185,33 @@ describe('API filtering and counting', () => {
     expect(lowercase.body.total).toBe(1);
   });
 
+  it('reports byType for unselected types so a type filter cannot read as an empty database', async () => {
+    const counts = async (query: string): Promise<Record<string, number>> => {
+      const { body } = await getJson(server, query);
+      return Object.fromEntries(body.byType.map((entry: any) => [entry.code, entry.count]));
+    };
+
+    const unfiltered = await counts('/api/summary');
+    expect(unfiltered).toMatchObject({ STLVEH: 4, TOW: 1, PVTTOW: 1, XXTEST: 1 });
+
+    // Selecting one type must not zero the others: that is what made the sidebar claim the
+    // database held no stolen vehicles while it held four.
+    const towOnly = await counts('/api/summary?types=TOW');
+    expect(towOnly).toEqual(unfiltered);
+
+    // The facet is scoped by every other filter, so it still tracks the date range.
+    const oneDay = await counts('/api/summary?types=TOW&from=2026-01-15&to=2026-01-15');
+    expect(oneDay).toMatchObject({ STLVEH: 1, TOW: 0 });
+  });
+
   it('treats types= as an explicitly empty selection', async () => {
     const summary = await getJson(server, '/api/summary?types=');
     expect(summary.body.total).toBe(0);
     expect(summary.body.monthly).toEqual([]);
+    // The total is zero, but each type still advertises what ticking it would return.
+    expect(summary.body.byType).toEqual(
+      expect.arrayContaining([{ code: 'STLVEH', count: 4 }, { code: 'TOW', count: 1 }]),
+    );
 
     const events = await getJson(server, '/api/events?types=');
     expect(events.body.total).toBe(0);

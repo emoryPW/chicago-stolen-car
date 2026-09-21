@@ -68,6 +68,19 @@ export function buildWhere(filters: Filters, view: View): WhereClause {
   return { sql: parts.join(' AND '), params };
 }
 
+/**
+ * Facet counts for the record-type control apply every filter except the type selection,
+ * so each type reports what selecting it would return under the current date, source and
+ * search filters. Reusing the fully-filtered clause here would report zero for every
+ * unchecked type, which reads as "this type holds no records" rather than "you filtered it
+ * out" — with one preset selected the sidebar claimed the database held no stolen vehicles.
+ * This is the one deliberate exception to the shared-clause rule above; totals, tables, maps
+ * and monthly buckets all still use buildWhere so they cannot drift apart.
+ */
+export function buildFacetWhere(filters: Filters, view: View): WhereClause {
+  return buildWhere({ ...filters, types: null }, view);
+}
+
 export interface CountingBlock {
   view: View;
   unit: 'source_records';
@@ -112,6 +125,10 @@ export function totals(db: DatabaseSync, where: WhereClause): Totals {
   return { total, mapped, unmapped: total - mapped, undated: num(row?.undated) };
 }
 
+/**
+ * Counts per record type. `where` is expected to come from buildFacetWhere, so these do not
+ * sum to the summary total whenever a type filter is active.
+ */
 export function byType(db: DatabaseSync, where: WhereClause, selected: string[] | null) {
   const rows = all(
     db,

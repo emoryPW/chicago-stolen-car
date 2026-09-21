@@ -6,6 +6,7 @@ import type { Config } from './config';
 import { readSnapshot } from './db';
 import { buildMeta, buildWarnings, listSources, serializeContext } from './meta';
 import {
+  buildFacetWhere,
   buildWhere,
   byType,
   counting,
@@ -73,7 +74,7 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
         const base = totals(db, where);
         return {
           ...base,
-          byType: byType(db, where, filters.types),
+          byType: byType(db, buildFacetWhere(filters, filters.view), filters.types),
           monthly: monthly(db, where, filters, now),
           dateRange: dateBounds(db, where),
           counting: counting(db, filters, filters.view),

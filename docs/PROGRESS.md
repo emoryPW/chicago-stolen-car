@@ -148,3 +148,23 @@
 - Verifying the meanings of CTYTAG, SIRVEH, FLNYVEH and FRGNREC. Four observed codes still have no authoritative label and none were invented.
 - Resolving the intermittent FRGNREC fault upstream, or explaining the stable 1,410 blank-versus-type-sum difference.
 - Next exact action: decide between implementing scope-aware per-type resume and requesting an official archival export, then gate any long CPD collection on an explicit request budget.
+
+## 2026-09-21 — record-type facet counts corrected
+
+User report: with the "Municipal tow only" preset active the sidebar showed **Tow 39** and **0** for every other type, which reads as an empty database. Two separate things were behind that screenshot; only one was a defect.
+
+### The defect: `byType` was scoped by the type filter
+
+- `/api/summary` passed the fully-filtered `where` clause into `byType`, so selecting one type removed every other type from the `GROUP BY`. The client correctly treats a code absent from a loaded `byType` as a true zero (`src/lib/typeCatalog.ts`), so unchecked types rendered `0` rather than their real holdings. With one preset active the control claimed the database held no stolen vehicles while it held **447,612**.
+- Fix: new `buildFacetWhere` in `server/query.ts` reapplies every filter **except** `types`, and `server/app.ts` uses it for `byType` only. Totals, tables, maps and monthly buckets still share `buildWhere`, so the one-clause rule that keeps endpoints from drifting is intact; the facet exception is documented at both the helper and `byType`.
+- Consequence, now documented in `docs/API.md`: `byType` no longer sums to `total` while a type filter is active. That is deliberate.
+- The sidebar caption changed from "Counts are records matching the current filters" to a statement that counts ignore the type selection, because the old wording was true of the old behaviour.
+- Regression test in `tests/server/api.test.ts` asserts that `types=TOW` returns byType identical to the unfiltered call, that the facet still tracks a date range (`STLVEH 1, TOW 0` on a one-day window), and that an explicitly empty `types=` selection still advertises real per-type counts alongside a zero total.
+- Verification: **143 frontend/API tests** pass (142 before, +1 new); `npm run build` passes; a Chrome check against the running production server with the tow preset active reads `Tow 39 / Stolen Vehicle 447,612` with no JavaScript errors.
+
+### Not a defect: Tow really is 39
+
+- Every CPD run in `import_runs` is `partial` with reason `budget_reached` — eight one-page runs of 20 rows and one two-page run of 40 rows. The 40 TOW rows collapse to **39** distinct source identities.
+- All 36 dated TOW rows are **2026-09-20**, the single collection day. Upstream advertises **57,652** TOW records, so the app holds about **0.07%** of the advertised tow archive.
+- This is the bounded sample the plan called for, not data loss or an import failure. The gap is a collection decision that is still open; `docs/PLAN.md` forbids launching the full CPD traversal under the previous milestone, and scope-aware per-type resume is still unimplemented, so `--refresh` would restart at page 1.
+- Next exact action unchanged: choose between implementing scope-aware per-type resume and requesting an official archival export, then gate any long CPD collection on an explicit request budget agreed with the user.

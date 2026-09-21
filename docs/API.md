@@ -47,7 +47,7 @@ When present, `latestRun` is a sanitized object with `id`, `status` (`running|pa
   "warnings":[]
 }
 ```
-`mapped + unmapped = total`. Monthly counts include all selected dated records, not just mapped records. Return zero-filled months within selected/observed bounds, capped to the supported dataset span (2001 through the current Chicago calendar date). When no dated records or date bounds supply a range, return an empty monthly array. Undated records are counted separately, never assigned a synthetic month.
+`mapped + unmapped = total`. `byType` is a facet count: it applies every filter except `types`, so each entry reports what selecting that type would return under the remaining date, source and search filters, and an unchecked type shows its real holdings instead of the zero its own exclusion would produce. It therefore does **not** sum to `total` whenever a type filter is active. Selected types with no matching records stay present at zero. Monthly counts include all selected dated records, not just mapped records. Return zero-filled months within selected/observed bounds, capped to the supported dataset span (2001 through the current Chicago calendar date). When no dated records or date bounds supply a range, return an empty monthly array. Undated records are counted separately, never assigned a synthetic month.
 
 ## GET /api/events (+ common filters)
 `limit` default 25, max 100; `offset` default 0. Nonnegative integers required. Returns `{ "total":0, "limit":25, "offset":0, "events": [], "counting":{"view":"analytics","unit":"source_records","suppressed":0}, "warnings":[] }`. Sort occurredAt descending, nulls last, then id ascending. Pagination is deterministic for unchanged data, not a snapshot across concurrent writes.

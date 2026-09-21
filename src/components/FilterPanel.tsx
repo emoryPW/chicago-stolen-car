@@ -163,7 +163,9 @@ export default function FilterPanel({
           })}
         </ul>
         <p className="field-note">
-          Counts are records matching the current filters. {emptySelection ? 'No types are selected, so no records match.' : null}
+          Counts apply your date, source and search filters but ignore this selection, so an
+          unchecked type shows what ticking it would add.{' '}
+          {emptySelection ? 'No types are selected, so no records match.' : null}
         </p>
       </section>
 

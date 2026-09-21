@@ -6,7 +6,7 @@ Snapshot date: September 20, 2026 (Chicago calendar). Final local verification c
 
 | Check | Observed result |
 | --- | --- |
-| `npm test` | 142 tests passed across 13 frontend/API suites |
+| `npm test` | 143 tests passed across 13 frontend/API suites |
 | `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 259 tests passed (150 at first release, plus collector-validation and source-audit suites) |
 | `npm run build` | TypeScript check and Vite production build passed |
 | `npm audit` | Zero reported vulnerabilities |
@@ -42,6 +42,7 @@ Initial Vitest 3 dependency auditing found GHSA-82fw-gwwq-j7x9. Upgraded to comp
 Verified over the real database:
 
 - `mapped + unmapped = total`.
+- `byType` is a facet count that ignores the type selection, so `types=TOW` still reports STLVEH 447,612. It deliberately does not sum to `total` while a type filter is active.
 - Sum of monthly buckets plus undated count equals the selected total after date-quality repair.
 - All heatmap-cell weights sum to the mapped total.
 - Points return at most 3,000, with full total and truncation flag.
