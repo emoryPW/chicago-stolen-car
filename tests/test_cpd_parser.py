@@ -22,6 +22,7 @@ from ingestion.cpd import (
     parse_total_count,
     query_signature,
     safe_record_type,
+    TransientSourceFault,
     to_record,
     validate_page,
 )
@@ -502,6 +503,39 @@ class BuildUrlTests(unittest.TestCase):
         url = build_url(1)
         for name in ("VIN=", "LCS_PLT=", "YEAR=", "MAKE=", "RD_NUM=", "RECORD_TYPE="):
             self.assertIn(name, url)
+
+
+class SourceErrorPageTests(unittest.TestCase):
+    """The source's own error page is a fault to wait out, not a changed contract.
+
+    Synthetic reproduction of the shape observed on 2026-09-21: HTTP 200, the usual Results
+    chrome, no table at all, and the source's "Error: No Results Found" text where the
+    results should be. The same offsets returned their rows minutes later.
+    """
+
+    ERROR_PAGE = (
+        "<html><head><title>Results - Find My Car</title></head><body>"
+        "<h2>Results</h2><div>Error: No Results Found</div>"
+        "</body></html>"
+    )
+
+    def test_source_error_page_is_reported_as_transient(self):
+        with self.assertRaises(TransientSourceFault):
+            parse_results(self.ERROR_PAGE)
+
+    def test_transient_fault_still_fails_closed_for_older_callers(self):
+        # Subclassing ParseError means anything that does not know about the distinction
+        # keeps halting rather than treating an unreadable page as zero results.
+        self.assertTrue(issubclass(TransientSourceFault, ParseError))
+        with self.assertRaises(ParseError):
+            parse_results(self.ERROR_PAGE)
+
+    def test_a_genuinely_broken_page_is_not_excused_as_transient(self):
+        # No marker, so this stays a plain ParseError and a supervisor stops instead of
+        # retrying a real contract change forever.
+        with self.assertRaises(ParseError) as caught:
+            parse_results("<html><body><p>Site maintenance</p></body></html>")
+        self.assertNotIsInstance(caught.exception, TransientSourceFault)
 
 
 class SortDirectionTests(unittest.TestCase):

@@ -7,7 +7,7 @@ Snapshot date: September 20, 2026 (Chicago calendar). Final local verification c
 | Check | Observed result |
 | --- | --- |
 | `npm test` | 143 tests passed across 13 frontend/API suites |
-| `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 263 tests passed (150 at first release, plus collector-validation, source-audit and sort-direction suites) |
+| `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 266 tests passed (150 at first release, plus collector-validation, source-audit, sort-direction and source-error-page suites) |
 | `npm run build` | TypeScript check and Vite production build passed |
 | `npm audit` | Zero reported vulnerabilities |
 | Shared schema replay | Applied twice; two sources retained; foreign-key check passed |

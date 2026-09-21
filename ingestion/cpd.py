@@ -56,6 +56,15 @@ DEFAULT_MAX_PAGES = 10
 SORT_DIRECTIONS = ("ASC", "DESC")
 DEFAULT_SORTDIR = "DESC"
 
+# The source's own wording when it declines to return a result set. It is the legitimate
+# answer to a search that genuinely matches nothing, and also what it emits when it fails
+# transiently mid-traversal; only the caller's page context tells the two apart.
+NO_RESULTS_MARKER = "No Results Found"
+
+
+class TransientSourceFault(ParseError):
+    """The source served an error page instead of results. Worth retrying; not a contract change."""
+
 
 def normalize_sortdir(value: Optional[str]) -> str:
     """Accepts only the two orders the source is known to honor; never passes text through."""
@@ -349,6 +358,15 @@ def parse_results(html: str) -> ParsedPage:
     parser.close()
 
     if not parser.headers:
+        # The source intermittently answers a perfectly valid offset with HTTP 200, the usual
+        # Results chrome and "Error: No Results Found" in place of the table. Observed twice
+        # on 2026-09-21, at pages 85 and 340; both offsets returned their 20 rows minutes
+        # later from the identical URL. That is the source failing, not its contract changing,
+        # and calling it a schema change halts a multi-day traversal over a blip. Raised as a
+        # distinct fault so the caller can wait and retry; still a ParseError subclass, so
+        # anything that does not know about it keeps failing closed.
+        if NO_RESULTS_MARKER in html:
+            raise TransientSourceFault("source returned its own 'No Results Found' error page")
         raise ParseError("results table headers not found")
     if tuple(parser.headers) != EXPECTED_HEADERS:
         raise ParseError("results table columns changed")
@@ -641,7 +659,18 @@ def import_cpd(
                 break
 
             response = client.get(build_url(page, record_type, direction))
-            parsed = parse_results(response.body)
+            try:
+                parsed = parse_results(response.body)
+            except TransientSourceFault:
+                # On the first page of a run that has never seen a row, "No Results Found" is
+                # the honest answer to a search matching nothing, so the run is complete and
+                # empty. Any deeper page was reached by following a Next link from the page
+                # before it, so the same answer there contradicts that link and is the source
+                # faulting. Resumed runs carry rows_seen > 0 and so are never read as empty.
+                if page == 1 and run.rows_seen == 0:
+                    status, reason = "complete", "no_results"
+                    break
+                raise
             # Context check before any record is built or committed: a page that contradicts
             # the request fails here, so the checkpoint never advances past it.
             validate_page(parsed, page, record_type)
@@ -661,6 +690,11 @@ def import_cpd(
                 status, reason = "complete", "traversal_complete"
                 break
             page += 1
+    except TransientSourceFault:
+        # Distinct from schema_changed so an operator can tell "wait and retry" apart from
+        # "the page contract moved". Must precede ParseError: this is a subclass of it.
+        finish_run(conn, run, "failed", "source_fault")
+        raise
     except ParseError:
         finish_run(conn, run, "failed", "schema_changed")
         raise

@@ -189,9 +189,16 @@ Page 27,880 still returned a full 20 rows, so the archive itself is full size an
 
 ### Intermittent unparseable pages
 
-At page 85 the collector halted with `results table headers not found` (exit 3). The same page, refetched minutes later with the identical URL, parsed normally and returned 20 rows dated Nov 16–17, 2022. This matches the intermittent FRGNREC fault recorded above: the source occasionally serves a page that is not a results page.
+At page 85 the collector halted with `results table headers not found` (exit 3). The same page, refetched minutes later with the identical URL, parsed normally and returned 20 rows dated Nov 16–17, 2022. Page 340 then failed the same way about half an hour later, and that one was characterised directly: HTTP 200, 5,324 bytes, title `Results - Find My Car`, no results table anywhere in the body, and the text **“Error: No Results Found”** where the table should be. A sweep of pages 338–500 minutes later returned 20 rows each, page 340 included. The bad window lasts minutes and moves around; this is the same fault recorded above for FRGNREC.
 
-Failing closed is correct — the checkpoint must not advance past a page that was never parsed. But a single occurrence is not evidence of a schema change, so the supervising driver now retries an unparseable page up to four times at five-minute intervals and only stops for good if it never parses. Access denial (exit 4) remains an immediate, permanent stop.
+Failing closed is correct — the checkpoint must not advance past a page that was never parsed. But the source's own error page is a distinguishable thing, so the collector now names it instead of guessing:
+
+- `parse_results` raises **`TransientSourceFault`** when a table-less page carries the source's `No Results Found` wording, and plain `ParseError` when the markup is broken in any other way.
+- `TransientSourceFault` subclasses `ParseError`, so any caller that has never heard of it still fails closed.
+- The CLI maps it to **exit 5** (`source_fault`), the existing transient code, rather than exit 3 (`schema_changed`). A supervisor waits and retries the same page instead of abandoning a multi-day traversal.
+- One exception keeps an honest empty search honest: on **page 1 of a run that has never seen a row**, `No Results Found` is the correct answer to a search matching nothing, so the run finishes `complete` / `no_results`. Any deeper page was reached by following a Next link, so the same answer there contradicts that link and is the source faulting. Resumed runs carry `rows_seen > 0` and so are never misread as empty.
+
+The supervising driver keeps its exit-3 retry (four attempts, five-minute intervals) as a backstop for table-less pages that lack the marker. Access denial (exit 4) remains an immediate, permanent stop.
 
 ### Advertised per-type counts, for expectation-setting
 

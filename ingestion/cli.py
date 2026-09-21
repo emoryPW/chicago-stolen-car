@@ -27,7 +27,13 @@ from typing import Any, Dict, List, Optional
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from . import audit as source_audit
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
-from .cpd import DEFAULT_SORTDIR, SORT_DIRECTIONS, import_cpd, repair_future_dates
+from .cpd import (
+    DEFAULT_SORTDIR,
+    SORT_DIRECTIONS,
+    TransientSourceFault,
+    import_cpd,
+    repair_future_dates,
+)
 from .crimes import (
     DEFAULT_PAGE_SIZE,
     MAX_YEAR,
@@ -491,6 +497,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     except LockUnavailable as error:
         print("[ingest] {}".format(error), file=sys.stderr)
         return 6
+    except TransientSourceFault as error:
+        # Shares exit 5 with other transient outcomes so a supervisor retries rather than
+        # abandoning a multi-day traversal. The checkpoint still did not advance, so the
+        # retry re-requests the same page. Must precede ParseError: it is a subclass.
+        print("[ingest] source served an error page, run halted: {}".format(error), file=sys.stderr)
+        return 5
     except ParseError as error:
         # Loud failure: the run is recorded as failed/schema_changed without advancing.
         print("[ingest] source structure changed, run halted: {}".format(error), file=sys.stderr)

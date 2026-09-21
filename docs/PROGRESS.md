@@ -249,3 +249,26 @@ Three changes to `data/research/crawl_driver.py` (ignored) so a multi-day run su
 The run is launched under `caffeinate -is` so the machine does not idle-sleep mid-traversal. It does not survive a reboot; relaunch with the command recorded above.
 
 **Power note:** at the time of writing the machine was on battery with about 14 hours remaining against a 46-hour job. A run this long needs mains power.
+
+### The source's error page is now classified, not guessed at (2026-09-21 17:45Z)
+
+The run halted a second time, at page 340, with the same `results table headers not found` (exit 3). Characterising the body settled what it actually is: HTTP 200, 5,324 bytes, title `Results - Find My Car`, no results table at all, and the source's own **“Error: No Results Found”** text in its place. A sweep of pages 338–500 minutes later returned 20 rows each, page 340 included — a moving bad window of a few minutes, the same fault already recorded for FRGNREC in `docs/SOURCES.md`.
+
+Retrying blindly would have worked but would have kept calling an upstream blip a schema change. The collector now tells them apart:
+
+- `ingestion/cpd.py`: `NO_RESULTS_MARKER` and `class TransientSourceFault(ParseError)`. `parse_results` raises it when a table-less page carries the source's own wording, and plain `ParseError` for markup broken any other way. Subclassing `ParseError` keeps every older caller failing closed.
+- `import_cpd`: on **page 1 of a run that has never seen a row**, `No Results Found` is the honest answer to a search matching nothing, so the run finishes `complete` / `no_results`. Deeper pages were reached by following a Next link, so the same answer there contradicts that link and is a fault. Resumed runs carry `rows_seen > 0` and are never misread as empty. The run-level handler records `failed` / `source_fault`, ahead of the `ParseError` handler because it is a subclass.
+- `ingestion/cli.py`: maps it to **exit 5**, the existing transient code, so a supervisor waits and retries the same page rather than abandoning a multi-day traversal. Exit 3 stays reserved for a genuine contract change.
+- `tests/test_cpd_parser.py`: `SourceErrorPageTests`, three tests on a synthetic reproduction of the observed page — that it is reported as transient, that it still fails closed for callers that only catch `ParseError`, and that a genuinely broken page is **not** excused as transient.
+
+The driver keeps its four-attempt exit-3 retry as a backstop for table-less pages without the marker.
+
+**Verified in production:** the relaunched run passed page 340 and, at the time of writing, stands at **page 363, 7,376 rows**, span 1991-08-29 → 2026-09-20, with the driver alive under `caffeinate -is` and appending to `data/research/crawl.log`.
+
+### Verification
+
+Python **266 tests pass** (263 + three `SourceErrorPageTests`); frontend/API **143 tests pass**; `npm run build` passes.
+
+### Next exact action
+
+Unchanged: let the crawl finish (~46 h from 17:20Z, so roughly 2026-09-23 15:00Z), then geocode and verify actual loaded date bounds against the advertised count before publishing any completeness claim. The per-chunk geocode keeps the map current meanwhile, so no manual pass is needed while it runs.
