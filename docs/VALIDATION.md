@@ -7,7 +7,7 @@ Snapshot date: September 20, 2026 (Chicago calendar). Final local verification c
 | Check | Observed result |
 | --- | --- |
 | `npm test` | 143 tests passed across 13 frontend/API suites |
-| `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 259 tests passed (150 at first release, plus collector-validation and source-audit suites) |
+| `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 263 tests passed (150 at first release, plus collector-validation, source-audit and sort-direction suites) |
 | `npm run build` | TypeScript check and Vite production build passed |
 | `npm audit` | Zero reported vulnerabilities |
 | Shared schema replay | Applied twice; two sources retained; foreign-key check passed |
@@ -83,6 +83,16 @@ Only `TOW` and `PVTTOW` sample pages carry event dates at all; the other eight s
 The crime aggregate reported **447,670** MOTOR VEHICLE THEFT reports, 2001-01-01 through 2026-09-13, against **447,609** stored locally through 2026-09-11.
 
 Upstream advertised counts, locally retained rows, and the app's overlap-adjusted analytics totals are three different measurements and are never presented as interchangeable. A completed audit would mean its planned requests succeeded — not that records were downloaded, that the type inventory is exhaustive, or that any vehicle is currently missing or held.
+
+## Traversal-order verification (September 21, 2026)
+
+Checked against the live source before committing to a multi-day run:
+
+- `sortdir=ASC` is honored on the blank search. Ascending page 1 returns August 2002 rows; the advertised total is unchanged from descending. The deepest TOW page returned Aug 2002 – Sep 2007 dates, confirming the archive is historical rather than a current-pound listing.
+- Sort direction is part of the run's query signature. Resuming an ascending run with `--sortdir DESC` is refused as a `ResumeMismatch` with **exit 2**, verified end to end; it does not silently continue and leave a coverage hole.
+- Resume was verified against the live source before the long run started: a second invocation reuses the same `run_id`, replays the committed boundary page idempotently and advances the cursor.
+- Four new `SortDirectionTests` cover the default, verbatim ascending requests, case-insensitive-but-not-free-text parsing (unset and blank both mean "not specified" and yield DESC), and direction's presence in the run identity.
+- No page-size control exists in the Search or Results markup, so 20 rows per page is fixed and the traversal cost cannot be reduced. Ten sequential pages at a 1.5-second delay measured **4.82 s per request**.
 
 ## Live runtime checks
 

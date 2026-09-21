@@ -57,6 +57,16 @@ Implemented and locally verified; publication is recorded in PROGRESS.md. Two li
 - Document the actual dated CPD coverage, the limits of resuming earlier per-type runs, and the next collection gate. Do not launch the full CPD crawl, provision hosting, or introduce automatic refresh under this milestone.
 - Run full Python/TypeScript suites and build, inspect real source responses using aggregate-only output, verify audit database immutability, then commit/push the completed milestone.
 
+## Follow-on milestone: full Find My Car historical traversal (2026-09-21)
+
+The gate above is now lifted by explicit user instruction: collect the whole Find My Car archive, all record types, not a bounded sample. Probing first overturned an assumption recorded in this repository — the blank search is a historical archive reaching back to **1991-08-29**, not only a list of vehicles currently held, so the traversal is worth its cost. Evidence and measurements are in SOURCES.md.
+
+- Traverse the blank search, which returns every record type in one pass and needs no per-type interleaving. This sidesteps the unimplemented scope-aware per-type resume rather than requiring it: a blank run is the newest resumable run and resumes cleanly.
+- Traverse **ascending** by tow date. Under offset pagination a descending crawl lasting days re-reads and skips rows continuously as new tows shift the archive down; ascending, new rows append past the end. Sort direction joins the query signature, so resuming an ascending run as descending is rejected as a `ResumeMismatch`, not silently accepted.
+- Keep the project's two-second delay, bounded retries and per-page atomic checkpoints. Roughly **27,880 requests over about 41 hours**; page size is fixed at 20 and cannot be raised. Run it in bounded chunks under a supervising driver that stops outright on a schema change or access denial.
+- Reaching the last page still means traversal complete, never a consistent snapshot or a certified-complete archive. Residual skips stay reported. Publication rules, suppression and privacy handling are unchanged; no pound addresses and no bulk geocoding.
+- On completion: geocode, verify actual loaded date bounds against the advertised count, and record both in PROGRESS.md.
+
 ## Model request and session continuity
 The initial request was GPT-6 planning and Opus 5 high-effort coding; the 2026-09-21 continuation requests GPT-6 high planning and Opus 5 **xhigh** coding. The coordinator identifies as Fable 5 and cannot switch itself to GPT-6. The initial generic `model=opus` alias resolved incorrectly and was abandoned. Use exact CLI model selections (`--model gpt-6-astra --effort high`, `--model claude-opus-5 --effort xhigh` for this continuation), and inspect result metadata before reporting execution. A model string in gateway metadata is not independent verification of the underlying provider. Environment/default aliases may differ on a fresh session. Do not claim unverified model execution.
 

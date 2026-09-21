@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from . import audit as source_audit
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
-from .cpd import import_cpd, repair_future_dates
+from .cpd import DEFAULT_SORTDIR, SORT_DIRECTIONS, import_cpd, repair_future_dates
 from .crimes import (
     DEFAULT_PAGE_SIZE,
     MAX_YEAR,
@@ -210,6 +210,7 @@ def cmd_cpd(args: argparse.Namespace) -> int:
                 record_type=args.type,
                 refresh=args.refresh or args.reset,
                 should_stop=_should_stop,
+                sortdir=args.sortdir,
             )
             _print_summary(summary)
             if args.geocode:
@@ -393,6 +394,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cpd.add_argument("--all-pages", action="store_true", help="operator opt-in: no page budget (very long)")
     cpd.add_argument("--type", help="record type filter, e.g. STLVEH, TOW, PVTTOW")
+    cpd.add_argument(
+        "--sortdir",
+        choices=SORT_DIRECTIONS,
+        default=DEFAULT_SORTDIR,
+        help=(
+            "traversal order (default DESC, newest first). Use ASC for a full historical "
+            "traversal: new upstream rows then append past the end instead of shifting every "
+            "page already collected. The order is part of the run identity, so switching it "
+            "needs --refresh."
+        ),
+    )
     cpd.add_argument("--refresh", action="store_true", help="start a new run from page 1")
     cpd.add_argument("--reset", action="store_true", help="delete this source's rows, then recollect")
     cpd.add_argument("--geocode", action="store_true", help="assign block centroids after import")

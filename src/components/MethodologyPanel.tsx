@@ -21,7 +21,7 @@ const OFFICIAL_SOURCES: { name: string; url: string; note: string }[] = [
   {
     name: 'Chicago Police Department — Find My Car vehicle search',
     url: 'https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Search',
-    note: 'A live operational search, not a historical archive. Ordinary public pages are read sequentially within an explicit request budget; no access control is bypassed.',
+    note: 'A live search over a deep archive: tow dates reach back to 1991, but results are paginated over changing data, so even a full traversal is not a consistent snapshot. Ordinary public pages are read sequentially within an explicit request budget; no access control is bypassed.',
   },
   {
     name: 'Chicago Data Portal — Towed Vehicles',

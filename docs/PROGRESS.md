@@ -168,3 +168,66 @@ User report: with the "Municipal tow only" preset active the sidebar showed **To
 - All 36 dated TOW rows are **2026-09-20**, the single collection day. Upstream advertises **57,652** TOW records, so the app holds about **0.07%** of the advertised tow archive.
 - This is the bounded sample the plan called for, not data loss or an import failure. The gap is a collection decision that is still open; `docs/PLAN.md` forbids launching the full CPD traversal under the previous milestone, and scope-aware per-type resume is still unimplemented, so `--refresh` would restart at page 1.
 - Next exact action unchanged: choose between implementing scope-aware per-type resume and requesting an official archival export, then gate any long CPD collection on an explicit request budget agreed with the user.
+
+## 2026-09-21 — full Find My Car historical traversal launched
+
+User instruction: use the Find My Car database itself to collect **all** history for every record type, not tows from a single day. That gate had been closed by the previous milestone; it is now open by explicit request.
+
+### A recorded assumption was wrong
+
+I had described Find My Car as an operational list of vehicles currently in the pound, and concluded a full traversal would not yield history. That was incorrect, and it also contradicted this repository's own earlier research, which had already recorded tow dates in 2000 and 2002. A read-only depth probe settled it:
+
+| Query | Page | Dates on that page |
+| --- | ---: | --- |
+| `TOW` | 1 | Sep 21, 2026 |
+| `TOW` | 1,500 | Oct 12, 2025 |
+| `TOW` | 2,883 (last) | **Aug 2002 – Sep 2007** |
+| `PVTTOW` | 9,242 (last) | **Aug 2020 – Sep 2021** |
+
+The blank search reaches back to **1991-08-29**. Results default to `TOW_DATE DESC`, so page 1 is always the newest day — which is the whole reason a two-page sample looked like it had no history. `src/components/MethodologyPanel.tsx` carried the same wrong claim in shipped UI text ("A live operational search, not a historical archive") and has been corrected to state the 1991 floor while keeping the accurate caveat that offset pagination over live data is not a consistent snapshot.
+
+### Collector change: ascending traversal
+
+- `ingestion/cpd.py` gained `SORT_DIRECTIONS`, `DEFAULT_SORTDIR` and `normalize_sortdir`, which accepts only ASC/DESC and never passes text through to the query string. `build_url`, `query_signature` and `import_cpd` all take the direction, and `import_cpd` returns it.
+- `ingestion/cli.py` gained `--sortdir {ASC,DESC}`, defaulting to DESC so short recent-activity samples are unchanged.
+- **Why ascending matters:** sorted DESC, each new tow is inserted at page 1 and shifts every later row down, so a crawl lasting days re-reads rows it already has and steps over rows it never saw. Sorted ASC, new rows append past the end and traversed pages keep their contents.
+- Direction is part of the **query signature**, so resuming an ascending run as descending raises `ResumeMismatch` (exit 2) instead of silently leaving a hole. Verified against the live source.
+- Four new tests in `tests/test_cpd_parser.py` (`SortDirectionTests`). Python suite **259 → 263**.
+
+### The run now in flight
+
+Blank search, ascending, all record types in one pass. This also sidesteps the still-unimplemented scope-aware per-type resume rather than needing it: a blank run is the newest resumable run, so it resumes cleanly.
+
+- Supervisor: `data/research/crawl_driver.py` (ignored) runs the collector in 500-page chunks at the project's 2-second delay, stops for good on a schema change or access denial (exit 3/4), and gives up after five consecutive transient failures with linear backoff. It prints only aggregate progress — never a VIN, plate, RD number or address.
+- Scale: **27,880 pages** at a fixed 20 rows/page — no page-size control exists in the source markup. Measured 4.82 s/request, so roughly **41 hours** and about 557,600 rows.
+- Status at the time of writing: run `979e18b8`, page 65 committed, **1,474 rows stored**, span **1991-08-29 … 2026-09-20**.
+
+### Restart commands
+
+The run checkpoints every page, so an interrupted crawl loses at most the page in flight.
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+# Resume the supervised crawl (picks up from the stored checkpoint):
+nohup python3 -B data/research/crawl_driver.py > data/research/crawl.log 2>&1 < /dev/null &
+# Progress, read-only:
+tail -5 data/research/crawl.log
+# One chunk by hand instead:
+python3 -B -m ingestion cpd --sortdir ASC --max-pages 500 --delay 2.0 --timeout 90 --retries 3
+```
+
+Do **not** pass `--refresh`; it starts a new run at page 1. Do not switch to `--sortdir DESC` mid-run — the collector will refuse it, which is the intended behaviour.
+
+### Verification
+
+Python **263 tests pass**; frontend/API **143 tests pass**; `npm run build` passes.
+
+### Known limitations, unchanged
+
+- Reaching the final page means traversal complete — not a consistent snapshot and not a certified-complete archive. Residual skips stay reported.
+- CTYTAG, SIRVEH, FLNYVEH and FRGNREC still have no authoritative label; none were invented.
+- The stable 1,410 blank-versus-type-sum difference is still unexplained.
+
+### Next exact action
+
+Let the crawl finish (~41 h), then geocode the new rows and verify actual loaded date bounds against the advertised count before publishing any completeness claim.

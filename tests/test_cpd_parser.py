@@ -17,8 +17,10 @@ from ingestion.cpd import (
     EXPECTED_HEADERS,
     build_url,
     href_page,
+    normalize_sortdir,
     parse_results,
     parse_total_count,
+    query_signature,
     safe_record_type,
     to_record,
     validate_page,
@@ -500,6 +502,33 @@ class BuildUrlTests(unittest.TestCase):
         url = build_url(1)
         for name in ("VIN=", "LCS_PLT=", "YEAR=", "MAKE=", "RD_NUM=", "RECORD_TYPE="):
             self.assertIn(name, url)
+
+
+class SortDirectionTests(unittest.TestCase):
+    """Traversal order is an explicit, validated part of the request and the run identity."""
+
+    def test_defaults_to_newest_first(self):
+        # Unset and blank both mean "not specified" and take the default rather than
+        # reaching the source as an empty sort parameter.
+        self.assertEqual(normalize_sortdir(None), "DESC")
+        self.assertEqual(normalize_sortdir(""), "DESC")
+        self.assertIn("sortdir=DESC", build_url(1))
+
+    def test_ascending_is_requested_verbatim(self):
+        self.assertIn("sortdir=ASC", build_url(7, "TOW", "ASC"))
+
+    def test_direction_is_case_insensitive_but_not_free_text(self):
+        self.assertEqual(normalize_sortdir("asc"), "ASC")
+        for bad in ("UP", "ascending", "ASC; DROP", "1"):
+            with self.assertRaises(ValueError):
+                normalize_sortdir(bad)
+
+    def test_direction_is_part_of_the_run_identity(self):
+        # Page N ascending and page N descending are different parts of the archive, so
+        # resuming one as the other must be a rejected mismatch, not a silent hole.
+        self.assertNotEqual(query_signature("", "ASC"), query_signature("", "DESC"))
+        self.assertEqual(query_signature("TOW", "ASC")["sortdir"], "ASC")
+        self.assertEqual(query_signature("TOW")["sortdir"], "DESC")
 
 
 if __name__ == "__main__":

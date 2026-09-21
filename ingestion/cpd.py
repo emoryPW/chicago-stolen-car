@@ -45,6 +45,25 @@ RESULTS_URL = "https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Results
 PAGE_SIZE = 20
 DEFAULT_MAX_PAGES = 10
 
+# Traversal order matters for any run long enough that the source changes underneath it.
+# Results are offset-paginated over a live table, so with the newest row first ("DESC") each
+# new tow inserted upstream pushes every later row one position down: a crawl that takes days
+# re-reads rows it already has and steps over rows it never saw. Oldest-first ("ASC") appends
+# new rows past the end instead, so pages already traversed keep their contents. DESC stays
+# the default for short recent-activity samples; a full historical traversal should use ASC.
+# Neither order makes offset pagination a consistent snapshot, and residual skips are still
+# reported rather than hidden.
+SORT_DIRECTIONS = ("ASC", "DESC")
+DEFAULT_SORTDIR = "DESC"
+
+
+def normalize_sortdir(value: Optional[str]) -> str:
+    """Accepts only the two orders the source is known to honor; never passes text through."""
+    text = (value or DEFAULT_SORTDIR).strip().upper()
+    if text not in SORT_DIRECTIONS:
+        raise ValueError("sortdir must be one of {}".format(", ".join(SORT_DIRECTIONS)))
+    return text
+
 # Bumped when the page contract this module accepts changes, so an audit report can say which
 # parser produced an observation.
 QUERY_VERSION = "cpd-results-page/1"
@@ -425,8 +444,9 @@ def validate_page(
             raise ParseError("no rows although the advertised count still covers this page")
 
 
-def build_url(page: int, record_type: Optional[str] = None) -> str:
+def build_url(page: int, record_type: Optional[str] = None, sortdir: Optional[str] = None) -> str:
     """Full filter set is repeated on every request rather than relying on server state."""
+    direction = normalize_sortdir(sortdir)
     params = [
         ("VIN", ""),
         ("LCS_PLT", ""),
@@ -439,7 +459,7 @@ def build_url(page: int, record_type: Optional[str] = None) -> str:
         ("BOTTOM_COLOR", ""),
         ("submit", "Results"),
         ("sort", "TOW_DATE"),
-        ("sortdir", "DESC"),
+        ("sortdir", direction),
         ("page", str(int(page))),
     ]
     return "{}?{}".format(RESULTS_URL, urlencode(params))
@@ -559,13 +579,19 @@ def repair_future_dates(conn, today: Optional[date] = None) -> int:
         raise
 
 
-def query_signature(record_type: Optional[str]) -> Dict[str, Any]:
+def query_signature(record_type: Optional[str], sortdir: Optional[str] = None) -> Dict[str, Any]:
+    """Traversal order is part of the run identity.
+
+    Page 4,000 of an ascending traversal and page 4,000 of a descending one are different
+    parts of the archive, so resuming one as the other would leave an unreported hole. The
+    signature carries the direction, which makes that a rejected ResumeMismatch instead.
+    """
     return {
         "source": CPD_SOURCE_ID,
         "endpoint": RESULTS_URL,
         "record_type": record_type or "",
         "sort": "TOW_DATE",
-        "sortdir": "DESC",
+        "sortdir": normalize_sortdir(sortdir),
         "page_size": PAGE_SIZE,
     }
 
@@ -578,6 +604,7 @@ def import_cpd(
     refresh: bool = False,
     should_stop: Optional[Callable[[], bool]] = None,
     log: Callable[[str], None] = print,
+    sortdir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Bounded page-budgeted collection.
 
@@ -588,7 +615,8 @@ def import_cpd(
     salt = ensure_salt(conn)
     # One date for the whole run, so a run spanning local midnight classifies consistently.
     today = chicago_today()
-    signature = query_signature(record_type)
+    direction = normalize_sortdir(sortdir)
+    signature = query_signature(record_type, direction)
     run: Run = resume_or_start_run(
         conn,
         CPD_SOURCE_ID,
@@ -612,7 +640,7 @@ def import_cpd(
                 status, reason = "partial", "budget_reached"
                 break
 
-            response = client.get(build_url(page, record_type))
+            response = client.get(build_url(page, record_type, direction))
             parsed = parse_results(response.body)
             # Context check before any record is built or committed: a page that contradicts
             # the request fails here, so the checkpoint never advances past it.
@@ -657,4 +685,5 @@ def import_cpd(
         "rows_written": run.rows_written,
         "observed_total_count": total_count,
         "record_type": record_type or "",
+        "sortdir": direction,
     }

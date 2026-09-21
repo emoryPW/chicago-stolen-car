@@ -140,3 +140,36 @@ The crime aggregate check, skipped by the first run's abort, succeeded in place 
 ## Outstanding limits
 
 Operational retention and completeness are unknown. Offset pagination can shift during long collection; first-seen snapshots cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
+
+## 2026-09-21 — depth probe and the decision to traverse ascending
+
+Eight read-only probe requests (`data/research/depth_probe.py`, ignored) fetched deep pages of the TOW and PVTTOW filters and reported **only** per-page row counts and date ranges. No identifier was read or printed.
+
+| Query | Page | Dates on that page |
+| --- | ---: | --- |
+| `TOW` | 1 | Sep 21, 2026 (plus a future-dated Aug 2032 row sorting first) |
+| `TOW` | 500 | Jul 08–09, 2026 |
+| `TOW` | 1,500 | Oct 12, 2025 |
+| `TOW` | 2,883 (last) | **Aug 01, 2002 – Sep 22, 2007** |
+| `PVTTOW` | 4,000 | Dec 27, 2024 |
+| `PVTTOW` | 9,242 (last) | **Aug 05, 2020 – Sep 22, 2021** |
+
+**Find My Car is a historical archive, not only a list of vehicles currently held.** The blank search reaches back to **1991-08-29**. An earlier working note in this session described it as an operational snapshot of the current pound; that was wrong and contradicted this file's own first-session finding of tow dates in 2000 and 2002. A complete traversal therefore does yield decades of tow history.
+
+Results are sorted `TOW_DATE DESC` by default, so page 1 is always the newest day. That alone explains why a two-page sample contained a single date, and it was mistaken for the archive having no history.
+
+### Why collection now runs ascending
+
+Offset pagination runs over a live table. Sorted **DESC**, every newly towed vehicle is inserted at page 1 and pushes every later row one position down, so a traversal lasting days continuously re-reads rows it already holds and steps over rows it never saw. Sorted **ASC**, new rows append past the end and pages already traversed keep their contents.
+
+`sortdir=ASC` is the source's own documented sort link, verified working on the blank search: page 1 ascending returns Aug 2002 rows and the advertised count is unchanged. The collector now takes `--sortdir`, defaulting to `DESC` for short recent-activity samples, and records the direction in the run's query signature so resuming an ascending run as a descending one is a rejected `ResumeMismatch` (exit 2) rather than a silent hole in coverage. Neither order makes offset pagination a consistent snapshot; residual skips are still reported, not hidden.
+
+### Page size is fixed at 20
+
+A structural probe of the Search form and a results page (`data/research/form_probe.py`, ignored) found **no page-size control**: no `pagesize`/`per_page`/`limit` parameter appears in the markup, and pager links carry only `page=N`. The form exposes `VIN`, `LCS_PLT`, `LCS_PLT_ST`, `YEAR`, `MAKE`, `RD_NUM`, `RECORD_TYPE`, `TOP_COLOR`, `BOTTOM_COLOR`. The `RECORD_TYPE` dropdown still offers only the six confirmed codes, while CTYTAG, SIRVEH, FLNYVEH and FRGNREC continue to return results without appearing in it.
+
+So a full traversal is **27,880 requests** and cannot be reduced by asking for larger pages.
+
+### Measured throughput
+
+Ten sequential blank-search pages at a 1.5-second delay took 48.2 seconds — **4.82 s per request**, of which roughly 3.3 s is source time. At the project's default 2-second delay that is about **5.3 s per request, or ~41 hours** for the full traversal. Earlier audit runs saw per-request times between 3 s and 26 s, so treat this as an estimate, not a schedule.
