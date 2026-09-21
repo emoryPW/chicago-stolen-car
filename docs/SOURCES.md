@@ -103,11 +103,39 @@ Four further, sequential public query-variant checks found:
 - Type/page only, and type/page with sorting: **1,465** advertised FRGNREC rows at 15:59 UTC.
 - Full query without `submit`, and sorted type/page with `submit` but without blank vehicle filters: **13,057** at 16:01 UTC.
 
-These are separate observations, not a consistent snapshot. The cause of the differing responses remains unresolved; no deterministic filter rule or authoritative FRGNREC count is established. **The validation was not weakened, the query was not silently changed to obtain a successful result, and the table-less response was not imported or treated as zero.** No per-type sum/completeness comparison is reported for the failed audit.
+These are separate observations, not a consistent snapshot. The cause of the differing responses remains unresolved; no deterministic filter rule or authoritative FRGNREC count is established. The next section records a later run in which the same failing query succeeded, so read both before concluding that any FRGNREC query shape is permanently broken. **The validation was not weakened, the query was not silently changed to obtain a successful result, and the table-less response was not imported or treated as zero.** No per-type sum/completeness comparison is reported for the failed audit.
 
 The planned crime check was skipped after that failure. A separately labeled one-request check of the implemented crime aggregate succeeded at **16:02:19 UTC**, reporting **447,670** records for the requested inclusive 2001-01-01–2026-09-21 scope, with event dates 2001-01-01–2026-09-13. It does not retroactively make the full audit successful.
 
 Raw diagnostic HTML and sanitized machine reports remain ignored under `data/research/`. No local events, checkpoints, or observations were changed. This inconsistency is an additional reason to verify source scope and seek authoritative archival data before claiming a comprehensive tow/stolen-vehicle archive.
+
+### Second run: the FRGNREC failure is intermittent
+
+A repeat of the identical command at **16:13:11–16:18:55 UTC**, with no code or query change between runs, **completed all 12 planned checks and exited 0**. It used 13 HTTP attempts for 12 requests, a single retry on TOW, against the 24-attempt upper bound. FRGNREC returned an ordinary results page advertising **13,057** records — the same figure as the `full_without_submit` and `sorted_with_submit` variants and as last session's saved research.
+
+The FRGNREC fault is therefore **intermittent upstream behavior, not a permanent condition and not a collector defect**. Validation behaved correctly in both directions: it failed closed while the source misbehaved and passed once the source behaved. Operators should expect `source-audit` to exit non-zero occasionally and should re-run before drawing a conclusion. A table-less "No Results Found" must still never be recorded as zero.
+
+| Scope | Run 1, 15:56 UTC | Run 2, 16:13–16:18 UTC |
+| --- | ---: | ---: |
+| Blank / all types | 557,579 | 557,590 |
+| TOW | 57,652 | 57,652 |
+| PVTTOW | 184,837 | 184,840 |
+| STLVEH | 178,520 | 178,524 |
+| STLPLT | 21,887 | 21,889 |
+| LSTPLT | 10,974 | 10,974 |
+| REPOSS | 72,222 | 72,224 |
+| CTYTAG | 16,408 | 16,408 |
+| SIRVEH | 227 | 227 |
+| FLNYVEH | 385 | 385 |
+| FRGNREC | failed validation | 13,057 |
+| **Sum of ten type counts** | not comparable | **556,180** |
+| **Blank minus type sum** | not comparable | **1,410** |
+
+Small upward drift across sixteen minutes confirms these are live, non-atomic observations rather than a snapshot.
+
+The 1,410 difference reproduces exactly: last session's independent research recorded 557,490 blank against a 556,080 ten-type sum, also a difference of 1,410. A difference that is stable across roughly sixteen hours is a real property of the source worth investigating, but it remains **unexplained**. It is not evidence of an eleventh record type, and an exactly equal sum would not have proven the inventory exhaustive either. Both the blank search and the per-type searches may apply filters this project has not verified.
+
+The crime aggregate check, skipped by the first run's abort, succeeded in place at 16:18:55 UTC: **447,670** reports spanning 2001-01-01T00:01:00 to 2026-09-13T00:00:00, matching the separately observed value.
 
 ## Outstanding limits
 

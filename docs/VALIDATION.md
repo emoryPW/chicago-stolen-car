@@ -53,25 +53,33 @@ Verified over the real database:
 
 A read-only `source-audit` command re-checked upstream sources without importing anything. It performs a fixed 12 logical requests, opens no database, follows no pagination, and prints sanitized JSON on failure as well as success.
 
-The run **failed closed** with exit code 3 (`schema_changed`) on FRGNREC: 11 of 12 requests attempted, 10 succeeded, 1 skipped. That is the intended behavior, not a passing audit. FRGNREC's collector-shaped query returns HTTP 200 with "No Results Found" and no results table, while other ordinary query variants of the same type advertise 1,465 or 13,057 records. Parser validation was not weakened and the query was not reshaped to force a green result.
+The command was run twice, and the two runs disagree in a way worth recording.
 
-| Record type | Advertised upstream | Sampled rows | Rows with a non-blank Tow Date cell |
-| --- | ---: | ---: | ---: |
-| (no type filter) | 557,579 | 20 | 0 |
-| `TOW` | 57,652 | 20 | 20 |
-| `PVTTOW` | 184,837 | 20 | 20 |
-| `STLVEH` | 178,520 | 20 | 0 |
-| `STLPLT` | 21,887 | 20 | 0 |
-| `LSTPLT` | 10,974 | 20 | 0 |
-| `REPOSS` | 72,222 | 20 | 0 |
-| `CTYTAG` | 16,408 | 20 | 0 |
-| `SIRVEH` | 227 | 20 | 0 |
-| `FLNYVEH` | 385 | 20 | 0 |
-| `FRGNREC` | no count accepted | — | — |
+**Run 1, 15:56:45–15:57:18 UTC — failed closed, exit 3 (`schema_changed`).** 11 of 12 requests attempted, 10 succeeded, 1 skipped. FRGNREC's query returned HTTP 200 with "No Results Found" and no results table, while other ordinary variants of the same type advertised 1,465 or 13,057 records. Parser validation was not weakened and the query was not reshaped to force a green result. Because one planned query failed, the report set `comparable: false` and made no blank-versus-type-sum comparison.
 
-Because one planned query failed, the report set `comparable: false` and made no blank-versus-type-sum comparison. The nine successful type counts sum to 543,112 against a blank search of 557,579; the counts were observed at different times and FRGNREC is missing, so that difference is recorded as unexplained rather than assigned to an invented category.
+**Run 2, 16:13:11–16:18:55 UTC — completed, exit 0.** Identical command, no code or query change in between. All 12 checks succeeded in 13 HTTP attempts (one retry on TOW) against the 24-attempt upper bound. FRGNREC returned 13,057.
 
-The crime aggregate was skipped by the abort and observed separately: **447,670** MOTOR VEHICLE THEFT reports, 2001-01-01 through 2026-09-13, against **447,609** stored locally through 2026-09-11.
+The FRGNREC fault is therefore **intermittent upstream behavior, not a permanent condition and not a collector defect**. Validation behaved correctly in both directions: it failed closed while the source misbehaved and passed once it recovered. Expect an occasional non-zero exit and re-run before concluding anything.
+
+| Record type | Run 1 advertised | Run 2 advertised | Sampled rows | Non-blank Tow Date cells |
+| --- | ---: | ---: | ---: | ---: |
+| (no type filter) | 557,579 | 557,590 | 20 | 0 |
+| `TOW` | 57,652 | 57,652 | 20 | 20 |
+| `PVTTOW` | 184,837 | 184,840 | 20 | 20 |
+| `STLVEH` | 178,520 | 178,524 | 20 | 0 |
+| `STLPLT` | 21,887 | 21,889 | 20 | 0 |
+| `LSTPLT` | 10,974 | 10,974 | 20 | 0 |
+| `REPOSS` | 72,222 | 72,224 | 20 | 0 |
+| `CTYTAG` | 16,408 | 16,408 | 20 | 0 |
+| `SIRVEH` | 227 | 227 | 20 | 0 |
+| `FLNYVEH` | 385 | 385 | 20 | 0 |
+| `FRGNREC` | failed validation | 13,057 | 20 | 0 |
+
+Run 2's ten type counts sum to 556,180 against a blank search of 557,590, a difference of **1,410**. Last session's independent research recorded the same 1,410 difference (557,490 against 556,080). A difference stable across roughly sixteen hours is a real property of the source, but it remains unexplained: it is not evidence of an eleventh record type, and an equal sum would not have proven the inventory exhaustive. The small upward drift between runs confirms these are live, non-atomic observations rather than a snapshot.
+
+Only `TOW` and `PVTTOW` sample pages carry event dates at all; the other eight sampled type pages show no Tow Date values, which matches the local snapshot where 120 of 174 CPD rows are undated.
+
+The crime aggregate reported **447,670** MOTOR VEHICLE THEFT reports, 2001-01-01 through 2026-09-13, against **447,609** stored locally through 2026-09-11.
 
 Upstream advertised counts, locally retained rows, and the app's overlap-adjusted analytics totals are three different measurements and are never presented as interchangeable. A completed audit would mean its planned requests succeeded — not that records were downloaded, that the type inventory is exhaustive, or that any vehicle is currently missing or held.
 

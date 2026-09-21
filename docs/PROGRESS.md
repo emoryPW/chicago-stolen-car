@@ -112,20 +112,32 @@
 - Database immutability: SHA-256 of `data/vehicles.sqlite`, `-shm` and `-wal` were identical before and after the live audit run. No events were imported and no checkpoint changed.
 - Browser recheck of the one changed UI sentence against the already-running production server returned 59 tow records (5 undated), the corrected database-specific archive caveat visible on desktop and at 390px, no horizontal overflow and no JavaScript errors.
 
-### Live audit result: failed closed on FRGNREC (exit 3, `schema_changed`)
+### Live audit run 1 of 2: failed closed on FRGNREC (exit 3, `schema_changed`)
+
+**Revised by the next section.** A second run completed successfully, so the fault is intermittent. Read both before drawing a conclusion.
 
 - Run at 2026-09-21T15:56:45Z–15:57:18Z: **12 planned requests, 11 attempted, 10 succeeded, 1 skipped**, within the 24-attempt upper bound, no pagination followed, no app token sent.
 - Advertised upstream counts observed: blank search **557,579**; TOW **57,652**; PVTTOW **184,837**; STLVEH **178,520**; STLPLT **21,887**; LSTPLT **10,974**; REPOSS **72,222**; CTYTAG **16,408**; SIRVEH **227**; FLNYVEH **385**. FRGNREC returned no acceptable count.
-- FRGNREC is a genuine upstream inconsistency, not a collector defect. The collector-shaped query returns HTTP 200 with "No Results Found" and no results table (`results table headers not found`), while minimal and sorted variants advertise **1,465** and full-without-submit and sorted-with-submit variants advertise **13,057**. Parser checks were deliberately **not** weakened and the query was **not** reshaped to force a green audit.
+- FRGNREC is an upstream fault, not a collector defect. The collector-shaped query returned HTTP 200 with "No Results Found" and no results table (`results table headers not found`), while minimal and sorted variants advertised **1,465** and full-without-submit and sorted-with-submit variants advertised **13,057**. Later shown to be intermittent rather than a standing condition. Parser checks were deliberately **not** weakened and the query was **not** reshaped to force a green audit.
 - Because one planned type query failed, the audit reported `comparable: false` and made no blank-versus-type-sum comparison. The nine successful type counts sum to 543,112 against a blank-search 557,579; that difference is observed at different times with FRGNREC missing and is recorded as unexplained, not attributed to an invented category.
 - The crime aggregate was skipped by the abort and was therefore observed separately at 16:02:19Z: **447,670** MOTOR VEHICLE THEFT reports spanning 2001-01-01T00:01:00 to 2026-09-13T00:00:00, against **447,609** stored locally through 2026-09-11.
 - Answer to the source question that opened this milestone: the app's coverage is overwhelmingly the official crime dataset. CPD Find My Car contributes **174** normalized rows, of which only **54** carry a date and **all 54 are 2026-09-20**. Upstream advertises over half a million CPD records. **There is no multi-year tow history in this database**, and the documentation now says so in the README, SOURCES and the in-app methodology panel.
+
+### Second audit run: the FRGNREC failure is intermittent
+
+- The audit was re-run against the committed code at **16:13:11–16:18:55Z** with the identical command and no change to code or query. It **completed all 12 planned checks and exited 0** (12 attempted, 12 succeeded, 0 skipped, 13 HTTP attempts including one retry on TOW, within the 24-attempt bound). FRGNREC returned 13,057.
+- Conclusion revised: FRGNREC is **intermittent upstream behavior, not a permanent condition and not a collector defect**. Validation behaved correctly in both directions, failing closed while the source misbehaved and passing once it recovered. README, SOURCES and VALIDATION were corrected from "known inconsistency" to "known intermittent inconsistency" and now tell operators to re-run before concluding anything.
+- Run 2 counts: blank 557,590; TOW 57,652; PVTTOW 184,840; STLVEH 178,524; STLPLT 21,889; LSTPLT 10,974; REPOSS 72,224; CTYTAG 16,408; SIRVEH 227; FLNYVEH 385; FRGNREC 13,057. Ten-type sum **556,180**, blank minus sum **1,410**.
+- That 1,410 difference reproduces last session's independent research exactly (557,490 blank against a 556,080 sum). Stable across roughly sixteen hours, still unexplained, still not evidence of an eleventh type.
+- The crime aggregate succeeded in place at 16:18:55Z with 447,670 reports, 2001-01-01 through 2026-09-13, matching the separately observed value.
+- Database immutability re-confirmed: SHA-256 of `vehicles.sqlite`, `-shm` and `-wal` identical before and after run 2.
+- Only TOW and PVTTOW sample pages carry event dates; the other eight show none, consistent with 120 of 174 local CPD rows being undated.
 
 ### Exact restart checklist (supersedes the one above)
 
 1. Read `CLAUDE.md`, `docs/PLAN.md`, this ledger, `docs/SOURCES.md` and `docs/API.md`; run `git status --short --branch` before editing.
 2. `npm ci && npm run build && npm start` serves http://127.0.0.1:3001. Check for an existing listener before starting a second server.
-3. Re-check upstream without importing: `python3 -B -m ingestion source-audit --timeout 90 --delay 2 --retries 2`. Redirect stdout into ignored `data/research/` and check the exit code; **3** means a schema/consistency failure, **0** means the planned checks passed. Expect exit 3 while the FRGNREC inconsistency persists.
+3. Re-check upstream without importing: `python3 -B -m ingestion source-audit --timeout 90 --delay 2 --retries 2`. Redirect stdout into ignored `data/research/` and check the exit code; **3** means a schema/consistency failure, **0** means the planned checks passed. A non-zero exit can be intermittent upstream behavior, so re-run once before investigating the collector. The source can be slow: run 1 took 33 seconds and run 2 took 5 minutes 44 seconds for the same 12 requests.
 4. Re-check stored coverage separately with `python3 -m ingestion status` or `/api/meta`. Upstream advertised counts, retained rows and analytics totals are three different measurements.
 5. Verify with `npm test`, `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`, `npm run build` and `npm audit`.
 
@@ -134,5 +146,5 @@
 - Scope-aware per-type checkpoint resume. Only the newest source-wide run is resumable, so the earlier TOW checkpoint cannot be selected and `--refresh` would restart at page 1. This must be implemented before interleaving long per-type collections.
 - The full CPD traversal (over 15 hours at a two-second delay), hosting, TLS, scheduling or automatic refresh.
 - Verifying the meanings of CTYTAG, SIRVEH, FLNYVEH and FRGNREC. Four observed codes still have no authoritative label and none were invented.
-- Resolving the FRGNREC inconsistency upstream, or explaining the blank-versus-type-sum difference.
+- Resolving the intermittent FRGNREC fault upstream, or explaining the stable 1,410 blank-versus-type-sum difference.
 - Next exact action: decide between implementing scope-aware per-type resume and requesting an official archival export, then gate any long CPD collection on an explicit request budget.
