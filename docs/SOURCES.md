@@ -173,3 +173,35 @@ So a full traversal is **27,880 requests** and cannot be reduced by asking for l
 ### Measured throughput
 
 Ten sequential blank-search pages at a 1.5-second delay took 48.2 seconds — **4.82 s per request**, of which roughly 3.3 s is source time. At the project's default 2-second delay that is about **5.3 s per request, or ~41 hours** for the full traversal. Earlier audit runs saw per-request times between 3 s and 26 s, so treat this as an estimate, not a schedule.
+
+### The advertised total is not a reliable completion target (2026-09-21)
+
+Mid-traversal probing found the blank search's advertised record count **changing within a single sequence of requests**, minutes apart, in both sort directions:
+
+| Page probed | Advertised total |
+| ---: | ---: |
+| 1, 84, 85, 86, 17,515 | **350,306** |
+| 17,516, 17,517, 20,000, 27,879, 27,880 | **557,618** |
+
+Page 27,880 still returned a full 20 rows, so the archive itself is full size and the 350,306 figure was wrong — not a purge. Earlier the same day the count read 557,574, then 557,579, then 557,590. Treat it as a live, sometimes-degraded display, never as proof of how much exists.
+
+**Consequence for collection:** completion is decided by reaching a page with no Next link, not by dividing the advertised count by 20. A run must not be reported complete because it collected "enough" rows, and a drop in the advertised count must not be read as records being deleted.
+
+### Intermittent unparseable pages
+
+At page 85 the collector halted with `results table headers not found` (exit 3). The same page, refetched minutes later with the identical URL, parsed normally and returned 20 rows dated Nov 16–17, 2022. This matches the intermittent FRGNREC fault recorded above: the source occasionally serves a page that is not a results page.
+
+Failing closed is correct — the checkpoint must not advance past a page that was never parsed. But a single occurrence is not evidence of a schema change, so the supervising driver now retries an unparseable page up to four times at five-minute intervals and only stops for good if it never parses. Access denial (exit 4) remains an immediate, permanent stop.
+
+### Advertised per-type counts, for expectation-setting
+
+`TOW` is **not** the largest record type in this source:
+
+| Record type | Advertised |
+| --- | ---: |
+| PVTTOW (private tow) | 184,837 |
+| STLVEH (stolen vehicle) | 178,520 |
+| TOW (municipal tow) | 57,652 |
+| CTYTAG | 16,408 |
+
+A completed traversal should therefore show private tows first, CPD stolen-vehicle rows second, and municipal tows a distant third. Separately, the dashboard's Stolen Vehicle figure also carries 447,609 official theft reports from the Chicago Data Portal, so stolen-vehicle records will outnumber municipal tows by roughly an order of magnitude once collection finishes.
