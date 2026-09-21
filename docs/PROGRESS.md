@@ -271,4 +271,6 @@ Python **266 tests pass** (263 + three `SourceErrorPageTests`); frontend/API **1
 
 ### Next exact action
 
-Unchanged: let the crawl finish (~46 h from 17:20Z, so roughly 2026-09-23 15:00Z), then geocode and verify actual loaded date bounds against the advertised count before publishing any completeness claim. The per-chunk geocode keeps the map current meanwhile, so no manual pass is needed while it runs.
+Unchanged: let the crawl finish, then geocode and verify actual loaded date bounds against the advertised count before publishing any completeness claim. The per-chunk geocode keeps the map current meanwhile, so no manual pass is needed while it runs.
+
+Rate re-measured over a three-minute sample of the settled run at 17:50Z: **32 pages in 180 s, 5.63 s per page**, slightly faster than the 6.0 used above. From page 416 that leaves 27,465 pages, about **43 hours** — finishing roughly **2026-09-23 13:00Z**. Treat every such figure as an estimate: it assumes no long outage and no repeat of the bad windows at pages 85 and 340, each of which cost about half an hour before the fix.
