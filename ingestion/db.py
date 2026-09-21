@@ -194,7 +194,12 @@ class Run:
 
 
 def recover_abandoned_runs(conn: sqlite3.Connection, source_id: str) -> int:
-    """Marks previously crashed runs as interrupted partials, never as complete."""
+    """Marks previously crashed runs as interrupted partials, never as complete.
+
+    Callers MUST already hold this source's advisory lock (``ingestion.locks.source_lock``).
+    Without it a second collector would relabel a live run as crashed and both processes would
+    then advance the same cursor.
+    """
     cursor = conn.execute(
         "UPDATE import_runs SET status = 'partial', reason = COALESCE(reason, 'interrupted'), "
         "finished_at = COALESCE(finished_at, ?) WHERE source_id = ? AND status = 'running'",
@@ -203,12 +208,34 @@ def recover_abandoned_runs(conn: sqlite3.Connection, source_id: str) -> int:
     return cursor.rowcount or 0
 
 
-def find_resumable_run(conn: sqlite3.Connection, source_id: str) -> Optional[sqlite3.Row]:
+# An unfinished run in any of these states still owns a durable cursor worth continuing.
+# A transient network failure must not throw that cursor away and restart from scratch.
+RESUMABLE_STATUSES = ("running", "partial", "failed", "unavailable")
+
+
+def latest_run(conn: sqlite3.Connection, source_id: str) -> Optional[sqlite3.Row]:
     return conn.execute(
-        "SELECT * FROM import_runs WHERE source_id = ? AND status IN ('running', 'partial') "
-        "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        "SELECT * FROM import_runs WHERE source_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
         (source_id,),
     ).fetchone()
+
+
+def find_resumable_run(conn: sqlite3.Connection, source_id: str) -> Optional[sqlite3.Row]:
+    """The latest run for this source, if it is still resumable.
+
+    Only the latest run is ever considered. Scanning further back would let an old partial run
+    resurface behind a newer completed refresh and reopen coverage that has since been
+    superseded. A run recorded under a different schema version is not resumed either: its
+    cursor was written by code this collector cannot vouch for, so a fresh run starts instead.
+    """
+    row = latest_run(conn, source_id)
+    if row is None:
+        return None
+    if row["status"] not in RESUMABLE_STATUSES:
+        return None
+    if (row["schema_version"] or "") != SCHEMA_VERSION:
+        return None
+    return row
 
 
 def start_run(
@@ -254,7 +281,8 @@ def resume_or_start_run(
     """Resumes the latest compatible unfinished run, or starts a new one.
 
     A deliberate ``refresh`` always starts a new run from the beginning. Resuming with
-    different query settings is rejected rather than silently mixing two scopes.
+    different query settings is rejected rather than silently mixing two scopes, so a changed
+    date range or page size is an explicit operator decision.
     """
     if not refresh:
         existing = find_resumable_run(conn, source_id)

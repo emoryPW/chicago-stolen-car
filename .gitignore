@@ -16,6 +16,11 @@ data/
 artifacts/
 *.sqlite*
 *.db
+*.db-*
+.npmrc
+.pypirc
+*.p12
+*.pfx
 *.log
 *cookies*
 *.har

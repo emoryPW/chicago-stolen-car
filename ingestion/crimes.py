@@ -8,8 +8,9 @@ checkpoint and replays the boundary page.
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlencode
 
 from . import CRIME_SOURCE_ID
@@ -34,12 +35,56 @@ DEFAULT_YEARS = 5
 REQUIRED_FIELDS = ("id", "date")
 
 
+MIN_YEAR = 1900
+MAX_YEAR = 2999
+_ROW_ID = re.compile(r"^\d{1,18}$")
+
+
+def chicago_today(now: Optional[datetime] = None) -> date:
+    """Today's Chicago calendar date.
+
+    Event dates are Chicago local days, so a bound derived from the machine's own clock or
+    from UTC could name a day that has not started (or has already ended) locally. When the
+    system carries no tz database the fixed CST offset is used; the bound is inclusive, so the
+    worst case near midnight is one extra empty day, never a silently dropped one.
+    """
+    now = now or datetime.now(timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        return now.astimezone(ZoneInfo("America/Chicago")).date()
+    except Exception:  # pragma: no cover - depends on the host tz database
+        return (now - timedelta(hours=6)).date()
+
+
 def default_since(today: Optional[date] = None) -> str:
-    today = today or date.today()
+    today = today or chicago_today()
     try:
         return today.replace(year=today.year - DEFAULT_YEARS).isoformat()
     except ValueError:  # 29 February
         return today.replace(year=today.year - DEFAULT_YEARS, day=28).isoformat()
+
+
+def default_until(today: Optional[date] = None) -> str:
+    """Runs are always bounded at both ends, so a resumed run has a fixed, recorded scope."""
+    return (today or chicago_today()).isoformat()
+
+
+def row_id(value: Any) -> int:
+    """Strict numeric dataset row id used as the keyset cursor.
+
+    Keyset pagination is only safe while ids are numeric and ascending. Anything else means
+    the source changed shape, and guessing would either skip rows or loop forever.
+    """
+    if isinstance(value, bool) or value is None:
+        raise ParseError("row id is missing or not numeric")
+    if isinstance(value, int):
+        text = str(value)
+    else:
+        text = squash(str(value))
+    if not _ROW_ID.match(text):
+        raise ParseError("row id is missing or not numeric")
+    return int(text)
 
 
 def build_url(since: str, until: Optional[str], last_id: int, page_size: int) -> str:
@@ -169,8 +214,18 @@ def import_crimes(
                 status, reason = "complete", "traversal_complete"
                 break
 
+            # Keyset safety: ids must be numeric, strictly increasing within the page and
+            # strictly beyond the previous cursor. A repeated, reordered or malformed page
+            # fails here, before commit_page, so the checkpoint never advances and
+            # --all-pages cannot spin forever on the same rows.
+            ids = [row_id(row.get("id")) for row in rows]
+            if any(later <= earlier for earlier, later in zip(ids, ids[1:])):
+                raise ParseError("source returned row ids that do not strictly increase")
+            if ids[0] <= last_id:
+                raise ParseError("source returned rows at or before the pagination cursor")
+
             records = [to_record(row) for row in rows]
-            next_id = max(int(float(row["id"])) for row in rows)
+            next_id = ids[-1]
             cursor = {"prev_id": last_id, "last_id": next_id}
             commit_page(conn, run, records, salt, True, cursor, public_id)
             pages += 1

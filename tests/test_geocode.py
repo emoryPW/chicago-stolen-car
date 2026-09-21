@@ -108,6 +108,52 @@ class GeocodeTests(unittest.TestCase):
         ).fetchone()
         self.assertIsNone(row["latitude"])
 
+    def test_removing_the_supporting_crime_unmaps_the_derived_point(self):
+        # A derived position is a cache of the centroid table. When the only official row
+        # that supported a block goes away, the map point must go with it rather than
+        # lingering as an unsupported dot.
+        self.add(self.crime("C1", "022XX N EXAMPLE AVE", 41.90, -87.80))
+        self.add(self.cpd("T1", "022XX N EXAMPLE AVE"))
+        self.assertEqual(geocode(self.conn)["records_assigned"], 1)
+
+        self.conn.execute("DELETE FROM events WHERE source_row_key = 'C1'")
+        summary = geocode(self.conn)
+        self.assertEqual(summary["block_centroids"], 0)
+        self.assertEqual(summary["records_invalidated"], 1)
+        row = self.conn.execute(
+            "SELECT latitude, longitude, location_method FROM events WHERE source_id = ?",
+            (CPD_SOURCE_ID,),
+        ).fetchone()
+        self.assertIsNone(row["latitude"])
+        self.assertIsNone(row["longitude"])
+        self.assertEqual(row["location_method"], "unmapped")
+
+    def test_correcting_the_supporting_crime_moves_support_to_the_new_block(self):
+        self.add(self.crime("C1", "022XX N EXAMPLE AVE", 41.90, -87.80))
+        self.add(self.cpd("T1", "022XX N EXAMPLE AVE"))
+        geocode(self.conn)
+
+        # The official row is corrected onto a different block.
+        self.add(self.crime("C1", "033XX S OTHER ST", 41.83, -87.62))
+        summary = geocode(self.conn)
+        self.assertEqual(summary["records_invalidated"], 1)
+        row = self.conn.execute(
+            "SELECT latitude, location_method FROM events WHERE source_id = ?",
+            (CPD_SOURCE_ID,),
+        ).fetchone()
+        self.assertIsNone(row["latitude"])
+        self.assertEqual(row["location_method"], "unmapped")
+
+    def test_invalidation_never_clears_authoritative_source_coordinates(self):
+        self.add(self.crime("C1", "022XX N EXAMPLE AVE", 41.90, -87.80))
+        self.conn.execute("DELETE FROM block_centroids")
+        geocode(self.conn)
+        row = self.conn.execute(
+            "SELECT latitude, location_method FROM events WHERE source_row_key = 'C1'"
+        ).fetchone()
+        self.assertAlmostEqual(row["latitude"], 41.90)
+        self.assertEqual(row["location_method"], "source")
+
     def test_geocoding_is_repeatable(self):
         self.add(self.crime("C1", "022XX N EXAMPLE AVE", 41.90, -87.80))
         self.add(self.cpd("T1", "022XX N EXAMPLE AVE"))

@@ -1,6 +1,6 @@
 # Chicago Vehicle Atlas — implementation plan
 
-Created: 2026-09-20. Status: source investigation verified in docs/SOURCES.md; planning review approved subject to the acceptance criteria in docs/PLANNING-REVIEW.md.
+Created: 2026-09-20. Status: implementation and local verification complete; final GitHub publication/CI tracked in docs/PROGRESS.md. Historical theft coverage is 2001–2026; CPD tow/other records remain an explicitly partial sample, not a full historical tow archive.
 
 ## Goal
 An independent, modern Chicago vehicle-event explorer with an OpenStreetMap basemap, block-level event locations, arbitrary combinations of municipal tow (TOW), private tow (PVTTOW), stolen vehicle (STLVEH), and other source record types; density heatmap; date filters; accessible records table; clear source provenance. Target at least three years of history, preferably more where officially available.

@@ -1,9 +1,11 @@
 """HTTP client tests using a fake opener. No network request is made."""
 
+import http.client
+import socket
 import unittest
 import urllib.error
 
-from ingestion.http_client import AccessDenied, HttpClient, RequestFailed
+from ingestion.http_client import MAX_RETRY_AFTER, AccessDenied, HttpClient, RequestFailed
 
 
 class FakeResponse:
@@ -36,8 +38,10 @@ class FakeOpener:
         return outcome
 
 
-def http_error(code):
-    return urllib.error.HTTPError("https://example.invalid/", code, "simulated", {}, None)
+def http_error(code, headers=None):
+    return urllib.error.HTTPError(
+        "https://example.invalid/", code, "simulated", headers if headers is not None else {}, None
+    )
 
 
 def client(outcomes, **kwargs):
@@ -109,6 +113,75 @@ class HttpClientTests(unittest.TestCase):
         instance.get("https://example.invalid/1")
         instance.get("https://example.invalid/2")
         self.assertEqual(sleeps, [2.0])
+
+
+class TimeoutTests(unittest.TestCase):
+    """The live CPD failure: Python 3.9 raises socket.timeout, which is NOT a TimeoutError
+    there, so it escaped the retry loop as an unhandled traceback."""
+
+    def test_socket_timeout_is_retried_and_then_succeeds(self):
+        instance, _ = client([socket.timeout("timed out"), FakeResponse("ok")])
+        response = instance.get("https://example.invalid/")
+        self.assertIn("ok", response.body)
+        self.assertEqual(instance.requests_made, 2)
+
+    def test_socket_timeout_exhausts_the_bounded_budget_as_a_request_failure(self):
+        instance, _ = client([socket.timeout("timed out")] * 3, max_attempts=3)
+        with self.assertRaises(RequestFailed):
+            instance.get("https://example.invalid/")
+        self.assertEqual(instance.requests_made, 3)
+
+    def test_builtin_timeout_error_is_also_retried(self):
+        instance, _ = client([TimeoutError("timed out"), FakeResponse("ok")])
+        self.assertIn("ok", instance.get("https://example.invalid/").body)
+
+    def test_mid_response_disconnects_are_retried(self):
+        for error in (
+            http.client.IncompleteRead(b"partial"),
+            http.client.RemoteDisconnected("remote end closed connection"),
+            ConnectionResetError("connection reset"),
+        ):
+            instance, _ = client([error, FakeResponse("ok")])
+            self.assertIn("ok", instance.get("https://example.invalid/").body)
+            self.assertEqual(instance.requests_made, 2)
+
+    def test_failure_message_carries_no_url_or_source_text(self):
+        instance, _ = client([socket.timeout("timed out reading https://example.invalid/x")], max_attempts=1)
+        with self.assertRaises(RequestFailed) as caught:
+            instance.get("https://example.invalid/secret-query")
+        message = str(caught.exception)
+        self.assertNotIn("example.invalid", message)
+        self.assertNotIn("secret-query", message)
+
+
+class RetryAfterTests(unittest.TestCase):
+    def test_a_valid_retry_after_is_honoured_for_429(self):
+        instance, sleeps = client([http_error(429, {"Retry-After": "7"}), FakeResponse("ok")], delay=2.0)
+        self.assertIn("ok", instance.get("https://example.invalid/").body)
+        self.assertIn(7.0, sleeps)
+        self.assertNotIn(2.5, sleeps)  # exponential backoff was not used instead
+
+    def test_a_valid_retry_after_is_honoured_for_503(self):
+        instance, sleeps = client([http_error(503, {"Retry-After": "3"}), FakeResponse("ok")], delay=2.0)
+        self.assertIn("ok", instance.get("https://example.invalid/").body)
+        self.assertIn(3.0, sleeps)
+
+    def test_an_excessive_retry_after_is_capped(self):
+        instance, sleeps = client([http_error(429, {"Retry-After": "86400"}), FakeResponse("ok")], delay=2.0)
+        instance.get("https://example.invalid/")
+        self.assertIn(MAX_RETRY_AFTER, sleeps)
+
+    def test_malformed_retry_after_falls_back_to_backoff(self):
+        for value in ("soon", "-5", "Wed, 21 Oct 2026 07:28:00 GMT", "", "3.5"):
+            instance, sleeps = client([http_error(429, {"Retry-After": value}), FakeResponse("ok")], delay=2.0)
+            self.assertIn("ok", instance.get("https://example.invalid/").body)
+            self.assertIn(2.5, sleeps)
+
+    def test_retry_after_on_a_non_retryable_status_is_ignored(self):
+        instance, _ = client([http_error(403, {"Retry-After": "5"})])
+        with self.assertRaises(AccessDenied):
+            instance.get("https://example.invalid/")
+        self.assertEqual(instance.requests_made, 1)
 
 
 if __name__ == "__main__":

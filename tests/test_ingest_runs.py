@@ -18,6 +18,7 @@ from ingestion.db import (
     connect,
     delete_source_rows,
     ensure_salt,
+    find_resumable_run,
     recover_abandoned_runs,
     upsert_event,
 )
@@ -211,15 +212,148 @@ class CrimeImportTests(IngestTestCase):
         self.assertEqual(run["status"], "failed")
         self.assertEqual(run["reason"], "request_failed")
         self.assertEqual(run["pages_committed"], 1)
+        failed_run_id = run["id"]
 
         recover_abandoned_runs(self.conn, CRIME_SOURCE_ID)
         resume_client = StubClient([crime_rows(1, 2), crime_rows(3, 1)])
-        # A failed run is not resumable, so a new run starts from the requested beginning.
+        # A network failure must not discard the durable cursor: the same run continues from
+        # its last committed page instead of re-walking the whole scope.
         summary = import_crimes(
             self.conn, resume_client, since="2026-01-01", page_size=2, max_pages=5, log=lambda m: None
         )
         self.assertEqual(summary["status"], "complete")
+        self.assertEqual(summary["run_id"], failed_run_id)
+        self.assertEqual(self.latest_run()["id"], failed_run_id)
         self.assertEqual(self.count_events(), 3)
+
+    def test_a_failed_run_resumes_from_its_committed_page_not_from_scratch(self):
+        rows = crime_rows(1, 2)
+        client = StubClient([rows, RequestFailed("simulated network failure")])
+        with self.assertRaises(RequestFailed):
+            import_crimes(
+                self.conn, client, since="2026-01-01", page_size=2, max_pages=5, log=lambda m: None
+            )
+        cursor = json.loads(self.latest_run()["cursor"])
+        self.assertEqual(cursor["last_id"], 2)
+
+        resume_client = StubClient([crime_rows(1, 2), crime_rows(3, 1)])
+        import_crimes(
+            self.conn, resume_client, since="2026-01-01", page_size=2, max_pages=5, log=lambda m: None
+        )
+        # Replays the boundary page (prev_id = 0), then continues past it: two requests, not
+        # a full restart plus a duplicate traversal.
+        self.assertEqual(len(resume_client.urls), 2)
+        self.assertIn("id+%3E+0", resume_client.urls[0])
+        self.assertIn("id+%3E+2", resume_client.urls[1])
+
+    def test_an_older_partial_never_resurfaces_behind_a_newer_complete_run(self):
+        # An abandoned bounded run...
+        import_crimes(
+            self.conn,
+            StubClient([crime_rows(1, 2)]),
+            since="2026-01-01",
+            page_size=2,
+            max_pages=1,
+            log=lambda m: None,
+        )
+        old_partial = self.latest_run()
+        self.assertEqual(old_partial["status"], "partial")
+
+        # ...then a deliberate refresh that finishes the whole scope.
+        import_crimes(
+            self.conn,
+            StubClient([crime_rows(1, 2), crime_rows(3, 1)]),
+            since="2026-01-01",
+            page_size=2,
+            max_pages=5,
+            refresh=True,
+            log=lambda m: None,
+        )
+        completed = self.latest_run()
+        self.assertEqual(completed["status"], "complete")
+        self.assertNotEqual(completed["id"], old_partial["id"])
+
+        # The next invocation must start fresh, not reopen the superseded partial run.
+        self.assertIsNone(find_resumable_run(self.conn, CRIME_SOURCE_ID))
+        import_crimes(
+            self.conn,
+            StubClient([crime_rows(1, 2), crime_rows(3, 1)]),
+            since="2026-01-01",
+            page_size=2,
+            max_pages=5,
+            log=lambda m: None,
+        )
+        newest = self.latest_run()
+        self.assertNotIn(newest["id"], (old_partial["id"], completed["id"]))
+        self.assertEqual(newest["status"], "complete")
+
+    def test_a_run_recorded_under_another_schema_version_is_not_resumed(self):
+        import_crimes(
+            self.conn,
+            StubClient([crime_rows(1, 2)]),
+            since="2026-01-01",
+            page_size=2,
+            max_pages=1,
+            log=lambda m: None,
+        )
+        stale = self.latest_run()["id"]
+        self.conn.execute(
+            "UPDATE import_runs SET schema_version = '0' WHERE id = ?", (stale,)
+        )
+        self.assertIsNone(find_resumable_run(self.conn, CRIME_SOURCE_ID))
+        import_crimes(
+            self.conn,
+            StubClient([crime_rows(1, 2), crime_rows(3, 1)]),
+            since="2026-01-01",
+            page_size=2,
+            max_pages=5,
+            log=lambda m: None,
+        )
+        self.assertNotEqual(self.latest_run()["id"], stale)
+
+    def test_a_repeated_page_fails_without_advancing_the_checkpoint(self):
+        # The source hands back the same ids again: advancing would loop forever under
+        # --all-pages, so the run halts instead.
+        client = StubClient([crime_rows(1, 2), crime_rows(1, 2)])
+        with self.assertRaises(ParseError):
+            import_crimes(
+                self.conn, client, since="2026-01-01", page_size=2, max_pages=50, log=lambda m: None
+            )
+        run = self.latest_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "schema_changed")
+        self.assertEqual(run["pages_committed"], 1)
+        self.assertEqual(json.loads(run["cursor"])["last_id"], 2)
+
+    def test_non_increasing_ids_within_a_page_halt_the_run(self):
+        rows = crime_rows(1, 2)
+        rows[0]["id"], rows[1]["id"] = "9", "5"
+        client = StubClient([rows])
+        with self.assertRaises(ParseError):
+            import_crimes(
+                self.conn, client, since="2026-01-01", page_size=2, max_pages=5, log=lambda m: None
+            )
+        self.assertEqual(self.count_events(), 0)
+        self.assertEqual(self.latest_run()["pages_committed"], 0)
+
+    def test_malformed_row_ids_halt_the_run_with_a_sanitized_message(self):
+        for bad in ("abc", "", "12.5", "-3", None):
+            rows = crime_rows(1, 1)
+            rows[0]["id"] = bad
+            client = StubClient([rows])
+            with self.assertRaises(ParseError) as caught:
+                import_crimes(
+                    self.conn,
+                    client,
+                    since="2026-01-01",
+                    page_size=2,
+                    max_pages=5,
+                    refresh=True,
+                    log=lambda m: None,
+                )
+            if bad:
+                self.assertNotIn(str(bad), str(caught.exception))
+            self.assertEqual(self.count_events(), 0)
 
     def test_changed_schema_halts_without_advancing_the_checkpoint(self):
         broken = [{"case_number": "ZZ0000001", "date": "2026-01-05T12:00:00.000"}]

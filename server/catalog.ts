@@ -70,6 +70,25 @@ export function describeType(code: string): TypeDefinition {
   };
 }
 
+/**
+ * Allowlist for the public `latestRun.reason` field. Anything the ledger holds that is not
+ * one of these short codes is published as null: a reason string is never a channel for raw
+ * error text, request URLs or private filters, even if a future collector writes one there.
+ */
+export const PUBLIC_RUN_REASONS = new Set<string>([
+  'budget_reached',
+  'schema_changed',
+  'access_denied',
+  'interrupted',
+  'request_failed',
+  'traversal_complete',
+]);
+
+export function publicRunReason(reason: string | null): string | null {
+  if (reason === null) return null;
+  return PUBLIC_RUN_REASONS.has(reason) ? reason : null;
+}
+
 export const WARNINGS = {
   recordsNotIncidents:
     'Counts are source records, not unique crimes or unique vehicles. One incident can produce several records and one case can involve several vehicles.',

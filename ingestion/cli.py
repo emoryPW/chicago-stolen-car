@@ -4,6 +4,12 @@
 
 Every collection subcommand is bounded by default. Large crawls require an explicit operator
 opt-in (--all-pages), and interruption records a partial run rather than a fake success.
+
+One collector at a time per source and database: each run takes an advisory lock beside the
+database file. Run `geocode` once after the imports you want have finished, not concurrently.
+
+Exit codes: 0 ok, 2 resume/schema problem, 3 parse failure, 4 access denied, 5 request
+failure, 6 another collector holds the lock, 130 interrupted.
 """
 
 from __future__ import annotations
@@ -17,12 +23,29 @@ from typing import Any, Dict, List, Optional
 
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
-from .cpd import import_cpd
-from .crimes import DEFAULT_PAGE_SIZE, default_since, import_crimes
+from .cpd import import_cpd, repair_future_dates
+from .crimes import (
+    DEFAULT_PAGE_SIZE,
+    MAX_YEAR,
+    MIN_YEAR,
+    chicago_today,
+    default_since,
+    default_until,
+    import_crimes,
+)
 from .db import DEFAULT_DB_PATH, ResumeMismatch, SchemaMismatch, connect, delete_source_rows, recover_abandoned_runs
 from .geocode import geocode
-from .http_client import DEFAULT_DELAY, AccessDenied, HttpClient, RequestFailed
+from .http_client import DEFAULT_DELAY, DEFAULT_TIMEOUT, AccessDenied, HttpClient, RequestFailed
+from .locks import LockUnavailable, source_lock
 from .normalize import ParseError, valid_date
+
+# Upper bounds exist so a typo cannot turn into an unbounded or absurd request.
+MAX_PAGE_SIZE = 50000
+MAX_PAGE_BUDGET = 1000000
+MAX_DELAY = 3600.0
+MIN_TIMEOUT = 0.1
+MAX_TIMEOUT = 600.0
+MAX_RETRIES = 10
 
 _stop_requested = False
 
@@ -31,15 +54,18 @@ def _install_signal_handler() -> None:
     def handler(signum, frame):  # noqa: ANN001 - signal handler signature
         global _stop_requested
         if _stop_requested:
-            print("\n[ingest] second interrupt: exiting immediately", file=sys.stderr)
+            print("\n[ingest] second signal: exiting immediately", file=sys.stderr)
             raise KeyboardInterrupt
         _stop_requested = True
         print(
-            "\n[ingest] interrupt received: finishing the current page, then recording a partial run",
+            "\n[ingest] stop requested: finishing the current page, then recording a partial run",
             file=sys.stderr,
         )
 
     signal.signal(signal.SIGINT, handler)
+    # SIGTERM gets the same graceful treatment, so a supervisor stopping the job still leaves
+    # a committed page and an honest partial run rather than a torn checkpoint.
+    signal.signal(signal.SIGTERM, handler)
 
 
 def _should_stop() -> bool:
@@ -53,7 +79,40 @@ def _parse_date_arg(value: str, name: str) -> str:
     year, month, day = (int(part) for part in parts)
     if not valid_date(year, month, day):
         raise SystemExit("--{} is not a real calendar date".format(name))
+    # Rejects 0000-01-01 and other overflow years that a date filter would accept but no
+    # source could ever return.
+    if year < MIN_YEAR or year > MAX_YEAR:
+        raise SystemExit(
+            "--{} must fall between {} and {}".format(name, MIN_YEAR, MAX_YEAR)
+        )
     return value
+
+
+def _bounded_int(value: int, name: str, minimum: int, maximum: int) -> int:
+    if value < minimum or value > maximum:
+        raise SystemExit("--{} must be between {} and {}".format(name, minimum, maximum))
+    return value
+
+
+def _bounded_float(value: float, name: str, minimum: float, maximum: float) -> float:
+    # argparse already rejects non-numeric text, but 'inf' and 'nan' parse as floats.
+    if value != value or value in (float("inf"), float("-inf")):
+        raise SystemExit("--{} must be a finite number".format(name))
+    if value < minimum or value > maximum:
+        raise SystemExit("--{} must be between {} and {}".format(name, minimum, maximum))
+    return value
+
+
+def _validate_http(args: argparse.Namespace) -> None:
+    _bounded_float(args.delay, "delay", 0.0, MAX_DELAY)
+    _bounded_float(args.timeout, "timeout", MIN_TIMEOUT, MAX_TIMEOUT)
+    _bounded_int(args.retries, "retries", 1, MAX_RETRIES)
+
+
+def _page_budget(args: argparse.Namespace) -> Optional[int]:
+    if args.all_pages:
+        return None
+    return _bounded_int(args.max_pages, "max-pages", 1, MAX_PAGE_BUDGET)
 
 
 def _client(args: argparse.Namespace, extra_headers: Optional[Dict[str, str]] = None) -> HttpClient:
@@ -62,6 +121,13 @@ def _client(args: argparse.Namespace, extra_headers: Optional[Dict[str, str]] = 
 
 def _print_summary(summary: Dict[str, Any]) -> None:
     print(json.dumps(summary, indent=2, sort_keys=True))
+
+
+def _run_geocode(db_path: str, conn) -> None:
+    """Geocoding rewrites derived positions for every source, so it serializes on its own
+    lock. Always acquired after a source lock, never before, so the order cannot deadlock."""
+    with source_lock(db_path, "geocode"):
+        _print_summary(geocode(conn))
 
 
 def cmd_init_db(args: argparse.Namespace) -> int:
@@ -74,73 +140,106 @@ def cmd_init_db(args: argparse.Namespace) -> int:
 
 
 def cmd_crimes(args: argparse.Namespace) -> int:
+    _validate_http(args)
+    _bounded_int(args.page_size, "page-size", 1, MAX_PAGE_SIZE)
+    max_pages = _page_budget(args)
     since = _parse_date_arg(args.since, "since") if args.since else default_since()
-    until = _parse_date_arg(args.until, "until") if args.until else None
-    if until and until < since:
+    # Both ends are always bound, so the run has one fixed recorded scope. The default upper
+    # bound moves with the Chicago calendar day; a run started under a different bound is not
+    # silently reused, it fails as a resume mismatch.
+    until = _parse_date_arg(args.until, "until") if args.until else default_until()
+    if until < since:
         raise SystemExit("--until must not be earlier than --since")
 
-    conn = connect(args.db)
-    try:
-        recover_abandoned_runs(conn, CRIME_SOURCE_ID)
-        if args.reset:
-            removed = delete_source_rows(conn, CRIME_SOURCE_ID)
-            print("[crimes] reset removed {} previously imported rows".format(removed))
-        headers = {}
-        token = os.environ.get("SOCRATA_APP_TOKEN", "").strip()
-        if token:
-            headers["X-App-Token"] = token
-        max_pages = None if args.all_pages else args.max_pages
-        summary = import_crimes(
-            conn,
-            _client(args, headers),
-            since=since,
-            until=until,
-            page_size=args.page_size,
-            max_pages=max_pages,
-            refresh=args.refresh or args.reset,
-            should_stop=_should_stop,
-        )
-        _print_summary(summary)
-        if args.geocode:
-            _print_summary(geocode(conn))
-        return 0 if summary["status"] in ("complete", "partial") else 1
-    finally:
-        conn.close()
+    # The lock is taken before recovery so a running collector cannot be relabelled crashed.
+    with source_lock(args.db, CRIME_SOURCE_ID):
+        conn = connect(args.db)
+        try:
+            recover_abandoned_runs(conn, CRIME_SOURCE_ID)
+            if args.reset:
+                removed = delete_source_rows(conn, CRIME_SOURCE_ID)
+                print("[crimes] reset removed {} previously imported rows".format(removed))
+            headers = {}
+            token = os.environ.get("SOCRATA_APP_TOKEN", "").strip()
+            if token:
+                headers["X-App-Token"] = token
+            summary = import_crimes(
+                conn,
+                _client(args, headers),
+                since=since,
+                until=until,
+                page_size=args.page_size,
+                max_pages=max_pages,
+                refresh=args.refresh or args.reset,
+                should_stop=_should_stop,
+            )
+            _print_summary(summary)
+            if args.geocode:
+                _run_geocode(args.db, conn)
+            return 0 if summary["status"] in ("complete", "partial") else 1
+        finally:
+            conn.close()
 
 
 def cmd_cpd(args: argparse.Namespace) -> int:
-    conn = connect(args.db)
-    try:
-        recover_abandoned_runs(conn, CPD_SOURCE_ID)
-        if args.reset:
-            removed = delete_source_rows(conn, CPD_SOURCE_ID)
-            print("[cpd] reset removed {} previously imported rows".format(removed))
-        max_pages = None if args.all_pages else args.max_pages
-        if args.all_pages:
-            print(
-                "[cpd] --all-pages: traversing every offset page sequentially. This source has "
-                "hundreds of thousands of rows at 20 rows per page; expect many hours."
+    _validate_http(args)
+    max_pages = _page_budget(args)
+    with source_lock(args.db, CPD_SOURCE_ID):
+        conn = connect(args.db)
+        try:
+            recover_abandoned_runs(conn, CPD_SOURCE_ID)
+            if args.reset:
+                removed = delete_source_rows(conn, CPD_SOURCE_ID)
+                print("[cpd] reset removed {} previously imported rows".format(removed))
+            if args.all_pages:
+                print(
+                    "[cpd] --all-pages: traversing every offset page sequentially. This source has "
+                    "hundreds of thousands of rows at 20 rows per page; expect many hours."
+                )
+            summary = import_cpd(
+                conn,
+                _client(args),
+                max_pages=max_pages,
+                record_type=args.type,
+                refresh=args.refresh or args.reset,
+                should_stop=_should_stop,
             )
-        summary = import_cpd(
-            conn,
-            _client(args),
-            max_pages=max_pages,
-            record_type=args.type,
-            refresh=args.refresh or args.reset,
-            should_stop=_should_stop,
-        )
-        _print_summary(summary)
-        if args.geocode:
-            _print_summary(geocode(conn))
-        return 0 if summary["status"] in ("complete", "partial") else 1
-    finally:
-        conn.close()
+            _print_summary(summary)
+            if args.geocode:
+                _run_geocode(args.db, conn)
+            return 0 if summary["status"] in ("complete", "partial") else 1
+        finally:
+            conn.close()
+
+
+def cmd_repair_future_dates(args: argparse.Namespace) -> int:
+    """Corrects already-imported Find My Car rows whose reported tow date is in the future.
+
+    Takes the same source lock as a collection run, so it cannot overlap one. Only a count is
+    printed: the affected rows are never identified.
+    """
+    as_of = chicago_today()
+    with source_lock(args.db, CPD_SOURCE_ID):
+        conn = connect(args.db)
+        try:
+            repaired = repair_future_dates(conn, as_of)
+            _print_summary(
+                {
+                    "source": CPD_SOURCE_ID,
+                    "as_of": as_of.isoformat(),
+                    "records_repaired": repaired,
+                }
+            )
+            return 0
+        finally:
+            conn.close()
 
 
 def cmd_geocode(args: argparse.Namespace) -> int:
+    # Run this once after the imports you want have finished.
     conn = connect(args.db)
     try:
-        _print_summary(geocode(conn))
+        _run_geocode(args.db, conn)
         return 0
     finally:
         conn.close()
@@ -186,10 +285,25 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 
 def _add_http(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--delay", type=float, default=DEFAULT_DELAY, help="seconds between sequential requests (default 2.0)"
+        "--delay",
+        type=float,
+        default=DEFAULT_DELAY,
+        help="seconds between sequential requests, 0-{:.0f} (default {:.1f})".format(MAX_DELAY, DEFAULT_DELAY),
     )
-    parser.add_argument("--timeout", type=float, default=30.0, help="per-request timeout in seconds")
-    parser.add_argument("--retries", type=int, default=4, help="bounded attempts per request")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help="per-request timeout in seconds, {:.1f}-{:.0f} (default {:.0f})".format(
+            MIN_TIMEOUT, MAX_TIMEOUT, DEFAULT_TIMEOUT
+        ),
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=4,
+        help="bounded attempts per request, 1-{} (default 4)".format(MAX_RETRIES),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -203,10 +317,28 @@ def build_parser() -> argparse.ArgumentParser:
     crimes = sub.add_parser("crimes", help="import official motor vehicle theft reports")
     _add_common(crimes)
     _add_http(crimes)
-    crimes.add_argument("--since", help="inclusive start date YYYY-MM-DD (default: five years ago)")
-    crimes.add_argument("--until", help="inclusive end date YYYY-MM-DD (default: no upper bound)")
-    crimes.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE, help="rows per request")
-    crimes.add_argument("--max-pages", type=int, default=10, help="page budget for this run (default 10)")
+    crimes.add_argument(
+        "--since",
+        help="inclusive start date YYYY-MM-DD, {}-{} (default: five years ago)".format(MIN_YEAR, MAX_YEAR),
+    )
+    crimes.add_argument(
+        "--until",
+        help="inclusive end date YYYY-MM-DD (default: today's Chicago date). Changing either "
+        "bound changes the run scope, so an unfinished run with different bounds is refused "
+        "rather than resumed; pass --refresh to start a new one.",
+    )
+    crimes.add_argument(
+        "--page-size",
+        type=int,
+        default=DEFAULT_PAGE_SIZE,
+        help="rows per request, 1-{} (default {})".format(MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE),
+    )
+    crimes.add_argument(
+        "--max-pages",
+        type=int,
+        default=10,
+        help="page budget for this run, 1-{} (default 10)".format(MAX_PAGE_BUDGET),
+    )
     crimes.add_argument("--all-pages", action="store_true", help="operator opt-in: no page budget")
     crimes.add_argument("--refresh", action="store_true", help="start a new run from the beginning")
     crimes.add_argument("--reset", action="store_true", help="delete this source's rows, then reimport")
@@ -217,7 +349,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(cpd)
     _add_http(cpd)
     cpd.add_argument(
-        "--max-pages", type=int, default=CPD_DEFAULT_MAX_PAGES, help="page budget for this run (default 10)"
+        "--max-pages",
+        type=int,
+        default=CPD_DEFAULT_MAX_PAGES,
+        help="page budget for this run, 1-{} (default {})".format(MAX_PAGE_BUDGET, CPD_DEFAULT_MAX_PAGES),
     )
     cpd.add_argument("--all-pages", action="store_true", help="operator opt-in: no page budget (very long)")
     cpd.add_argument("--type", help="record type filter, e.g. STLVEH, TOW, PVTTOW")
@@ -226,7 +361,26 @@ def build_parser() -> argparse.ArgumentParser:
     cpd.add_argument("--geocode", action="store_true", help="assign block centroids after import")
     cpd.set_defaults(func=cmd_cpd)
 
-    geo = sub.add_parser("geocode", help="rebuild block centroids and assign them")
+    repair = sub.add_parser(
+        "repair-future-dates",
+        help="clear event dates on already-imported Find My Car rows whose reported tow date is "
+        "later than today's Chicago date, preserving the original date in the description; "
+        "records are kept and no date is inferred",
+        description="Repairs Find My Car rows already in the database whose reported tow date "
+        "is later than the current Chicago date (America/Chicago). Every record is retained: "
+        "the future date is cleared from the event date columns and the original ISO source "
+        "date is preserved in the public description, marked future-dated and unverified and "
+        "excluded from date filters and trends. No date is inferred, no network request is "
+        "made, and only the number of repaired records is reported.",
+    )
+    _add_common(repair)
+    repair.set_defaults(func=cmd_repair_future_dates)
+
+    geo = sub.add_parser(
+        "geocode",
+        help="rebuild block centroids, drop derived positions that lost their support, and "
+        "reassign; run once after imports finish",
+    )
     _add_common(geo)
     geo.set_defaults(func=cmd_geocode)
 
@@ -248,6 +402,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except SchemaMismatch as error:
         print("[ingest] schema problem: {}".format(error), file=sys.stderr)
         return 2
+    except LockUnavailable as error:
+        print("[ingest] {}".format(error), file=sys.stderr)
+        return 6
     except ParseError as error:
         # Loud failure: the run is recorded as failed/schema_changed without advancing.
         print("[ingest] source structure changed, run halted: {}".format(error), file=sys.stderr)
@@ -256,6 +413,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("[ingest] access refused by the source, run halted: {}".format(error), file=sys.stderr)
         return 4
     except RequestFailed as error:
+        # Anticipated transient outcome: a one-line reason, not a stack trace. The run row
+        # already carries the safe `request_failed` code.
         print("[ingest] request failed after bounded retries: {}".format(error), file=sys.stderr)
         return 5
     except KeyboardInterrupt:

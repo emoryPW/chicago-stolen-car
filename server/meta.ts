@@ -8,6 +8,7 @@ import {
   WARNINGS,
   describeType,
   partialCoverageWarning,
+  publicRunReason,
   staleObservationWarning,
 } from './catalog';
 import {
@@ -77,6 +78,7 @@ function utc(value: string | null): string | null {
 
 /**
  * Sanitized projection of the run ledger: no query URLs, cursors or private filters.
+ * `reason` passes through a short-code allowlist, so stored free text can never surface.
  * A `running` run whose heartbeat has gone quiet is reported as an interrupted partial run
  * rather than leaving a source permanently "importing".
  */
@@ -94,7 +96,7 @@ export function latestRun(db: DatabaseSync, sourceId: string, config: Config, no
   if (!row) return null;
 
   let status = String(row.status) as RunStatus;
-  let reason = str(row.reason);
+  let reason = publicRunReason(str(row.reason));
   if (status === 'running') {
     const beat = Date.parse(utc(str(row.heartbeat_at)) ?? '');
     if (!Number.isFinite(beat) || now.getTime() - beat > config.runStaleSeconds * 1000) {

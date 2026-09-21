@@ -7,8 +7,11 @@ default two-second delay, bounded retries with jitter for 429/5xx, and an immedi
 
 from __future__ import annotations
 
+import http.client
 import http.cookiejar
 import random
+import re
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -16,9 +19,29 @@ from typing import Callable, Dict, Optional
 
 from . import USER_AGENT
 
-DEFAULT_TIMEOUT = 30.0
+# Some legitimate source queries are genuinely slow; a short timeout produced a "failure"
+# that was really impatience. Retries stay bounded, so a real outage still ends the run.
+DEFAULT_TIMEOUT = 60.0
 DEFAULT_DELAY = 2.0
 DEFAULT_MAX_ATTEMPTS = 4
+
+# Longest Retry-After the client will honour. A source asking for more than this is treated
+# as unavailable for this run rather than holding the process open indefinitely.
+MAX_RETRY_AFTER = 120.0
+
+_RETRY_AFTER_SECONDS = re.compile(r"^\d{1,6}$")
+
+# Transient transport failures worth a bounded retry.
+# socket.timeout matters on its own: on Python 3.9 it is an OSError, NOT a TimeoutError, so a
+# `except TimeoutError` clause lets a read timeout escape as an unhandled traceback.
+_TRANSIENT_ERRORS = (
+    socket.timeout,
+    TimeoutError,
+    ConnectionError,
+    http.client.IncompleteRead,
+    http.client.BadStatusLine,  # includes RemoteDisconnected
+    http.client.ResponseNotReady,
+)
 
 _CAPTCHA_MARKERS = (
     "captcha",
@@ -60,6 +83,27 @@ def _looks_like_challenge(body: str) -> bool:
     return any(marker in sample for marker in _CAPTCHA_MARKERS)
 
 
+def retry_after_seconds(error: urllib.error.HTTPError) -> Optional[float]:
+    """Bounded Retry-After for 429/503, or None when absent or not a plain second count.
+
+    Only the integer-seconds form is honoured. An HTTP-date, a negative value or anything
+    malformed falls back to ordinary exponential backoff instead of being trusted.
+    """
+    headers = getattr(error, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not _RETRY_AFTER_SECONDS.match(text):
+        return None
+    return min(float(text), MAX_RETRY_AFTER)
+
+
 class HttpClient:
     def __init__(
         self,
@@ -89,9 +133,14 @@ class HttpClient:
         self._last_request_at = time.monotonic()
 
     def get(self, url: str) -> Response:
-        """Fetches one URL, retrying transient failures with exponential backoff and jitter."""
+        """Fetches one URL, retrying transient failures with exponential backoff and jitter.
+
+        Access refusals and challenge pages halt immediately and are never retried. Nothing
+        raised from here carries the request URL or the source's own error text.
+        """
         last_error: Optional[BaseException] = None
         for attempt in range(1, self.max_attempts + 1):
+            wait_hint: Optional[float] = None
             self._throttle()
             request = urllib.request.Request(url, method="GET")
             request.add_header("User-Agent", self.user_agent)
@@ -112,16 +161,19 @@ class HttpClient:
                     raise AccessDenied("source refused access with status {}".format(error.code))
                 if error.code == 429 or 500 <= error.code < 600:
                     last_error = error
+                    if error.code in (429, 503):
+                        wait_hint = retry_after_seconds(error)
                 else:
                     raise RequestFailed("request failed with status {}".format(error.code))
             except urllib.error.URLError as error:
                 last_error = error
-            except TimeoutError as error:  # pragma: no cover - platform dependent
+            except _TRANSIENT_ERRORS as error:
+                # Read timeouts and mid-response disconnects: retry, never a raw traceback.
                 last_error = error
 
             if attempt < self.max_attempts:
                 backoff = self.delay * (2 ** (attempt - 1)) + self.jitter()
-                self.sleep(backoff)
+                self.sleep(wait_hint if wait_hint is not None else backoff)
 
         raise RequestFailed(
             "request failed after {} attempts ({})".format(

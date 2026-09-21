@@ -14,6 +14,7 @@ HTML is server rendered. Table columns are Record Type, RD Number, Inventory Num
 - Sampled STLVEH rows have **blank Tow Date**. Do not invent event dates or use ingestion dates as incident dates. Preserve undated records and explain exclusion when date filters apply. Official crime data is needed for historical dated thefts.
 - Tow Block Occurence includes street numbers rather than consistently masked blocks. Normalize public output to hundred-block geography. Do not expose precise addresses merely because upstream does.
 - No event date filters were found in the search form. `YEAR` is vehicle model year, NOT event year.
+- A verified filtered `TOW_DATE DESC` TOW request took **32.63 seconds** and returned 20 rows normally when given a 90-second timeout. A 30-second timeout is therefore too short for some legitimate source queries. Use conservative sequential collection with a longer bounded timeout; do not interpret a slow query as an access-control challenge or work around a real denial.
 - No bulk download link was found. At 20 rows/page, observed blank-search snapshot would take about 27,868 requests. A default 2-second delay alone is over 15 hours, plus network time. Do not silently launch this as a quick job or promise a static snapshot from a changing offset-paginated source.
 - Root robots.txt returned HTTP 404, not a disallow policy. This is not blanket authorization for unrestricted scraping. Use modest sequential requests, descriptive user agent, retry/backoff for 429/5xx, halt on 401/403/CAPTCHA, and safe resume/reconciliation. No authentication or access-control bypass.
 - Raw pages and cookie files are retained only in ignored `data/research/` for implementation inspection; never commit them or log their vehicle identifiers.
@@ -55,6 +56,14 @@ Description says towed and impounded by City of Chicago **within the last 90 day
 ## Location strategy
 
 Map Find My Car Tow Block Occurence, NOT Pound Location. For historical crime rows use published coordinates. For CPD rows, normalize to hundred-block and match a locally derived block centroid from official crime coordinates; label as approximate `block-centroid`, keep unmatched records `unmapped`. Coordinate availability is a separate coverage metric. No bulk Nominatim calls. A licensed/local street-centerline geocoder can improve coverage later.
+
+## Implemented import and data-quality observations
+
+The validated local snapshot contains 447,609 official theft reports from 2001-01-01 through 2026-09-11, plus 174 normalized CPD sample records across all eight observed codes. The CPD sample is explicitly partial, not a three-year tow archive. Identical derived identities collapsed six of the 180 processed CPD rows; the source does not expose a verified unique row ID, so counts are not guaranteed unique vehicles/incidents.
+
+Five sampled TOW/PVTTOW rows reported future dates in 2032, 2091 and 2093. Those records are retained, but their event dates are treated as unverified/null; the exact reported date is preserved with a warning in the description. No historical replacement date was invented. `repair-future-dates` applies this policy idempotently to earlier imports (verified: 5 rows on first pass, 0 on second).
+
+The crime feed also publishes ten-block masks such as `0000X`; these are normalized to a hundred block rather than discarded. A full refresh repaired earlier normalized labels. Exact-block centroids are derived from 33,081 locally loaded blocks; records lacking published coordinates, including some crime records, may use these explicitly approximate centroids. Unmatched records remain unmapped.
 
 ## Outstanding limits
 

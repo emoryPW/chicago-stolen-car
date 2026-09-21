@@ -10,11 +10,13 @@ and discarded.
 from __future__ import annotations
 
 import re
+from datetime import date
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlencode
 
 from . import CPD_SOURCE_ID
+from .crimes import chicago_today
 from .db import EventRecord, Run, commit_page, ensure_salt, finish_run, resume_or_start_run
 from .http_client import AccessDenied, HttpClient, RequestFailed
 from .normalize import (
@@ -215,13 +217,42 @@ def build_url(page: int, record_type: Optional[str] = None) -> str:
     return "{}?{}".format(RESULTS_URL, urlencode(params))
 
 
-def to_record(row: Dict[str, Optional[str]]) -> EventRecord:
+# Observed live rows carry tow dates decades in the future (2032, 2091, 2093). They are real
+# source rows and are kept, but they cannot be treated as historical event dates: they would
+# stretch the loaded date range and every trend. The date is not corrected or guessed - it is
+# moved out of occurred_at/occurred_date and stated verbatim in the public description.
+FUTURE_DATE_NOTE = (
+    "Reported tow date {} in the source is later than today's Chicago date: future-dated and "
+    "unverified, so this record has no event date and is excluded from date filters and trends."
+)
+
+
+def future_date_note(iso_date: str, previous: Optional[str] = None) -> str:
+    """Description text preserving the original ISO source date.
+
+    An existing description is kept and the note appended once, so applying the policy twice to
+    the same record produces the same text.
+    """
+    note = FUTURE_DATE_NOTE.format(iso_date)
+    existing = squash(previous)
+    if not existing:
+        return note
+    if note in existing:
+        return existing
+    return "{} {}".format(existing, note)
+
+
+def to_record(row: Dict[str, Optional[str]], today: Optional[date] = None) -> EventRecord:
     """Maps one parsed row to a publishable event record.
 
     The stable identity prefers the source's own identifiers; when a row carries none, the
     remaining descriptive fields are folded in to reduce collisions. Rows that are identical
     in every identity field collapse into one record. That limit is documented in
     docs/BACKEND-STEPS.md and covered by tests.
+
+    ``today`` is the Chicago calendar date a tow date is compared against; it is injectable so
+    tests are deterministic, and defaults to the real Chicago date. The identity always hashes
+    the raw source ``tow_date``, so the future-date policy never changes a row's identity.
     """
     identity = [
         row.get("record_type"),
@@ -244,6 +275,10 @@ def to_record(row: Dict[str, Optional[str]]) -> EventRecord:
         )
 
     occurred_at, occurred_date = parse_cpd_date(row.get("tow_date"))
+    description = None
+    if occurred_date is not None and occurred_date > (today or chicago_today()).isoformat():
+        description = future_date_note(occurred_date)
+        occurred_at, occurred_date = None, None
     block = hundred_block(row.get("tow_occurrence"))
     record_type = squash(row.get("record_type")).upper()
     if not record_type:
@@ -261,11 +296,41 @@ def to_record(row: Dict[str, Optional[str]]) -> EventRecord:
         latitude=None,
         longitude=None,
         location_method="unmapped",
-        description=None,
+        description=description,
         vehicle_make=squash(row.get("vehicle_make")) or None,
         vehicle_year=parse_year(row.get("vehicle_year")),
         case_key=normalize_case_key(row.get("rd_number")) or None,
     )
+
+
+def repair_future_dates(conn, today: Optional[date] = None) -> int:
+    """Applies the future-date policy to Find My Car rows already stored by an earlier import.
+
+    Only rows of this source whose stored ``occurred_date`` is after the Chicago calendar date
+    are touched, in one transaction. The row keeps its ``id``, ``source_row_key``, seen
+    timestamps, coordinates and every other column; only the two event-date columns and the
+    description change, and the original ISO date is preserved in that description. No date is
+    inferred. Returns the affected count only - never an identifier.
+    """
+    as_of = (today or chicago_today()).isoformat()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT id, occurred_date, description FROM events "
+            "WHERE source_id = ? AND occurred_date IS NOT NULL AND occurred_date > ?",
+            (CPD_SOURCE_ID, as_of),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE events SET occurred_at = NULL, occurred_date = NULL, description = ? "
+                "WHERE id = ?",
+                (future_date_note(row["occurred_date"], row["description"]), row["id"]),
+            )
+        conn.execute("COMMIT")
+        return len(rows)
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def query_signature(record_type: Optional[str]) -> Dict[str, Any]:
@@ -295,6 +360,8 @@ def import_cpd(
     complete archive.
     """
     salt = ensure_salt(conn)
+    # One date for the whole run, so a run spanning local midnight classifies consistently.
+    today = chicago_today()
     signature = query_signature(record_type)
     run: Run = resume_or_start_run(
         conn,
@@ -331,7 +398,7 @@ def import_cpd(
                 status, reason = "complete", "traversal_complete"
                 break
 
-            records = [to_record(row) for row in parsed.rows]
+            records = [to_record(row, today) for row in parsed.rows]
             commit_page(conn, run, records, salt, False, {"committed_page": page}, public_id)
             pages += 1
             log("[cpd] committed page {} ({} rows)".format(page, len(records)))

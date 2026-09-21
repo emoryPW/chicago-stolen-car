@@ -26,12 +26,31 @@ class HundredBlockTests(unittest.TestCase):
     def test_already_masked_official_blocks_are_canonicalized(self):
         self.assertEqual(hundred_block("022XX N NATCHEZ AVE"), "022XX N NATCHEZ AVE")
         self.assertEqual(hundred_block("22XX n natchez ave"), "022XX N NATCHEZ AVE")
+        self.assertEqual(hundred_block("001XX W EXAMPLE PL"), "001XX W EXAMPLE PL")
+
+    def test_official_ten_block_masks_reduce_to_a_hundred_block(self):
+        # The published dataset also uses a single-X ten-block mask. It is already redacted;
+        # reducing it to the hundred block recovers no digit the source withheld.
+        self.assertEqual(hundred_block("0000X W EXAMPLE PL"), "000XX W EXAMPLE PL")
+        self.assertEqual(hundred_block("0123X W EXAMPLE PL"), "012XX W EXAMPLE PL")
+        self.assertEqual(hundred_block("0100X S SAMPLE AVE"), "010XX S SAMPLE AVE")
+
+    def test_masks_wider_than_a_hundred_block_are_ambiguous(self):
+        self.assertIsNone(hundred_block("2XXXX N EXAMPLE ST"))
+        self.assertIsNone(hundred_block("XXXXX N EXAMPLE ST"))
 
     def test_whitespace_and_case_are_normalized(self):
         self.assertEqual(hundred_block("  2205   n   natchez   ave "), "022XX N NATCHEZ AVE")
 
-    def test_address_ranges_use_the_leading_number(self):
+    def test_same_block_address_ranges_normalize(self):
         self.assertEqual(hundred_block("2205-09 N NATCHEZ AVE"), "022XX N NATCHEZ AVE")
+        self.assertEqual(hundred_block("815-17 S EXAMPLE AVE"), "008XX S EXAMPLE AVE")
+
+    def test_cross_hundred_ranges_are_rejected_as_ambiguous(self):
+        # 2205-2399 spans two hundred blocks; attributing it to the first would invent a
+        # location the source never stated.
+        self.assertIsNone(hundred_block("2205-2399 N EXAMPLE ST"))
+        self.assertIsNone(hundred_block("815-1200 S EXAMPLE AVE"))
 
     def test_unrecognized_addresses_stay_unpublished(self):
         # Without an identifiable house number, publishing the remaining text could expose a
@@ -40,6 +59,17 @@ class HundredBlockTests(unittest.TestCase):
         self.assertIsNone(hundred_block(""))
         self.assertIsNone(hundred_block(None))
         self.assertIsNone(hundred_block("2205"))
+
+    def test_output_never_carries_the_exact_street_number(self):
+        for address, exact in [
+            ("2205 N NATCHEZ AVE", "2205"),
+            ("2205-09 N NATCHEZ AVE", "2205"),
+            ("0123X W EXAMPLE PL", "0123"),
+        ]:
+            block = hundred_block(address)
+            self.assertIsNotNone(block)
+            self.assertEqual(block[3:5], "XX")
+            self.assertNotIn(exact, block)
 
 
 class BlockKeyTests(unittest.TestCase):
@@ -61,6 +91,15 @@ class BlockKeyTests(unittest.TestCase):
         self.assertIsNone(block_key("EXAMPLE ST"))
         self.assertIsNone(block_key(None))
 
+    def test_block_keys_are_built_from_the_public_hundred_block(self):
+        # A ten-block mask and its hundred block must land on one centroid, not two.
+        self.assertEqual(
+            block_key(hundred_block("0123X W EXAMPLE PL")),
+            block_key(hundred_block("012XX W EXAMPLE PL")),
+        )
+        self.assertEqual(block_key(hundred_block("0000X W EXAMPLE PL")), "000XX W EXAMPLE PL")
+        self.assertEqual(block_key("0123X W EXAMPLE PLACE"), "012XX W EXAMPLE PL")
+
 
 class CaseKeyTests(unittest.TestCase):
     def test_only_case_and_surrounding_whitespace_are_normalized(self):
@@ -68,6 +107,14 @@ class CaseKeyTests(unittest.TestCase):
         # Punctuation is preserved: no speculative transformation.
         self.assertNotEqual(normalize_case_key("ZZ-1234567"), normalize_case_key("ZZ1234567"))
         self.assertEqual(normalize_case_key(None), "")
+
+    def test_internal_whitespace_is_meaningful_and_preserved(self):
+        # docs/API.md permits case folding and surrounding whitespace only. Collapsing runs of
+        # internal whitespace would merge two case numbers the sources kept apart.
+        self.assertEqual(normalize_case_key("  ZZ  1234567  "), "ZZ  1234567")
+        self.assertNotEqual(normalize_case_key("ZZ 1234567"), normalize_case_key("ZZ1234567"))
+        self.assertNotEqual(normalize_case_key("ZZ  1234567"), normalize_case_key("ZZ 1234567"))
+        self.assertEqual(normalize_case_key("\tzz1234567\n"), "ZZ1234567")
 
 
 class DateTests(unittest.TestCase):

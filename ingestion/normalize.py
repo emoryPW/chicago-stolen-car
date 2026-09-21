@@ -16,8 +16,10 @@ from typing import Iterable, Optional, Sequence, Tuple
 CHICAGO_BBOX = (41.60, 42.05, -87.95, -87.50)  # lat_min, lat_max, lon_min, lon_max
 
 _WS = re.compile(r"\s+")
-_LEADING_NUMBER = re.compile(r"^(\d{1,5})(?:-\d{1,5})?$")
-_MASKED_BLOCK = re.compile(r"^(\d{1,4})XX$")
+_LEADING_NUMBER = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?$")
+# Published privacy masks. One trailing X is the official ten-block form ('0000X W 108TH PL'),
+# two is the hundred block. Wider masks span several hundred blocks and are not reducible.
+_MASKED_BLOCK = re.compile(r"^(\d{1,4})(X{1,2})$")
 
 _DIRECTIONS = {
     "NORTH": "N",
@@ -94,10 +96,13 @@ def squash(value: Optional[str]) -> str:
 def normalize_case_key(value: Optional[str]) -> str:
     """Case-number normalization for cross-source matching.
 
-    Deliberately conservative: case folding and surrounding whitespace only. No punctuation
-    stripping, no prefix guessing, no fuzzy matching.
+    Deliberately conservative, exactly as docs/API.md specifies: case folding and *surrounding*
+    whitespace only. Internal whitespace is meaningful and is preserved, so 'ZZ 1234567' and
+    'ZZ1234567' stay distinct. No punctuation stripping, no prefix guessing, no fuzzy matching.
     """
-    return squash(value).upper()
+    if value is None:
+        return ""
+    return value.strip().upper()
 
 
 def is_leap(year: int) -> bool:
@@ -113,12 +118,51 @@ def valid_date(year: int, month: int, day: int) -> bool:
     return day <= length
 
 
+def masked_hundreds(token: str) -> Optional[int]:
+    """Hundred-block number behind an already-masked official house number.
+
+    The published masks replace the trailing digits with X, so the mask itself gives the
+    lowest address in the redacted range: '0000X' -> 00000, '0123X' -> 01230, '001XX' -> 00100.
+    Reducing that to hundreds is lossless for one- and two-X masks and never recovers a digit
+    the source redacted.
+    """
+    match = _MASKED_BLOCK.match(token)
+    if not match:
+        return None
+    lowest = int(match.group(1) + "0" * len(match.group(2)))
+    return lowest // 100
+
+
+def _plain_hundreds(token: str) -> Optional[int]:
+    """Hundred block of an exact house number or house-number range.
+
+    A range that crosses a hundred boundary ('2205-2399') identifies no single block, so it is
+    rejected as ambiguous rather than silently attributed to the first block. Same-block ranges
+    ('2205-09', '815-17') reduce normally.
+    """
+    match = _LEADING_NUMBER.match(token)
+    if not match:
+        return None
+    start_text, end_text = match.group(1), match.group(2)
+    start = int(start_text)
+    if end_text is None:
+        return start // 100
+    if len(end_text) > len(start_text):
+        return None
+    # A short end part abbreviates the start ('2205-09' means 2205 through 2209).
+    end = int(start_text[: len(start_text) - len(end_text)] + end_text)
+    if end // 100 != start // 100:
+        return None
+    return start // 100
+
+
 def hundred_block(address: Optional[str]) -> Optional[str]:
     """Reduces an occurrence address to public hundred-block text.
 
-    '2205 N NATCHEZ AVE' -> '022XX N NATCHEZ AVE'; already-masked official blocks are kept in
-    the same canonical shape. Returns None when the leading house number cannot be identified,
-    because publishing the remaining text could expose a precise address.
+    '2205 N NATCHEZ AVE' -> '022XX N NATCHEZ AVE'; already-masked official blocks, including
+    the ten-block form '0000X W EXAMPLE PL', are reduced to the same canonical hundred block.
+    Returns None when the leading house number cannot be identified or is ambiguous, because
+    publishing the remaining text could expose a precise address.
     """
     text = squash(address).upper()
     if not text:
@@ -128,16 +172,10 @@ def hundred_block(address: Optional[str]) -> Optional[str]:
     if not rest:
         return None
 
-    masked = _MASKED_BLOCK.match(head)
-    if masked:
-        hundreds = int(masked.group(1))
-    else:
-        leading = _LEADING_NUMBER.match(head)
-        if not leading:
-            return None
-        hundreds = int(leading.group(1)) // 100
-
-    if hundreds > 999:
+    hundreds = masked_hundreds(head)
+    if hundreds is None:
+        hundreds = _plain_hundreds(head)
+    if hundreds is None or hundreds > 999:
         return None
     return "{:03d}XX {}".format(hundreds, " ".join(rest))
 
@@ -145,9 +183,10 @@ def hundred_block(address: Optional[str]) -> Optional[str]:
 def block_key(block: Optional[str]) -> Optional[str]:
     """Canonical join key for block centroids.
 
-    Normalizes case, spacing, punctuation, directionals and street suffixes only. Anything
-    that does not normalize to the same canonical string stays unmatched and therefore
-    unmapped; no speculative fuzzy geocoding.
+    Input is the public hundred-block text produced by ``hundred_block``. Normalizes case,
+    spacing, punctuation, directionals and street suffixes only. Anything that does not
+    normalize to the same canonical string stays unmatched and therefore unmapped; no
+    speculative fuzzy geocoding.
     """
     text = squash(block).upper()
     if not text:
@@ -156,9 +195,11 @@ def block_key(block: Optional[str]) -> Optional[str]:
     tokens = [token for token in _WS.sub(" ", text).strip().split(" ") if token]
     if len(tokens) < 2:
         return None
-    if not _MASKED_BLOCK.match(tokens[0]):
+    # Same reduction as hundred_block, so a ten-block mask and its hundred block share a key.
+    hundreds = masked_hundreds(tokens[0])
+    if hundreds is None:
         return None
-    canonical = ["{:03d}XX".format(int(_MASKED_BLOCK.match(tokens[0]).group(1)))]
+    canonical = ["{:03d}XX".format(hundreds)]
     for index, token in enumerate(tokens[1:]):
         if index == 0 and token in _DIRECTIONS:
             canonical.append(_DIRECTIONS[token])

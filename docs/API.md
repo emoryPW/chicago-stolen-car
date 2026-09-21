@@ -2,7 +2,7 @@
 
 All endpoints return JSON. Errors: `{ "error": "human-readable message" }` with HTTP 400/500; sanitize errors, never echo raw source responses or private identifiers. Use explicit public-field allowlists. No VINs, plates, case/RD numbers, inventory numbers, precise occurrence addresses, pound addresses, cookies or internal matching keys. Missing values are null.
 
-Event dates are Chicago local calendar strings `YYYY-MM-DD` / timestamps `YYYY-MM-DDTHH:mm:ss` without a fabricated UTC suffix. Import/observation timestamps (`lastUpdated`, `lastSeenAt`, run timestamps) are actual UTC instants with `Z`. Never substitute an import timestamp for an unknown event date.
+Event dates are Chicago local calendar strings `YYYY-MM-DD` / timestamps `YYYY-MM-DDTHH:mm:ss` without a fabricated UTC suffix. CPD tow dates later than the collection's Chicago calendar date are unverified: retain the record, set both event-date fields to null, and preserve the reported ISO date with an explicit future-date warning in `description`. Never guess a replacement date. Import/observation timestamps (`lastUpdated`, `lastSeenAt`, run timestamps) are actual UTC instants with `Z`. Never substitute an import timestamp for an unknown event date.
 
 ## Common filters and counting semantics
 `types=TOW,PVTTOW,STLVEH` (omitted = all, empty = none); `from=YYYY-MM-DD`; `to=YYYY-MM-DD` (inclusive); `q=` normalized occurrence block substring; `source=` exact source id (omitted = all); `view=analytics|records` (default analytics). Types unknown to the app are allowed if a safe short code. All database values parameterized. Invalid inputs, unknown view or inverted date bounds return 400.
