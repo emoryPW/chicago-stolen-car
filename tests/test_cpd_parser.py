@@ -1,15 +1,31 @@
-"""Find My Car parser tests.
+"""Find My Car parser and page-validation tests.
 
 The fixture reproduces the verified page structure (column order, class names, Total Count
-badge, pagination) with entirely fabricated vehicle data. No real VIN, plate, case number or
-address from the live source appears here.
+badge, `ul.pagination` with an active item and a next item) with entirely fabricated vehicle
+data. No real VIN, plate, case number or address from the live source appears here.
+
+Pages here hold two rows rather than twenty, so the fixtures stay readable. Validation
+compares row counts against the real page size, so these scenarios patch `PAGE_SIZE` to match
+the fixture instead of feeding the validator a page that could not exist upstream.
 """
 
 import unittest
+from unittest import mock
 
 from ingestion import CPD_SOURCE_ID
-from ingestion.cpd import EXPECTED_HEADERS, build_url, parse_results, to_record
+from ingestion.cpd import (
+    EXPECTED_HEADERS,
+    build_url,
+    href_page,
+    parse_results,
+    parse_total_count,
+    safe_record_type,
+    to_record,
+    validate_page,
+)
 from ingestion.normalize import ParseError
+
+FIXTURE_PAGE_SIZE = 2
 
 HEADER_CELLS = "".join(
     '<th scope="col">{}</th>'.format(header) for header in EXPECTED_HEADERS
@@ -101,20 +117,31 @@ SYNTHETIC_ROWS = [
 ]
 
 
-def page(rows, total="4", with_next=True):
+def pagination(page_number, with_next, next_href=None, next_classes="next"):
+    """Matches the saved structure: ul.pagination, li.active for this page, li.next beyond it."""
+    items = ['<li class="active"><a href="?page={}">{}</a></li>'.format(page_number, page_number)]
+    if with_next:
+        href = next_href if next_href is not None else "?page={}".format(page_number + 1)
+        anchor = '<a href="{}">Next</a>'.format(href) if href else "<a>Next</a>"
+        items.append('<li class="{}">{}</li>'.format(next_classes, anchor))
+    return '<ul class="pagination pull-right">{}</ul>'.format("".join(items))
+
+
+def page(rows, total="4", with_next=True, page_number=1, badge_label="Total Count", **kwargs):
     body = "".join(ROW_TEMPLATE.format(**row) for row in rows)
-    pagination = (
-        '<ul class="pagination"><li class="active"><a href="?page=1">1</a></li>'
-        '<li class="next"><a href="?page=2">Next</a></li></ul>'
-        if with_next
-        else '<ul class="pagination"><li class="active"><a href="?page=1">1</a></li></ul>'
+    badge = (
+        "<p>{} <span class=\"badge\">{}</span></p>".format(badge_label, total)
+        if total is not None
+        else ""
     )
-    badge = '<p>Total Count <span class="badge">{}</span></p>'.format(total) if total else ""
     return """<!DOCTYPE html><html><body>{badge}
       <div id="grid" class="search-results">
       <table class="table"><thead><tr class="column-header">{headers}</tr></thead>
       <tbody>{body}</tbody></table>{pagination}</div></body></html>""".format(
-        badge=badge, headers=HEADER_CELLS, body=body, pagination=pagination
+        badge=badge,
+        headers=HEADER_CELLS,
+        body=body,
+        pagination=pagination(page_number, with_next, **kwargs),
     )
 
 
@@ -124,6 +151,8 @@ class ParseResultsTests(unittest.TestCase):
         self.assertEqual(parsed.total_count, 4)
         self.assertEqual(len(parsed.rows), 4)
         self.assertTrue(parsed.has_next)
+        self.assertEqual(parsed.next_page, 2)
+        self.assertEqual(parsed.active_page, 1)
         self.assertEqual(parsed.rows[0]["record_type"], "TOW")
         self.assertEqual(parsed.rows[1]["tow_date"], "")
         self.assertEqual(parsed.rows[0]["pound_location"], "00701 N FICTIONAL POUND")
@@ -131,6 +160,7 @@ class ParseResultsTests(unittest.TestCase):
     def test_last_page_has_no_next_link(self):
         parsed = parse_results(page(SYNTHETIC_ROWS, with_next=False))
         self.assertFalse(parsed.has_next)
+        self.assertIsNone(parsed.next_page)
 
     def test_empty_result_table_is_the_end_of_traversal(self):
         parsed = parse_results(page([], total="0", with_next=False))
@@ -157,6 +187,220 @@ class ParseResultsTests(unittest.TestCase):
         )
         with self.assertRaises(ParseError):
             parse_results(broken)
+
+
+class TotalCountBadgeTests(unittest.TestCase):
+    """The advertised count comes from the Total Count badge, or not at all."""
+
+    def test_an_unrelated_badge_before_the_count_is_not_mistaken_for_it(self):
+        html = page(SYNTHETIC_ROWS, total="40").replace(
+            "<body>", '<body><p>Alerts <span class="badge">7</span></p>'
+        )
+        self.assertEqual(parse_results(html).total_count, 40)
+
+    def test_an_adjacent_unlabelled_badge_is_neither_read_nor_confused_with_the_label(self):
+        # No text at all between the two badges: the label still belongs to the second one.
+        html = '<span class="badge">99</span>' + page(SYNTHETIC_ROWS, total="40")
+        self.assertEqual(parse_results(html).total_count, 40)
+
+    def test_only_the_verified_label_before_badge_layout_is_read(self):
+        # A label placed after the badge is an unverified layout: no count is read, which
+        # surfaces as a missing total rather than as a guess bound to the wrong badge.
+        html = page(SYNTHETIC_ROWS, total="40").replace(
+            '<p>Total Count <span class="badge">40</span></p>',
+            '<p><span class="badge">40</span> Total Count</p>',
+        )
+        self.assertIsNone(parse_results(html).total_count)
+
+    def test_thousands_separators_and_a_colon_are_read(self):
+        html = page(SYNTHETIC_ROWS, total="557,352", badge_label="Total Count:")
+        self.assertEqual(parse_results(html).total_count, 557352)
+
+    def test_a_missing_total_is_not_zero(self):
+        parsed = parse_results(page(SYNTHETIC_ROWS, total=None))
+        self.assertIsNone(parsed.total_count)
+
+    def test_a_badge_with_no_number_is_never_salvaged_with_digit_stripping(self):
+        for value in ("-5", "", "about 40", "4.5", "4 of 40", "40 records"):
+            with self.assertRaises(ParseError):
+                parse_results(page(SYNTHETIC_ROWS, total=value))
+
+    def test_two_different_total_counts_are_ambiguous(self):
+        html = page(SYNTHETIC_ROWS, total="40").replace(
+            "<body>", '<body><p>Total Count <span class="badge">41</span></p>'
+        )
+        with self.assertRaises(ParseError):
+            parse_results(html)
+
+    def test_parse_total_count_rejects_negative_and_decorated_values(self):
+        self.assertEqual(parse_total_count(" 1,234 "), 1234)
+        self.assertEqual(parse_total_count("0"), 0)
+        for value in ("-1", "1,23", "12,3456", None, "n/a"):
+            with self.assertRaises(ParseError):
+                parse_total_count(value)
+
+
+class TableClosureTests(unittest.TestCase):
+    """A truncated response is a failure, never an empty page of results."""
+
+    def test_a_missing_table_body_fails_loudly(self):
+        html = page([], total="0", with_next=False).replace("<tbody></tbody>", "")
+        with self.assertRaises(ParseError):
+            parse_results(html)
+
+    def test_an_unclosed_table_body_fails_loudly(self):
+        html = page(SYNTHETIC_ROWS).replace("</tbody></table>", "")
+        with self.assertRaises(ParseError):
+            parse_results(html)
+
+    def test_a_response_cut_off_mid_row_fails_loudly(self):
+        full = page(SYNTHETIC_ROWS)
+        truncated = full[: full.index('<td class="towdate">Sep 20, 2026</td>')]
+        with self.assertRaises(ParseError):
+            parse_results(truncated)
+
+    def test_an_unclosed_table_fails_loudly(self):
+        html = page(SYNTHETIC_ROWS).replace("</table>", "")
+        with self.assertRaises(ParseError):
+            parse_results(html)
+
+
+class RecordTypeCellTests(unittest.TestCase):
+    """Unknown codes are preserved; text that is not a code at all is refused."""
+
+    def test_an_unsafe_record_type_cell_fails_loudly(self):
+        for value in ("", "STOLEN VEHICLE REPORT", "TOW STLVEH", "tow;drop", "A" * 17):
+            rows = [dict(SYNTHETIC_ROWS[0], record_type=value)]
+            with self.assertRaises(ParseError):
+                parse_results(page(rows, total="1", with_next=False))
+
+    def test_lowercase_and_unknown_codes_stay_valid(self):
+        self.assertEqual(safe_record_type(" stlveh "), "STLVEH")
+        self.assertEqual(safe_record_type("FRGNREC"), "FRGNREC")
+        self.assertEqual(safe_record_type("NEWCODE"), "NEWCODE")
+
+
+class PaginationEvidenceTests(unittest.TestCase):
+    def test_next_link_target_is_read_but_never_followed(self):
+        self.assertEqual(href_page("?page=2"), 2)
+        self.assertEqual(href_page("/FindMyCar/Vehicle/Results?RECORD_TYPE=TOW&page=17"), 17)
+        for href in ("", "#", "?page=0", "?page=two", "?page=1&page=2", "/Results"):
+            self.assertIsNone(href_page(href))
+
+    def test_a_disabled_next_item_is_not_a_next_page(self):
+        parsed = parse_results(
+            page(SYNTHETIC_ROWS, with_next=True, next_href="#", next_classes="next disabled")
+        )
+        self.assertFalse(parsed.has_next)
+
+    def test_a_next_item_without_a_target_fails_loudly(self):
+        with self.assertRaises(ParseError):
+            parse_results(page(SYNTHETIC_ROWS, with_next=True, next_href=""))
+
+    def test_a_next_item_that_is_not_a_page_number_fails_loudly(self):
+        with self.assertRaises(ParseError):
+            parse_results(page(SYNTHETIC_ROWS, with_next=True, next_href="?page=next"))
+
+
+class ValidatePageTests(unittest.TestCase):
+    """Context checks: the page asked for, the type asked for, and honest end-of-results."""
+
+    def setUp(self):
+        patcher = mock.patch("ingestion.cpd.PAGE_SIZE", FIXTURE_PAGE_SIZE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.two_rows = SYNTHETIC_ROWS[:2]
+
+    def test_a_full_first_page_with_a_next_link_is_valid(self):
+        parsed = parse_results(page(self.two_rows, total="4", with_next=True, page_number=1))
+        validate_page(parsed, 1)
+
+    def test_a_final_page_without_a_next_link_is_valid(self):
+        parsed = parse_results(page(self.two_rows, total="4", with_next=False, page_number=2))
+        validate_page(parsed, 2)
+
+    def test_a_short_final_page_is_valid(self):
+        parsed = parse_results(page(self.two_rows[:1], total="3", with_next=False, page_number=2))
+        validate_page(parsed, 2)
+
+    def test_a_zero_result_page_is_valid(self):
+        parsed = parse_results(page([], total="0", with_next=False, page_number=1))
+        validate_page(parsed, 1)
+
+    def test_a_missing_total_is_rejected_when_required(self):
+        parsed = parse_results(page(self.two_rows, total=None, with_next=True))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+        validate_page(parsed, 1, require_total=False)
+
+    def test_no_rows_while_the_count_still_covers_the_offset_cannot_complete(self):
+        first = parse_results(page([], total="4", with_next=False, page_number=1))
+        with self.assertRaises(ParseError):
+            validate_page(first, 1)
+        # Same contradiction several pages in: the count still reaches past this offset.
+        later = parse_results(page([], total="9", with_next=False, page_number=4))
+        with self.assertRaises(ParseError):
+            validate_page(later, 4)
+
+    def test_no_rows_once_the_count_no_longer_reaches_the_offset_is_the_end(self):
+        parsed = parse_results(page([], total="4", with_next=False, page_number=3))
+        validate_page(parsed, 3)
+
+    def test_rows_beyond_the_advertised_count_contradict_the_same_response(self):
+        # A row arriving under a zero count is a contradiction, not a record to keep.
+        parsed = parse_results(page(self.two_rows[:1], total="0", with_next=False))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+        # Same contradiction later in the traversal: page 3 starts past the advertised count.
+        later = parse_results(page(self.two_rows, total="5", with_next=False, page_number=3))
+        with self.assertRaises(ParseError):
+            validate_page(later, 3)
+
+    def test_a_next_link_offered_where_the_count_ends_contradicts_the_same_response(self):
+        parsed = parse_results(page(self.two_rows, total="2", with_next=True, page_number=1))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+
+    def test_a_missing_next_link_with_more_advertised_rows_is_a_schema_failure(self):
+        parsed = parse_results(page(self.two_rows, total="40", with_next=False, page_number=1))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+
+    def test_a_next_link_must_lead_to_the_following_page(self):
+        parsed = parse_results(page(self.two_rows, total="40", with_next=True, next_href="?page=5"))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+
+    def test_a_short_page_that_still_offers_a_next_page_is_a_schema_failure(self):
+        parsed = parse_results(page(self.two_rows[:1], total="40", with_next=True))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+
+    def test_an_empty_page_that_still_offers_a_next_page_is_a_schema_failure(self):
+        parsed = parse_results(page([], total="0", with_next=True))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 1)
+
+    def test_the_returned_page_number_must_match_the_requested_one(self):
+        parsed = parse_results(page(self.two_rows, total="40", with_next=True, page_number=1))
+        with self.assertRaises(ParseError):
+            validate_page(parsed, 3)
+
+    def test_a_filtered_response_must_carry_only_the_requested_type(self):
+        mixed = parse_results(page(self.two_rows, total="4", with_next=True))
+        with self.assertRaises(ParseError):
+            validate_page(mixed, 1, "STLVEH")
+        filtered = parse_results(
+            page([dict(row, record_type="STLVEH") for row in self.two_rows], total="4")
+        )
+        validate_page(filtered, 1, "STLVEH")
+
+    def test_a_shifting_advertised_count_is_not_required_to_stay_constant(self):
+        # The source is live; each response is judged against its own advertised count.
+        first = parse_results(page(self.two_rows, total="40", with_next=True, page_number=1))
+        validate_page(first, 1)
+        second = parse_results(page(self.two_rows, total="4", with_next=False, page_number=2))
+        validate_page(second, 2)
 
 
 class ToRecordTests(unittest.TestCase):

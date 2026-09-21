@@ -30,7 +30,7 @@ HTML is server rendered. Table columns are Record Type, RD Number, Inventory Num
 | STLVEH | Stolen Vehicle |
 | TOW | Tow |
 
-A direct request to `Results?page=27868` returned the final 12 rows with no Next link, verifying that the observed endpoint exposes deep pagination, not only the first few pages. Those rows contained **CTYTAG** and **SIRVEH**, neither offered in the six-option Search dropdown; their meanings remain unconfirmed. These and future codes must be preserved, not dropped or assigned invented definitions. Plate reports are not vehicle thefts. Repossessions are not automatically police or private tow records. A theft record does not establish that the vehicle is still missing today.
+A direct request to `Results?page=27868` returned the final 12 rows with no Next link, verifying that the observed endpoint exposes deep pagination, not only the first few pages. Those rows contained **CTYTAG** and **SIRVEH**, neither offered in the six-option Search dropdown; their meanings remain unconfirmed. Later saved filtered-search research also observed **FLNYVEH** and **FRGNREC**, whose meanings remain unverified. These ten observed codes are not a proven exhaustive inventory. Unknown and future codes must be preserved, not dropped or assigned invented definitions. Plate reports are not vehicle thefts. Repossessions are not automatically police or private tow records. A theft record does not establish that the vehicle is still missing today.
 
 ## Historical thefts: Chicago Data Portal
 
@@ -59,11 +59,55 @@ Map Find My Car Tow Block Occurence, NOT Pound Location. For historical crime ro
 
 ## Implemented import and data-quality observations
 
-The validated local snapshot contains 447,609 official theft reports from 2001-01-01 through 2026-09-11, plus 174 normalized CPD sample records across all eight observed codes. The CPD sample is explicitly partial, not a three-year tow archive. Identical derived identities collapsed six of the 180 processed CPD rows; the source does not expose a verified unique row ID, so counts are not guaranteed unique vehicles/incidents.
+The validated local snapshot contains 447,609 official theft reports from 2001-01-01 through 2026-09-11, plus 174 normalized CPD sample records across eight codes represented in the local sample. Subsequent aggregate research observed two additional codes, FLNYVEH and FRGNREC, not loaded in that sample. The CPD sample is explicitly partial, not a three-year tow archive. A read-only database check on 2026-09-21 found only 54 dated CPD rows (36 TOW, 18 PVTTOW), **all dated 2026-09-20**; the other 120 CPD rows are undated. Old records accessible upstream do not establish old records loaded locally. Identical derived identities collapsed six of the 180 processed CPD rows; the source does not expose a verified unique row ID, so counts are not guaranteed unique vehicles/incidents.
 
 Five sampled TOW/PVTTOW rows reported future dates in 2032, 2091 and 2093. Those records are retained, but their event dates are treated as unverified/null; the exact reported date is preserved with a warning in the description. No historical replacement date was invented. `repair-future-dates` applies this policy idempotently to earlier imports (verified: 5 rows on first pass, 0 on second).
 
 The crime feed also publishes ten-block masks such as `0000X`; these are normalized to a hundred block rather than discarded. A full refresh repaired earlier normalized labels. Exact-block centroids are derived from 33,081 locally loaded blocks; records lacking published coordinates, including some crime records, may use these explicitly approximate centroids. Unmatched records remain unmapped.
+
+## 2026-09-21 source recheck
+
+The user's concern about source counts is substantive: CPD Find My Car results and the city's historical crime reports describe different populations. The locally loaded crime count cannot stand in for the uncollected CPD results.
+
+At 15:26 UTC, ordinary public requests freshly verified:
+- The CPD Search form still offers the six official labels above.
+- The blank CPD results search advertised **557,574** records. This is a count returned by the operational search, not a count of unique currently stolen cars.
+- The official crime aggregate for `primary_type='MOTOR VEHICLE THEFT'` advertised **447,670** records, dated **2001-01-01 through 2026-09-13**. The local snapshot still has 447,609 through September 11. A net count difference does not identify individual additions/deletions or prove complete synchronization.
+- Official metadata still describes crimes as preliminary, block-level reports excluding the newest seven days. The municipal tow feed still states a 90-day window and pound destinations.
+
+Recovered last-session aggregate research (`data/research/cpd-source-count-audit.json`, ignored) advertised 557,490 CPD records and separately queried ten observed codes. It recorded FLNYVEH at 385 and FRGNREC at 13,057. The ten filtered counts sum to 556,080, leaving a **1,410 unexplained difference** from the blank query. The file lacks observation timestamps and complete query provenance; do not retroactively assign a time or call these fresh counts. Neither the difference nor equality of future sums can prove that the code inventory is exhaustive. Offset data changes and non-atomic requests also matter.
+
+### Repeatable audit and a live source inconsistency
+
+Implemented `python3 -B -m ingestion source-audit --since 2001-01-01 --until 2026-09-21 --timeout 90 --delay 2 --retries 2`. It plans 12 logical requests, never follows pagination, opens no database, and emits only sanitized aggregates with query/parser versions and UTC observation times. Failed checks retain their scope and reason; planned queries are not mislabeled as executed queries. A completion label would describe the audit requests, never historical completeness.
+
+The first live run, **15:56:45–15:57:18 UTC**, correctly exited **3 / `schema_changed`** after **11 HTTP attempts, 10 successful checks and one skipped check**. There were no HTTP retries. Accepted CPD observations were:
+
+| Scope | Advertised source records |
+| --- | ---: |
+| Blank / all types | 557,579 |
+| TOW | 57,652 |
+| PVTTOW | 184,837 |
+| STLVEH | 178,520 |
+| STLPLT | 21,887 |
+| LSTPLT | 10,974 |
+| REPOSS | 72,222 |
+| CTYTAG | 16,408 |
+| SIRVEH | 227 |
+| FLNYVEH | 385 |
+| FRGNREC | No count accepted; source response failed validation |
+
+For FRGNREC, the collector-shaped request (all blank vehicle filters, `submit=Results`, `sort=TOW_DATE`, `sortdir=DESC`, page 1) returned an HTTP 200 results page containing **“No Results Found” but no results table or advertised count**. One separate repeat returned the same structure. The audit's blank sample nevertheless contained a FRGNREC row. Treating that response as zero would therefore be unsafe.
+
+Four further, sequential public query-variant checks found:
+- Type/page only, and type/page with sorting: **1,465** advertised FRGNREC rows at 15:59 UTC.
+- Full query without `submit`, and sorted type/page with `submit` but without blank vehicle filters: **13,057** at 16:01 UTC.
+
+These are separate observations, not a consistent snapshot. The cause of the differing responses remains unresolved; no deterministic filter rule or authoritative FRGNREC count is established. **The validation was not weakened, the query was not silently changed to obtain a successful result, and the table-less response was not imported or treated as zero.** No per-type sum/completeness comparison is reported for the failed audit.
+
+The planned crime check was skipped after that failure. A separately labeled one-request check of the implemented crime aggregate succeeded at **16:02:19 UTC**, reporting **447,670** records for the requested inclusive 2001-01-01–2026-09-21 scope, with event dates 2001-01-01–2026-09-13. It does not retroactively make the full audit successful.
+
+Raw diagnostic HTML and sanitized machine reports remain ignored under `data/research/`. No local events, checkpoints, or observations were changed. This inconsistency is an additional reason to verify source scope and seek authoritative archival data before claiming a comprehensive tow/stolen-vehicle archive.
 
 ## Outstanding limits
 

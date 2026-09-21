@@ -5,6 +5,16 @@ Parses the server-rendered results table verified in docs/SOURCES.md. Vehicle id
 private case key; they are never stored as readable columns and never published. Occurrence
 addresses are reduced to hundred blocks before anything is written. Pound locations are read
 and discarded.
+
+Two layers of checking:
+
+* ``parse_results`` reads one page and fails on any structural surprise - a missing or
+  truncated table body, an unclosed row, a Total Count badge that is not a plain number, a
+  record type that is not a safe short code, or a broken Next link.
+* ``validate_page`` adds the caller's context - which page and which record type were
+  requested - and is used identically by the collector and by the read-only source audit.
+  It runs before anything is committed, so a contradictory page fails without advancing a
+  checkpoint.
 """
 
 from __future__ import annotations
@@ -13,7 +23,7 @@ import re
 from datetime import date
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import CPD_SOURCE_ID
 from .crimes import chicago_today
@@ -34,6 +44,25 @@ from .normalize import (
 RESULTS_URL = "https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Results"
 PAGE_SIZE = 20
 DEFAULT_MAX_PAGES = 10
+
+# Bumped when the page contract this module accepts changes, so an audit report can say which
+# parser produced an observation.
+QUERY_VERSION = "cpd-results-page/1"
+PARSER_VERSION = "cpd-results-table/2"
+
+# Same short-code convention the API enforces (TYPE_PATTERN in server/validate.ts). Unknown
+# codes are preserved; only unsafe text is refused.
+SAFE_RECORD_TYPE = re.compile(r"^[A-Z0-9_-]{1,16}$")
+
+# The advertised count is read from the badge that carries the Total Count label, never from
+# whichever badge happens to appear first, and never by stripping digits out of arbitrary text.
+# Every page inspected so far puts the label immediately before its badge, so only that layout
+# is read: a label placed after a badge is unverified, and accepting it would let an unrelated
+# badge earlier on the page be bound to the label belonging to the real one.
+_TOTAL_COUNT_LABEL = "TOTAL COUNT"
+_TOTAL_COUNT_VALUE = re.compile(r"^(?:\d{1,3}(?:,\d{3})*|\d{1,12})$")
+_LABEL_TRIM = " :"
+_PAGE_PARAM = re.compile(r"^\d{1,9}$")
 
 # Verified column order. A different header set means the page changed and the run must halt.
 EXPECTED_HEADERS = (
@@ -83,23 +112,38 @@ EXPECTED_CLASSES = {
 
 
 class _ResultsParser(HTMLParser):
-    """Minimal table reader for the results grid."""
+    """Minimal table reader for the results grid.
+
+    Collects raw evidence only. Every judgement about whether that evidence is acceptable is
+    made in ``parse_results`` so the rules stay in one readable place.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.headers: List[str] = []
         self.rows: List[List[Dict[str, Optional[str]]]] = []
-        self.total_count: Optional[int] = None
-        self.has_next = False
+        # Each badge keeps the text immediately before it, which is how the Total Count badge
+        # is told apart from any other badge on the page.
+        self.badges: List[Dict[str, str]] = []
+        self.next_present = False
+        self.next_disabled = False
+        self.next_hrefs: List[str] = []
+        self.active_hrefs: List[str] = []
+        self.tables_opened = 0
+        self.tables_closed = 0
+        self.heads_opened = 0
+        self.heads_closed = 0
+        self.bodies_opened = 0
+        self.bodies_closed = 0
         self._in_table = 0
         self._in_head = False
         self._in_body = False
         self._cell: Optional[Dict[str, Optional[str]]] = None
         self._row: Optional[List[Dict[str, Optional[str]]]] = None
-        self._badge_depth = 0
-        self._badge_text: List[str] = []
+        self._badge: Optional[Dict[str, str]] = None
+        self._loose: List[str] = []
         self._next_li = 0
-        self._in_next_anchor = False
+        self._active_li = 0
 
     def handle_starttag(self, tag: str, attrs) -> None:
         attributes = {name.lower(): (value or "") for name, value in attrs}
@@ -107,29 +151,47 @@ class _ResultsParser(HTMLParser):
 
         if tag == "table":
             self._in_table += 1
+            self.tables_opened += 1
         elif tag == "thead" and self._in_table:
             self._in_head = True
+            self.heads_opened += 1
         elif tag == "tbody" and self._in_table:
             self._in_body = True
+            self.bodies_opened += 1
         elif tag == "tr" and self._in_body:
             self._row = []
         elif tag in ("th", "td") and self._in_table:
             self._cell = {"class": attributes.get("class", "").strip().lower(), "text": ""}
         elif tag == "span" and "badge" in classes:
-            self._badge_depth = 1
-            self._badge_text = []
-        elif tag == "li" and "next" in classes:
-            self._next_li = 1
-        elif tag == "a" and self._next_li:
-            self._in_next_anchor = True
-            self.has_next = True
+            self._badge = {"text": "", "before": squash("".join(self._loose))[-64:]}
+            self._loose = []
+        elif tag == "li":
+            if "next" in classes:
+                self._next_li = 1
+                self.next_present = True
+                if "disabled" in classes:
+                    self.next_disabled = True
+            elif "active" in classes:
+                self._active_li = 1
+        elif tag == "a":
+            if self._next_li:
+                self.next_hrefs.append(attributes.get("href", ""))
+                if "disabled" in attributes or "disabled" in classes:
+                    self.next_disabled = True
+            elif self._active_li:
+                self.active_hrefs.append(attributes.get("href", ""))
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "table" and self._in_table:
             self._in_table -= 1
+            self.tables_closed += 1
         elif tag == "thead":
+            if self._in_head:
+                self.heads_closed += 1
             self._in_head = False
         elif tag == "tbody":
+            if self._in_body:
+                self.bodies_closed += 1
             self._in_body = False
         elif tag == "tr":
             if self._row is not None:
@@ -143,35 +205,125 @@ class _ResultsParser(HTMLParser):
                 elif self._row is not None:
                     self._row.append({"class": self._cell["class"], "text": text})
                 self._cell = None
-        elif tag == "span" and self._badge_depth:
-            self._badge_depth = 0
-            digits = re.sub(r"[^0-9]", "", "".join(self._badge_text))
-            if digits and self.total_count is None:
-                self.total_count = int(digits)
-        elif tag == "a" and self._in_next_anchor:
-            self._in_next_anchor = False
-        elif tag == "li" and self._next_li:
+        elif tag == "span" and self._badge is not None:
+            self.badges.append(self._badge)
+            self._badge = None
+        elif tag == "li":
             self._next_li = 0
+            self._active_li = 0
 
     def handle_data(self, data: str) -> None:
         if self._cell is not None:
             self._cell["text"] = (self._cell["text"] or "") + data
-        if self._badge_depth:
-            self._badge_text.append(data)
+        if self._badge is not None:
+            self._badge["text"] += data
+        if self._cell is None and self._badge is None:
+            self._loose.append(data)
+            if len(self._loose) > 16:
+                del self._loose[0]
 
 
 class ParsedPage:
-    def __init__(self, total_count: Optional[int], rows: List[Dict[str, Optional[str]]], has_next: bool):
+    def __init__(
+        self,
+        total_count: Optional[int],
+        rows: List[Dict[str, Optional[str]]],
+        has_next: bool,
+        next_page: Optional[int] = None,
+        active_page: Optional[int] = None,
+    ):
         self.total_count = total_count
         self.rows = rows
         self.has_next = has_next
+        # Pagination evidence, for callers that check it against the page they asked for.
+        self.next_page = next_page
+        self.active_page = active_page
+
+
+def safe_record_type(value: Optional[str]) -> str:
+    """Uppercased record type, or ParseError.
+
+    Undocumented codes are preserved - only a missing code or text that is not a safe short
+    code is refused, because such a value would mean the column no longer holds a type.
+    """
+    code = squash(value).upper()
+    if not SAFE_RECORD_TYPE.match(code):
+        raise ParseError("row record type is missing or is not a safe short code")
+    return code
+
+
+def parse_total_count(text: Optional[str]) -> int:
+    """Strict reading of a Total Count badge.
+
+    Only a plain non-negative number, optionally with thousands separators, is accepted. A
+    negative, empty, decimal or decorated value is a changed page, not a number to salvage.
+    """
+    value = squash(text)
+    if not _TOTAL_COUNT_VALUE.match(value):
+        raise ParseError("total count badge is not a plain non-negative number")
+    return int(value.replace(",", ""))
+
+
+def href_page(href: Optional[str]) -> Optional[int]:
+    """The ``page`` parameter of a pagination link, or None when it carries no usable one.
+
+    Only the number is read. The link itself is never followed: the next request is rebuilt
+    from this module's own URL template, so a rewritten or foreign target cannot redirect the
+    collector anywhere.
+    """
+    values = parse_qs(urlparse(squash(href)).query).get("page") or []
+    if len(values) != 1:
+        return None
+    text = squash(values[0])
+    if not _PAGE_PARAM.match(text):
+        return None
+    page = int(text)
+    return page if page >= 1 else None
+
+
+def _total_count(badges: List[Dict[str, str]]) -> Optional[int]:
+    values = []
+    for badge in badges:
+        before = squash(badge["before"]).upper().rstrip(_LABEL_TRIM)
+        if before.endswith(_TOTAL_COUNT_LABEL):
+            values.append(parse_total_count(badge["text"]))
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        raise ParseError("results page advertised more than one total count")
+    return values[0]
+
+
+def _next_page(parser: _ResultsParser) -> Optional[int]:
+    """Page number a usable Next link points at, or None when this page offers none."""
+    if not parser.next_present or parser.next_disabled:
+        return None
+    targets = [squash(href) for href in parser.next_hrefs]
+    targets = [href for href in targets if href and href != "#"]
+    if not targets:
+        raise ParseError("pagination next link has no target")
+    pages = {href_page(href) for href in targets}
+    if len(pages) != 1 or None in pages:
+        raise ParseError("pagination next link does not point at a single page number")
+    return pages.pop()
+
+
+def _active_page(parser: _ResultsParser) -> Optional[int]:
+    pages = {href_page(href) for href in parser.active_hrefs}
+    pages.discard(None)  # an active item without a page parameter is simply no evidence
+    if not pages:
+        return None
+    if len(pages) > 1:
+        raise ParseError("results page marked more than one active page")
+    return pages.pop()
 
 
 def parse_results(html: str) -> ParsedPage:
     """Parses one results page, raising ParseError on any structural surprise.
 
-    An unreadable page is never treated as "zero results": only a well-formed table with an
-    empty body means the traversal reached its end.
+    An unreadable page is never treated as "zero results": only a complete, closed table with
+    an empty body can mean the traversal reached its end. A truncated response - a body that
+    never closes, a row cut in half - is a failure.
     """
     parser = _ResultsParser()
     parser.feed(html)
@@ -181,6 +333,16 @@ def parse_results(html: str) -> ParsedPage:
         raise ParseError("results table headers not found")
     if tuple(parser.headers) != EXPECTED_HEADERS:
         raise ParseError("results table columns changed")
+    if parser.heads_opened != parser.heads_closed:
+        raise ParseError("results table header was not closed")
+    if parser.bodies_opened == 0:
+        raise ParseError("results table body not found")
+    if parser.bodies_opened != parser.bodies_closed:
+        raise ParseError("results table body was not closed")
+    if parser.tables_opened != parser.tables_closed:
+        raise ParseError("results table was not closed")
+    if parser._row is not None or parser._cell is not None:
+        raise ParseError("results table row was not closed")
 
     rows: List[Dict[str, Optional[str]]] = []
     for cells in parser.rows:
@@ -192,9 +354,75 @@ def parse_results(html: str) -> ParsedPage:
             actual = (cells[index]["class"] or "").replace(" ", "")
             if actual and actual != expected_class:
                 raise ParseError("results column classes changed")
-        rows.append({name: cells[index]["text"] for index, name in enumerate(FIELD_NAMES)})
+        row = {name: cells[index]["text"] for index, name in enumerate(FIELD_NAMES)}
+        safe_record_type(row["record_type"])  # the type column must still hold a type code
+        rows.append(row)
 
-    return ParsedPage(parser.total_count, rows, parser.has_next)
+    next_page = _next_page(parser)
+    return ParsedPage(_total_count(parser.badges), rows, next_page is not None, next_page, _active_page(parser))
+
+
+def validate_page(
+    parsed: ParsedPage,
+    page: int,
+    record_type: Optional[str] = None,
+    require_total: bool = True,
+) -> None:
+    """Checks one parsed page against the request that produced it.
+
+    Callers run this before using a page for anything. It answers the questions the parser
+    alone cannot:
+
+    * Is this the page that was asked for, and does a filtered response actually carry the
+      requested type?
+    * Does the advertised count still reach past this page's offset? If so, an empty page or
+      a missing Next link is a contradiction, not the end of the results.
+    * Does this response agree with itself - the count reaching at least as far as the rows it
+      returned, and a Next link only where the count continues past them?
+    * If there is a Next link, does it lead to the following page?
+
+    Counts are read per response: the source is live, so the advertised total legitimately
+    moves between requests and is never required to stay constant across a run.
+    """
+    page = int(page)
+    if page < 1:
+        raise ValueError("page numbers start at 1")
+    offset = (page - 1) * PAGE_SIZE
+    total = parsed.total_count
+
+    if total is None and require_total:
+        raise ParseError("results page did not advertise a total count")
+
+    if record_type:
+        wanted = squash(record_type).upper()
+        for row in parsed.rows:
+            if safe_record_type(row.get("record_type")) != wanted:
+                raise ParseError("filtered results contain a record type that was not requested")
+
+    if parsed.active_page is not None and parsed.active_page != page:
+        raise ParseError("results page number does not match the requested page")
+
+    if parsed.rows:
+        if len(parsed.rows) > PAGE_SIZE:
+            raise ParseError("results page returned more rows than the verified page size")
+        reached = offset + len(parsed.rows)
+        if total is not None and total < reached:
+            # The rows themselves outrun the count this very response advertised.
+            raise ParseError("results page returned more rows than its own advertised count")
+        if parsed.has_next:
+            if len(parsed.rows) != PAGE_SIZE:
+                raise ParseError("a page offering a next page returned a short row set")
+            if parsed.next_page != page + 1:
+                raise ParseError("pagination next link does not lead to the following page")
+            if total is not None and total <= reached:
+                raise ParseError("a next page is offered although the advertised count ends here")
+        elif total is not None and total > reached:
+            raise ParseError("no next page although the advertised count continues past this page")
+    else:
+        if parsed.has_next:
+            raise ParseError("a page with no rows still offers a next page")
+        if total is not None and total > offset:
+            raise ParseError("no rows although the advertised count still covers this page")
 
 
 def build_url(page: int, record_type: Optional[str] = None) -> str:
@@ -280,9 +508,7 @@ def to_record(row: Dict[str, Optional[str]], today: Optional[date] = None) -> Ev
         description = future_date_note(occurred_date)
         occurred_at, occurred_date = None, None
     block = hundred_block(row.get("tow_occurrence"))
-    record_type = squash(row.get("record_type")).upper()
-    if not record_type:
-        raise ParseError("row is missing a record type")
+    record_type = safe_record_type(row.get("record_type"))
 
     return EventRecord(
         source_id=CPD_SOURCE_ID,
@@ -388,13 +614,13 @@ def import_cpd(
 
             response = client.get(build_url(page, record_type))
             parsed = parse_results(response.body)
+            # Context check before any record is built or committed: a page that contradicts
+            # the request fails here, so the checkpoint never advances past it.
+            validate_page(parsed, page, record_type)
             if total_count is None:
                 total_count = parsed.total_count
             if not parsed.rows:
-                if page == 1 and (parsed.total_count or 0) > 0:
-                    # A populated Total Count with no rows means the page did not parse as
-                    # expected; that is a failure, not an empty success.
-                    raise ParseError("total count present but no rows parsed")
+                # Reachable only once the advertised count no longer reaches this offset.
                 status, reason = "complete", "traversal_complete"
                 break
 

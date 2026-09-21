@@ -34,7 +34,9 @@ python3 -m ingestion geocode
 python3 -m ingestion status
 ```
 
-Change the date bounds for a newer snapshot. To resume an interrupted/budget-limited run, repeat its exact source filters/date bounds **without `--refresh`**. The boundary page is replayed idempotently; use a budget of at least two pages to make progress after replay. A new scope requires `--refresh`; it upserts and retains prior rows rather than deleting them. `--reset` is destructive and is **not** needed for ordinary refreshes.
+Change the date bounds for a newer snapshot. To resume the **latest source-wide** interrupted/budget-limited run, repeat its exact source filters/date bounds **without `--refresh`**. The boundary page is replayed idempotently; use a budget of at least two pages to make progress after replay. A new scope requires `--refresh`; it upserts and retains prior rows rather than deleting them. `--reset` is destructive and is **not** needed for ordinary refreshes.
+
+**Current resume limitation:** after another CPD type has been sampled, the earlier type's checkpoint cannot be selected by the existing CLI. For example, the latest local CPD run is SIRVEH, so repeating the old TOW command cannot resume its earlier checkpoint. `--refresh` starts at page 1, not at that old checkpoint. Scope-aware continuation must be implemented before interleaving long per-type collections.
 
 A full CPD traversal is implemented but **not run by default**:
 
@@ -46,6 +48,20 @@ python3 -m ingestion cpd --all-pages --timeout 90 --delay 2 --refresh
 On later resumes, omit `--refresh`. `--type PVTTOW`, `--type STLVEH`, or another observed code limits the scope. Source errors/access challenges halt rather than bypassing restrictions. Collection is sequential with checkpoints, bounded retries, and source locks. No automatic refresh job is installed; source freshness is visible in the app.
 
 The Node server reads `.env`; Python collectors use exported environment variables or `--db`. If you change `DATABASE_PATH`, pass/export the same path to both runtimes. Optional `SOCRATA_APP_TOKEN` is read only from the collector's environment and never sent to the browser. See `.env.example` and [backend operations](docs/BACKEND-STEPS.md).
+
+### Check the sources without importing
+
+```sh
+python3 -B -m ingestion source-audit --timeout 90 --delay 2 --retries 2
+```
+
+This prints a privacy-safe JSON audit of **upstream advertised results**, not the app's stored data. It performs a fixed set of **12 logical requests**: CPD page 1 without a type filter, page 1 for each of ten previously observed codes, and one official crime count/date-range aggregate. With `--retries 2`, at most **24 HTTP attempts** are permitted; access denial or a schema failure stops the audit. Pagination is checked but never followed. The `-B` flag avoids Python bytecode-cache writes.
+
+The audit does **not** open a database, import events, modify checkpoints, save raw responses, or change the dashboard. `--since` and `--until` bound only the crime aggregate; CPD's search does not provide event-date filters. The default crime scope is January 1, 2001 through the Chicago calendar date at invocation. To retain the sanitized report locally, redirect stdout into ignored `data/research/`; check the exit code and report status before treating it as a successful audit.
+
+Compare the report with **stored** coverage at `/api/meta`. Upstream counts, retained source rows, and the app's overlap-adjusted analytics totals are different measurements. A completed audit means its planned requests succeeded, **not** that all records were downloaded, that the type inventory is exhaustive, or that any vehicle is currently missing/held. Per-type counts are observed at different times, so any difference from the blank-search total remains unexplained rather than being assigned to an invented category.
+
+**Known source inconsistency (September 21, 2026):** the live audit stopped on FRGNREC because the full query returned “No Results Found” without a count table, while ordinary query variants returned differing nonzero counts. This is intentionally reported as a failed check, not zero records or a successful audit. [The source investigation](docs/SOURCES.md#repeatable-audit-and-a-live-source-inconsistency) records the exact scope and observations. No full CPD archive has been validated.
 
 ## Features
 
@@ -78,7 +94,8 @@ The official historical crime API is far more practical for backfill: the invest
 | `STLPLT` | Stolen Plates | CPD search dropdown |
 | `LSTPLT` | Lost Plates | CPD search dropdown |
 | `REPOSS` | Repossession | CPD search dropdown |
-| `CTYTAG`, `SIRVEH` | Meaning not verified | Observed in the final CPD results page but absent from the dropdown |
+| `CTYTAG`, `SIRVEH` | Meaning not verified | Observed in CPD results but absent from the dropdown |
+| `FLNYVEH`, `FRGNREC` | Meaning not verified | Observed by later filtered-search research; absent from the initial local sample and dropdown |
 
 All unknown codes are preserved rather than silently relabeled or discarded. Stolen plates are not the same thing as a stolen vehicle.
 
@@ -114,7 +131,7 @@ The initial release is assembled on `build/initial-platform`. Completed mileston
 Local snapshot collected September 20, 2026:
 
 - **447,609** official theft reports, January 2001–September 2026.
-- **174** normalized CPD sample records across all eight observed codes; only a partial operational sample, **not three years of tow history**.
+- **174** normalized CPD sample records across eight locally represented codes; later research observed two additional codes. Only **54** CPD records have dates, all on **2026-09-20**; **120** are undated. This is **not three years of tow history**.
 - **447,766** default analytics records after suppressing 17 exact-case CPD theft overlaps; the all-source view retains all **447,783** rows.
 - **447,410** analytics records mapped, with **356** retained as unmapped. Some missing crime coordinates are filled using explicitly labeled exact-block centroids.
 - Five future-dated tow records retained with their reported date in a warning description, not used as invented historical dates.
@@ -128,6 +145,6 @@ python3 -m unittest discover -s tests -p 'test_*.py' -q
 npm audit
 ```
 
-The verified suite contains **142 frontend/API tests and 150 collector tests**. Real-browser checks cover desktop/mobile layouts, map/heatmap switching, empty/type/date filters, chart/table remount, mobile filter controls, and dark theme. Detailed results and source limitations are in [docs/VALIDATION.md](docs/VALIDATION.md).
+The verified suite now contains **142 frontend/API tests and 259 collector/audit tests** (401 total). Real-browser checks cover desktop/mobile layouts, map/heatmap switching, empty/type/date filters, chart/table remount, mobile filter controls, and dark theme. Detailed results and source limitations are in [docs/VALIDATION.md](docs/VALIDATION.md).
 
 Planning review ran on the exact `gpt-6-astra` model; application generation and repairs ran on exact `claude-opus-5` with high effort. The generic Opus alias was abandoned after a routing mismatch, not silently accepted. No public hosting has been provisioned.

@@ -122,11 +122,11 @@ export default function MethodologyPanel({ meta, loading, error, onRetry }: Meth
       <h3 className="subhead">Known gaps</h3>
       <ul className="prose-list">
         <li>
-          <strong>There is no complete historical tow archive.</strong> The public tow search is an
-          operational system with unknown retention and no bulk export, and the 90-day towed
-          vehicles feed only records the pound destination. Tow coverage here is whatever a bounded
-          import actually collected — it is not a full tow history, and theft coverage over a given
-          period never implies tow coverage over the same period.
+          <strong>This database does not contain a complete historical tow archive.</strong> The
+          public tow search is an operational system with unknown retention and no bulk export, and
+          the 90-day towed vehicles feed only records the pound destination. Tow coverage here is
+          whatever a bounded import actually collected — it is not a full tow history, and theft
+          coverage over a given period never implies tow coverage over the same period.
         </li>
         <li>
           <strong>Imports are partial by design.</strong> Collection runs under an explicit request

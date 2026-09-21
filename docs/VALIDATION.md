@@ -7,11 +7,12 @@ Snapshot date: September 20, 2026 (Chicago calendar). Final local verification c
 | Check | Observed result |
 | --- | --- |
 | `npm test` | 142 tests passed across 13 frontend/API suites |
-| `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 150 tests passed |
+| `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 259 tests passed (150 at first release, plus collector-validation and source-audit suites) |
 | `npm run build` | TypeScript check and Vite production build passed |
 | `npm audit` | Zero reported vulnerabilities |
 | Shared schema replay | Applied twice; two sources retained; foreign-key check passed |
-| Real CPD parser | Parsed four archived real page structures, including page 27,868; no real raw fixtures committed |
+| Real CPD parser | Parsed 26 archived real page structures, including first, second, deep and final (27,868) pages, using aggregate-only output; no real raw fixtures committed |
+| Source-audit database immutability | SHA-256 of `vehicles.sqlite`, `-shm` and `-wal` identical before and after a live audit run |
 
 The test runner includes both frontend and backend tests; the initial configuration's accidental backend exclusion was fixed. Tests cover filtering, inclusive/invalid dates, query validation, privacy projections, overlap handling, TTL expiry, point caps, all-row grid aggregation, masks/coordinates, changed HTML, source failures, transactional replay, latest failed-run resume, locks, strictly advancing keysets, corrected geocodes, and future-date normalization/repair.
 
@@ -22,7 +23,7 @@ Initial Vitest 3 dependency auditing found GHSA-82fw-gwwq-j7x9. Upgraded to comp
 - Historical five-year import: **106,190 rows in 22 pages**.
 - Full official motor-vehicle-theft history: **447,609 rows in 90 pages**, observed event dates **2001-01-01 through 2026-09-11**.
 - Repeated full refresh after correcting one-X masked blocks: same unique row count, confirming idempotent upserts on actual data.
-- Bounded CPD samples: **180 processed rows, 174 normalized identities**, across TOW, PVTTOW, STLVEH, STLPLT, LSTPLT, REPOSS, CTYTAG and SIRVEH. Identical derived source identities collapse; no verified upstream unique row ID exists. **This is partial, not a historical tow backfill.**
+- Bounded CPD samples: **180 processed rows, 174 normalized identities**, across TOW, PVTTOW, STLVEH, STLPLT, LSTPLT, REPOSS, CTYTAG and SIRVEH. Identical derived source identities collapse; no verified upstream unique row ID exists. **This is partial, not a historical tow backfill.** Only **54** of those rows carry a date and every one of them is **2026-09-20**; the other **120** are undated. Two further codes, FLNYVEH and FRGNREC, were observed later by filtered search and are not in this sample.
 - Five future CPD dates in 2032, 2091 and 2093 are retained in warning descriptions, with unverified event dates null. Repair affected **5 rows**, then **0** on repeat; no records/identities/observation timestamps deleted.
 - Local geocoding: **33,081 block centroids**, **3,467 derived assignments**, including crime records without published coordinates. No external geocoding requests or impound positions.
 
@@ -48,6 +49,32 @@ Verified over the real database:
 - Raw minus analytics count equals 17; source rows remain available in records view.
 - Public events contain no VIN, plate, case/RD, inventory or internal identity fields.
 
+## Source verification (September 21, 2026)
+
+A read-only `source-audit` command re-checked upstream sources without importing anything. It performs a fixed 12 logical requests, opens no database, follows no pagination, and prints sanitized JSON on failure as well as success.
+
+The run **failed closed** with exit code 3 (`schema_changed`) on FRGNREC: 11 of 12 requests attempted, 10 succeeded, 1 skipped. That is the intended behavior, not a passing audit. FRGNREC's collector-shaped query returns HTTP 200 with "No Results Found" and no results table, while other ordinary query variants of the same type advertise 1,465 or 13,057 records. Parser validation was not weakened and the query was not reshaped to force a green result.
+
+| Record type | Advertised upstream | Sampled rows | Rows with a non-blank Tow Date cell |
+| --- | ---: | ---: | ---: |
+| (no type filter) | 557,579 | 20 | 0 |
+| `TOW` | 57,652 | 20 | 20 |
+| `PVTTOW` | 184,837 | 20 | 20 |
+| `STLVEH` | 178,520 | 20 | 0 |
+| `STLPLT` | 21,887 | 20 | 0 |
+| `LSTPLT` | 10,974 | 20 | 0 |
+| `REPOSS` | 72,222 | 20 | 0 |
+| `CTYTAG` | 16,408 | 20 | 0 |
+| `SIRVEH` | 227 | 20 | 0 |
+| `FLNYVEH` | 385 | 20 | 0 |
+| `FRGNREC` | no count accepted | — | — |
+
+Because one planned query failed, the report set `comparable: false` and made no blank-versus-type-sum comparison. The nine successful type counts sum to 543,112 against a blank search of 557,579; the counts were observed at different times and FRGNREC is missing, so that difference is recorded as unexplained rather than assigned to an invented category.
+
+The crime aggregate was skipped by the abort and observed separately: **447,670** MOTOR VEHICLE THEFT reports, 2001-01-01 through 2026-09-13, against **447,609** stored locally through 2026-09-11.
+
+Upstream advertised counts, locally retained rows, and the app's overlap-adjusted analytics totals are three different measurements and are never presented as interchangeable. A completed audit would mean its planned requests succeeded — not that records were downloaded, that the type inventory is exhaustive, or that any vehicle is currently missing or held.
+
 ## Live runtime checks
 
 The built UI and API run together at **http://127.0.0.1:3001** via `npm start`. Verified production HTML and `/api/health` return HTTP200. Empty-database meta/summary/events/heatmap all return honest zeros; both sources initially report not_imported. `types=` returns zero. Invalid February30 and `limit=101` return HTTP400.
@@ -69,4 +96,4 @@ The local browser harness and screenshots are under ignored `data/research/`; th
 
 Local: Node26.7.0, npm11.19.0, Python3.9.6, macOS. CI targets Node24/Python3.12. Collectors use Python standard library and macOS/Linux advisory file locks. Coding generators were Read/Write/Edit-only; the coordinator ran installs/tests/collection with normal permission checks. Exact implementation model: `claude-opus-5`, high effort; reviewed plan: `gpt-6-astra`, high effort.
 
-No public hosting, automatic refresh schedule, suburban coverage, complete CPD archive, verified meanings for CTYTAG/SIRVEH, or guaranteed unique-incident counts are claimed. Runtime databases/raw responses/cookies/secrets/screenshots remain outside Git.
+No public hosting, automatic refresh schedule, suburban coverage, complete CPD archive, verified meanings for CTYTAG/SIRVEH/FLNYVEH/FRGNREC, scope-aware per-type resume, or guaranteed unique-incident counts are claimed. Runtime databases/raw responses/cookies/secrets/screenshots remain outside Git.

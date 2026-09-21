@@ -8,6 +8,9 @@ opt-in (--all-pages), and interruption records a partial run rather than a fake 
 One collector at a time per source and database: each run takes an advisory lock beside the
 database file. Run `geocode` once after the imports you want have finished, not concurrently.
 
+`source-audit` is the exception: it is read-only, opens no database, takes no lock and writes
+nothing, so it can run at any time. It reports the same exit codes without recording a run.
+
 Exit codes: 0 ok, 2 resume/schema problem, 3 parse failure, 4 access denied, 5 request
 failure, 6 another collector holds the lock, 130 interrupted.
 """
@@ -22,6 +25,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
+from . import audit as source_audit
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
 from .cpd import import_cpd, repair_future_dates
 from .crimes import (
@@ -49,18 +53,21 @@ MAX_RETRIES = 10
 
 _stop_requested = False
 
+STOP_MESSAGE = "\n[ingest] stop requested: finishing the current page, then recording a partial run"
+# The audit records nothing, so it must not claim a partial run was written.
+AUDIT_STOP_MESSAGE = (
+    "\n[audit] stop requested: finishing the current request, then reporting an incomplete audit"
+)
 
-def _install_signal_handler() -> None:
+
+def _install_signal_handler(message: str = STOP_MESSAGE) -> None:
     def handler(signum, frame):  # noqa: ANN001 - signal handler signature
         global _stop_requested
         if _stop_requested:
             print("\n[ingest] second signal: exiting immediately", file=sys.stderr)
             raise KeyboardInterrupt
         _stop_requested = True
-        print(
-            "\n[ingest] stop requested: finishing the current page, then recording a partial run",
-            file=sys.stderr,
-        )
+        print(message, file=sys.stderr)
 
     signal.signal(signal.SIGINT, handler)
     # SIGTERM gets the same graceful treatment, so a supervisor stopping the job still leaves
@@ -245,6 +252,32 @@ def cmd_geocode(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def cmd_source_audit(args: argparse.Namespace) -> int:
+    """Read-only source check: one JSON report on stdout, no database, no writes.
+
+    Deliberately does not connect, lock, recover runs or read stored counts - not even to
+    print them - so it can never create a database or move a checkpoint. The report is
+    printed whether the audit finished or stopped early; the exit code carries the outcome.
+    """
+    _validate_http(args)
+    since = _parse_date_arg(args.since, "since") if args.since else source_audit.DEFAULT_SINCE
+    # Date bounds scope the crime aggregate only; the Find My Car search has no event-date
+    # filter at all. The upper bound is an inclusive Chicago calendar day, as in `crimes`.
+    until = _parse_date_arg(args.until, "until") if args.until else default_until()
+    if until < since:
+        raise SystemExit("--until must not be earlier than --since")
+
+    report = source_audit.run_audit(
+        _client(args),
+        since=since,
+        until=until,
+        max_attempts=args.retries,
+        should_stop=_should_stop,
+    )
+    _print_summary(report)
+    return source_audit.exit_code(report)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     conn = connect(args.db)
     try:
@@ -283,7 +316,11 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--db", default=os.environ.get("DATABASE_PATH", DEFAULT_DB_PATH), help="SQLite path")
 
 
-def _add_http(parser: argparse.ArgumentParser) -> None:
+def _add_http(
+    parser: argparse.ArgumentParser,
+    timeout_default: float = DEFAULT_TIMEOUT,
+    retries_default: int = 4,
+) -> None:
     parser.add_argument(
         "--delay",
         type=float,
@@ -293,16 +330,16 @@ def _add_http(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_TIMEOUT,
+        default=timeout_default,
         help="per-request timeout in seconds, {:.1f}-{:.0f} (default {:.0f})".format(
-            MIN_TIMEOUT, MAX_TIMEOUT, DEFAULT_TIMEOUT
+            MIN_TIMEOUT, MAX_TIMEOUT, timeout_default
         ),
     )
     parser.add_argument(
         "--retries",
         type=int,
-        default=4,
-        help="bounded attempts per request, 1-{} (default 4)".format(MAX_RETRIES),
+        default=retries_default,
+        help="bounded attempts per request, 1-{} (default {})".format(MAX_RETRIES, retries_default),
     )
 
 
@@ -388,12 +425,49 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(status)
     status.set_defaults(func=cmd_status)
 
+    audit = sub.add_parser(
+        "source-audit",
+        help="read-only check of what the sources advertise right now; no database, no import",
+        description="Makes exactly {planned} logical requests - one blank Find My Car results "
+        "page, one first page for each of the {types} record-type codes observed so far, and "
+        "one motor-vehicle-theft aggregate - and prints a single privacy-safe JSON report. "
+        "Pagination is never followed and the request list never grows. Nothing is imported, "
+        "no database is opened or created, no lock is taken, no checkpoint moves and no "
+        "response is saved. Advertised counts are live observations of the source, not loaded "
+        "local coverage and not proof of a complete archive; --since/--until scope the crime "
+        "aggregate only. An interruption or failure still prints a report, marked incomplete "
+        "or failed, and exits non-zero.".format(
+            planned=source_audit.PLANNED_REQUESTS, types=len(source_audit.OBSERVED_RECORD_TYPES)
+        ),
+    )
+    _add_http(
+        audit,
+        timeout_default=source_audit.DEFAULT_TIMEOUT,
+        retries_default=source_audit.DEFAULT_RETRIES,
+    )
+    audit.add_argument(
+        "--since",
+        help="inclusive start date YYYY-MM-DD for the crime aggregate only, {}-{} (default {})".format(
+            MIN_YEAR, MAX_YEAR, source_audit.DEFAULT_SINCE
+        ),
+    )
+    audit.add_argument(
+        "--until",
+        help="inclusive end date YYYY-MM-DD for the crime aggregate only (default: today's "
+        "Chicago date). Find My Car offers no event-date filter, so these bounds never apply "
+        "to it.",
+    )
+    audit.set_defaults(func=cmd_source_audit, stop_message=AUDIT_STOP_MESSAGE)
+
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    _install_signal_handler()
     args = build_parser().parse_args(argv)
+    # Installed after parsing so the message matches the command: a read-only audit must not
+    # announce a partial run it will never write. The audit still observes the same stop flag
+    # and reports an incomplete result rather than letting the interrupt disappear.
+    _install_signal_handler(getattr(args, "stop_message", None) or STOP_MESSAGE)
     try:
         return int(args.func(args))
     except ResumeMismatch as error:
