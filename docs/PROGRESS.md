@@ -369,3 +369,15 @@ The exit-3 fault at page 745 also cleared on its own: chunks 2 and 3 are exit 5,
 **Page 746 / 27,881 (2.68%), 14,828 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8` alive under `caffeinate -is`. Roughly **42.4 hours of awake time** still required. Battery 19%.
 
 Nothing further can be done from this end: the collector, its supervisor and the map pipeline are all behaving correctly, and the only remaining constraint is mains power with the lid open.
+
+### Page 800: the same fault, and what it tells us (2026-09-22 22:30Z)
+
+Chunk 4 advanced **746 → 800 (54 pages, 1,062 rows)** and halted on `a page with no rows still offers a next page` — the same shape as page 745. The driver logged `unparseable page 1/4`, the counter having reset on progress, which is the new behaviour working for the second time.
+
+A read-only probe found pages **800 and 801 both serving the 5,324-byte `No Results Found` document**, exactly as 745 and 746 did. This makes the relationship between the two shapes clear: the empty table with intact pagination is the **leading edge** of a bad window, and the full error page is the same outage moments later. The stricter exit-3 treatment of the first shape is therefore earning its keep — it catches the degradation before the source stops answering entirely.
+
+Clean-collection bursts before a bad window have run 84, 257, 45 and 54 pages. Too variable to blame sustained sequential requests, so the 2-second delay stays as it is. Recorded in `docs/SOURCES.md` as an open observation rather than a cause.
+
+### Position at battery exhaustion
+
+**Page 800 / 27,881 (2.87%), 15,890 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8`. Battery **12%, under an hour**, now draining quickly because the machine is finally awake and collecting. Roughly **42.2 hours of awake time** remain.

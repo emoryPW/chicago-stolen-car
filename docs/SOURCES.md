@@ -221,3 +221,7 @@ The second shape is deliberately **not** reclassified as transient. A next link 
 | CTYTAG | 16,408 |
 
 A completed traversal should therefore show private tows first, CPD stolen-vehicle rows second, and municipal tows a distant third. Separately, the dashboard's Stolen Vehicle figure also carries 447,609 official theft reports from the Chicago Data Portal, so stolen-vehicle records will outnumber municipal tows by roughly an order of magnitude once collection finishes.
+
+**The two shapes are sequential, not alternative.** Observed twice, at page 745 and page 800: the run halts on `a page with no rows still offers a next page`, and a read-only probe minutes later finds that page *and its successor* serving the 5,324-byte `No Results Found` document. The empty-table-with-intact-pagination is the **leading edge** of a bad window; the full error page is the same outage a little further in. That is why the stricter exit-3 handling on the first shape is worth keeping: it catches the degradation early, before the source stops answering at all.
+
+Frequency is not yet characterised. Bursts of clean collection before a bad window have measured 84, 257, 45 and 54 pages — too variable to support any claim that sustained sequential requests provoke it, and no basis for lengthening the 2-second delay. Recorded as an open observation, not a cause.
