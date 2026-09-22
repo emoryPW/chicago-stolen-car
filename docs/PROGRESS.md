@@ -328,3 +328,18 @@ tail -5 data/research/crawl.log
 ```
 
 Do **not** pass `--refresh`; it starts a new run at page 1.
+
+### A bad window has a second shape (2026-09-22 09:05Z)
+
+The relaunched run halted at **page 745, 14,816 rows** with exit 3 and a message the new classification does not cover: `a page with no rows still offers a next page` (`ingestion/cpd.py:460`). Headers parsed, the row set was empty, and pagination still offered page 746.
+
+A read-only two-request probe minutes later returned the familiar **5,324-byte `No Results Found`** page for both 745 and 746, correctly raising `TransientSourceFault`. Same outage, two presentations — the table-less error page, and a results page with intact chrome but no rows.
+
+**Deliberately left as exit 3.** A next link implies more data, so an empty row set beside one is contradictory, and a schema change that broke only the row selector while pagination kept rendering would look identical. Reclassifying it as transient would trade the fail-visibly rule for convenience. The layering is already right:
+
+- exit 5 for the unambiguous error page — retried with capped backoff, effectively indefinitely
+- exit 3 for the ambiguous empty-with-next — four retries at five-minute intervals (20 minutes of cover, against observed windows of a few minutes), then a visible hard stop
+
+The dual-clock logging earned its place immediately: `elapsed=0.1h awake / 0.1h wall` on that chunk proved the halt was a genuine source fault and not another sleep artefact.
+
+No code change. The driver logged `unparseable page 1/4, retrying in 300s` and is handling it.

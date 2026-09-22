@@ -200,6 +200,15 @@ Failing closed is correct — the checkpoint must not advance past a page that w
 
 The supervising driver keeps its exit-3 retry (four attempts, five-minute intervals) as a backstop for table-less pages that lack the marker. Access denial (exit 4) remains an immediate, permanent stop.
 
+**A bad window has more than one shape.** On 2026-09-22 the run halted at page 745 with a different message — `a page with no rows still offers a next page` (`ingestion/cpd.py:460`): headers parsed normally, the row set was empty, and pagination still offered page 746. A read-only probe of pages 745 and 746 minutes later returned the familiar 5,324-byte `No Results Found` page for both. So the same outage presents at least two ways:
+
+| Shape | Detection | Exit | Handling |
+| --- | --- | ---: | --- |
+| No headers, `No Results Found` present | `TransientSourceFault` | 5 | Retried with capped backoff |
+| Headers intact, zero rows, Next link offered | `ParseError` at the pagination guard | 3 | Four retries at five-minute intervals, then a hard stop |
+
+The second shape is deliberately **not** reclassified as transient. A next link implies more data, so an empty row set alongside one is genuinely contradictory — and a schema change that broke only the row selector while pagination kept rendering would look exactly like this. Silently retrying it would violate the fail-visibly rule for schema changes. The bounded exit-3 retry is the right balance: a few-minute outage is ridden out, while a page that never recovers still stops the run visibly rather than being explained away.
+
 ### Advertised per-type counts, for expectation-setting
 
 `TOW` is **not** the largest record type in this source:
