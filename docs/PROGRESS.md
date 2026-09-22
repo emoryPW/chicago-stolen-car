@@ -301,3 +301,30 @@ An unattended multi-day run on this machine needs **mains power and the lid open
 ### Current position
 
 **Page 671 / 27,881 (2.41%), 13,620 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8`. About **42.5 hours of awake time** remain. Battery was 32% and discharging at the time of writing, so that figure is unreachable without mains power.
+
+### The map was lagging the database, and why (2026-09-22 08:55Z)
+
+`/api/summary?types=TOW,PVTTOW` reported **13,581 rows but only 2,147 mapped (15.8%)**. The collection was fine; the block-centroid pass had simply not run since the relaunch.
+
+The per-chunk geocode was gated on `proc.returncode == 0`. Two problems with that, both the same mistake as the failure counter:
+
+- A chunk that collected 200 pages and then hit a transient fault geocoded none of them.
+- A clean exit needs a full 500-page chunk, about 47 minutes of uninterrupted awake time, which had not happened once since the relaunch.
+
+It is now gated on the same `advanced` signal — did `committed_page` move — so any chunk that collected anything geocodes it. A manual pass brought the backlog current: **16,896 records assigned, 589 unmapped, 406 unmatched blocks**, taking TOW+PVTTOW to **13,487 of 13,760 mapped (98.0%)**. The pass is local SQL over the existing centroid table, no network, and idempotent.
+
+Driver restarted so the change is live; the same run `979e18b8` resumed at page 700, 13,956 rows.
+
+### Power: the run will not survive the next two hours
+
+At 08:51Z the battery read **26%, 1:45 remaining**, from 81% at 17:50Z the previous evening. Between 05:55Z and 08:51Z — about three hours of wall clock with the lid shut — the traversal advanced **671 → 690, nineteen pages**.
+
+At 5.63 s/page awake, the remaining 27,181 pages need roughly **42.5 hours of awake time**. That is not reachable on battery, and it is not reachable with the lid closed. The collector will stop when the machine does; nothing will be lost, and the restart command below resumes the same run from its committed cursor.
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+nohup caffeinate -is python3 -B data/research/crawl_driver.py >> data/research/crawl.log 2>&1 < /dev/null &
+tail -5 data/research/crawl.log
+```
+
+Do **not** pass `--refresh`; it starts a new run at page 1.
