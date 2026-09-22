@@ -274,3 +274,30 @@ Python **266 tests pass** (263 + three `SourceErrorPageTests`); frontend/API **1
 Unchanged: let the crawl finish, then geocode and verify actual loaded date bounds against the advertised count before publishing any completeness claim. The per-chunk geocode keeps the map current meanwhile, so no manual pass is needed while it runs.
 
 Rate re-measured over a three-minute sample of the settled run at 17:50Z: **32 pages in 180 s, 5.63 s per page**, slightly faster than the 6.0 used above. From page 416 that leaves 27,465 pages, about **43 hours** — finishing roughly **2026-09-23 13:00Z**. Treat every such figure as an estimate: it assumes no long outage and no repeat of the bad windows at pages 85 and 340, each of which cost about half an hour before the fix.
+
+### Overnight stall: the lid, not the source (2026-09-22 05:55Z)
+
+The run was left alone from 17:50Z. At 05:36Z it stood at **page 597, 11,956 rows** with status `failed` / `request_failed` and three consumed failure strikes. The source was never the problem — the moment the machine was awake the collector resumed on its own and advanced 597 → 610 between two consecutive read-only queries.
+
+What the log showed:
+
+```
+chunk 1 exit=5 page=597 ... elapsed=0.5h   (20:55Z)
+chunk 2 exit=5 page=597 ... elapsed=0.5h   (23:35Z)
+chunk 3 exit=5 page=597 ... elapsed=0.6h   (03:04Z)
+```
+
+Three chunks, hours apart in wall clock, all reporting well under an hour elapsed and all stuck on the identical page. Two things were wrong, and both are now fixed in `data/research/crawl_driver.py` (ignored, so this entry is the record of it):
+
+- **`elapsed` measured the wrong clock.** `time.monotonic()` stops while macOS sleeps, so it reported awake time only — 0.6 h after roughly ten hours of wall clock. The driver now tracks both and logs `elapsed=Xh awake / Yh wall`. The gap between the two figures *is* the suspended time, which makes this failure self-evident in the log instead of requiring a diagnosis.
+- **Failure strikes never cleared while progress was being made.** `failures` reset only on a clean exit 0, and a clean 500-page chunk needs about 47 minutes of uninterrupted awake time. A machine that sleeps and wakes therefore accumulates strikes it can never clear, and at twelve the driver abandons a perfectly healthy run. Counting is now progress-aware: `failures = 1 if advanced else failures + 1`, keyed on whether `committed_page` moved, with the same treatment for the exit-3 schema-fault counter. The guard still stops a run that genuinely cannot advance.
+
+**Correction to the earlier power note.** "Closing the lid pauses the run" was too kind. `caffeinate -is` blocks idle sleep but **not** lid-close sleep, so the observed cost of a closed lid was: ~11.7 h of wall clock producing about 172 pages, three of twelve failure strikes consumed with no way to clear them, and battery from **81% down to 32%**. Nothing was lost — every page is committed atomically with its cursor, and the run resumed from page 597 exactly — but the traversal does not progress meaningfully with the lid shut.
+
+An unattended multi-day run on this machine needs **mains power and the lid open**. `caffeinate` alone is not sufficient.
+
+**Restart verified.** Driver stopped, orphaned collector killed so it released the advisory lock, relaunched under `caffeinate -is`. `recover_abandoned_runs` relabelled the killed run `partial` / `interrupted` under the lock and `find_resumable_run` continued the same run id rather than starting over — `RESUMABLE_STATUSES` includes `running` precisely for this. Resumed at page 653 and measured **5.63 s/page** over 90 s, unchanged.
+
+### Current position
+
+**Page 671 / 27,881 (2.41%), 13,620 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8`. About **42.5 hours of awake time** remain. Battery was 32% and discharging at the time of writing, so that figure is unreachable without mains power.
