@@ -343,3 +343,29 @@ A read-only two-request probe minutes later returned the familiar **5,324-byte `
 The dual-clock logging earned its place immediately: `elapsed=0.1h awake / 0.1h wall` on that chunk proved the halt was a genuine source fault and not another sleep artefact.
 
 No code change. The driver logged `unparseable page 1/4, retrying in 300s` and is handling it.
+
+### All three driver fixes verified in production (2026-09-22 22:20Z)
+
+Thirteen hours after the last entry, with the machine asleep for nearly all of it, the log is the evidence:
+
+```
+chunk 1 exit=3 page=745 rows=14816 ... elapsed=0.1h awake / 0.1h wall   (08:57Z)
+chunk 2 exit=5 page=745 rows=14816 ... elapsed=0.2h awake / 8.6h wall   (17:27Z)
+transient failure 1 (exit 5), sleeping 60s
+chunk 3 exit=5 page=746 rows=14828 ... elapsed=0.3h awake / 13.4h wall  (22:14Z)
+transient failure 1 (exit 5), sleeping 60s
+```
+
+- **Dual-clock logging.** `0.3h awake / 13.4h wall` states the problem outright: eighteen minutes of actual collection in thirteen and a half hours. No diagnosis needed.
+- **Progress-aware strike counting.** Chunk 3 advanced 745 → 746 and logged `transient failure 1`, not 2 — the counter reset on progress exactly as intended. Under the old code this streak would be climbing toward the twelve-strike hard stop while the run was demonstrably healthy.
+- **Geocode on progress.** TOW+PVTTOW is now **14,496 of 14,712 mapped (98.5%)**, up from 13,487 of 13,760 with no manual pass run. The automatic geocode fired on the chunk that advanced.
+
+The exit-3 fault at page 745 also cleared on its own: chunks 2 and 3 are exit 5, so the empty-page-with-next shape passed and what remains is ordinary network-unreachable-on-wake.
+
+**Correction to the previous entry.** It predicted the battery would die within about 36 minutes. It did not — 21% → **19% over thirteen hours**, because a sleeping machine barely draws. The estimate wrongly assumed continuous awake operation. The practical consequence is the opposite of what that implied: the run is still alive and will not stop on its own, it simply is not progressing. Thirteen hours produced **one page**.
+
+### Current position
+
+**Page 746 / 27,881 (2.68%), 14,828 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8` alive under `caffeinate -is`. Roughly **42.4 hours of awake time** still required. Battery 19%.
+
+Nothing further can be done from this end: the collector, its supervisor and the map pipeline are all behaving correctly, and the only remaining constraint is mains power with the lid open.
