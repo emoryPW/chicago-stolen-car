@@ -472,12 +472,21 @@ would take about three minutes on its own.
 **These are clean-page costs and exclude time lost to bad windows.** The source stalls for
 minutes at a time (see "Intermittent unparseable pages" in `docs/SOURCES.md`), and the driver
 answers with backoff, so real throughput is lower than any per-page figure implies. Measured
-across pages 952 → 1,249 on the night of 2026-09-23, a stretch with four windows in it: 297
-pages in 5,403 s = **18.2 s per page effective against 15.0 s clean, an overhead of 1.21x**,
-which would put the tow milestone at 7.4 days and the full traversal at 35.8. That was a bad
-night rather than the norm, so treat 1.21x as an upper bound on the penalty and not a constant —
-but do not quote the clean figures as end-to-end estimates, which is how the 42-hour and
-94-hour mistakes were made.
+end to end across pages 952 → 1,324 on the night of 2026-09-23, a two-hour stretch containing
+six windows: 372 pages in 7,202 s = **19.4 s per page effective against 15.2 s clean, an
+overhead of 1.27x**.
+
+| From page 1,324 | Clean-page cost | At the measured effective rate |
+| --- | ---: | ---: |
+| all dated rows collected (12,126) | 6.1 days | **7.7 days** |
+| end of traversal (27,881) | 29.5 days | **37.5 days** |
+
+Do not quote the clean figures as end-to-end estimates; that is how the 42-hour and 94-hour
+mistakes were made. An earlier version of this entry gave the overhead as 1.21x and called it
+an upper bound. That was wrong in both parts: it was a point estimate from a 90-minute sample,
+and extending the baseline raised it rather than lowering it. Any effective rate quoted here
+should name the page span and wall-clock window it came from, so the next reader can tell how
+much baseline is behind it.
 
 ### The traversal reaches the wanted data long before the end
 
