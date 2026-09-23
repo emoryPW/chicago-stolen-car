@@ -435,13 +435,88 @@ not 42. Whether the cost is flat or grows with offset depth is still open — ea
 A bounded depth probe is running; until it reports, treat 94 hours as a figure measured at the
 current depth rather than a constant.
 
+**The probe has since reported, and 94 hours is wrong too. See "Page cost grows with offset
+depth" below — the real figure is 23–30 days, and the useful stopping point is far earlier.**
+
+## Page cost grows with offset depth (2026-09-23)
+
+The bounded read-only probe fetched three consecutive pages at each of three depths, 3-second
+delay, aggregate output only. Medians of the three, source time excluding the client delay:
+
+| Depth | Median page time |
+| ---: | ---: |
+| page 10 | 8.24 s |
+| page 900 | 14.31 s |
+| page 5,000 | **38.39 s** |
+
+**4.7x from page 10 to page 5,000.** Every page returned a full 20 rows and ~21 KB, so this is
+not the source thinning out — it is ordinary `OFFSET n` cost, where the server walks n rows to
+discard them before returning the twenty that are wanted. It grows roughly linearly with depth:
+`t(p) ≈ 8.2 + 0.0060·p` fits all three points within 5%.
+
+The probe ran while the collector was working, so both were competing for the same source. Its
+numbers are about 30% hotter than production measures at the same depth (10.6 s of source time
+observed at page 924 against 13.8 s modelled), which gives a calibrated lower bound alongside the
+probe's ceiling. Estimates below are stated as that range; neither end is a schedule.
+
+### What this costs
+
+| From page 952 to | Pages | Calibrated | Probe ceiling |
+| --- | ---: | ---: | ---: |
+| all dated rows collected (12,126) | 11,174 | **119 h — 4.9 days** | 154 h — 6.4 days |
+| end of traversal (27,881) | 26,929 | **560 h — 23.4 days** | 728 h — 30.3 days |
+
+So the committed 94-hour figure is wrong by roughly six-fold at the far end. The deepest page
+would take about three minutes on its own.
+
+### The traversal reaches the wanted data long before the end
+
+`TOW` and `PVTTOW` are the only types that carry an event date at all (recorded above under the
+2026-09-21 audit, and confirmed by this run: of 18,878 rows collected, 18,758 are dated and all
+but one of those are TOW or PVTTOW). Sorted `TOW_DATE ASC`, the dated rows come first. Their
+184,848 + 57,661 = **242,509 rows are 12,126 pages**, and everything after that is undated.
+
+That makes page ~12,126 a natural completion point for the project's stated goal. The 15,755
+pages after it cost a further **18–24 days** and yield only records with no date — which cannot
+be placed on the time axis or the month chart, and whose largest type, STLVEH at 178,530, is
+already covered more fully by the 447,609 official motor-vehicle-theft rows in the database.
+
+Row density is heavily skewed toward the recent end, which is worth knowing before reading the
+map mid-run:
+
+| Collected | Rows | Event dates covered |
+| --- | ---: | --- |
+| pages 1–952 | ~19,000 | 1991-08-29 → 2023-03-29 (31.6 years) |
+| remaining dated pages | ~223,000 | 2023-03-29 → 2026-09-20 (3.5 years) |
+
+### Per-type partitioning was evaluated and rejected
+
+Splitting the traversal by record type keeps the same ~27,816 total pages but makes every offset
+shallower, the deepest being PVTTOW's 9,243 rather than 27,881. That is a real saving — TOW and
+PVTTOW as separate runs come to 87–113 h against 119–154 h for reaching the same point on the
+blank search, so about a day and a half.
+
+It is not worth taking, for three reasons:
+
+- **It is one-way.** `find_resumable_run` (`ingestion/db.py:223`) considers only the *latest* run
+  for a source, so only one unfinished CPD run can exist. Switching scope needs `--refresh`,
+  which starts at page 1 and leaves the old cursor unreachable for good. 952 pages of position
+  would be discarded to save a day and a half.
+- **It loses rows.** The 2026-09-21 audit found the ten type counts summing to 556,180 against a
+  blank search of 557,590 — about **1,410 rows that appear in the blank search under no type**.
+  A per-type plan cannot collect them.
+- **It cannot be interleaved.** Pausing one type to run another is exactly the scope-aware resume
+  that `docs/VALIDATION.md` does not claim, and the code confirms is absent.
+
+The run therefore continues unchanged. No strategy switch has been made.
+
 ### Current position
 
-**Page 924 / 27,881 (3.31%), 18,325 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8` running.
-TOW+PVTTOW mapped: **17,964 of 18,209 (98.7%)**. Python suite: **268 tests pass**.
+**Page 952 / 27,881 (3.41%), 18,878 rows**, run `979e18b8` running, traversal front at event date
+**2023-03-29**. Python suite: **268 tests pass**.
 
 Restart, if the driver is ever stopped (no `--refresh` — it would restart at page 1 and discard
-18,325 rows):
+the rows already collected):
 
 ```bash
 cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
@@ -449,5 +524,6 @@ nohup caffeinate -is python3 -s -B data/research/crawl_driver.py >> data/researc
 tail -5 data/research/crawl.log
 ```
 
-Next task: let the traversal run on mains power, and confirm from the depth probe whether the
-94-hour estimate holds at greater depth or degrades.
+Next task: keep the traversal on mains power toward page 12,126, at which point both tow types
+are complete. Whether to spend a further 18–24 days on the undated tail is an open question for
+the operator and should not be decided by letting the run drift into it.

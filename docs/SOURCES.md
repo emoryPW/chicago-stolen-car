@@ -174,6 +174,31 @@ So a full traversal is **27,880 requests** and cannot be reduced by asking for l
 
 Ten sequential blank-search pages at a 1.5-second delay took 48.2 seconds — **4.82 s per request**, of which roughly 3.3 s is source time. At the project's default 2-second delay that is about **5.3 s per request, or ~41 hours** for the full traversal. Earlier audit runs saw per-request times between 3 s and 26 s, so treat this as an estimate, not a schedule.
 
+**That ~41-hour figure is wrong, and so is the 94-hour revision that replaced it.** Both were measured near the start of the traversal, where pages are cheapest. Page cost grows with offset depth — see below — and the full traversal is 23–30 days.
+
+### Page cost grows with offset depth (2026-09-23)
+
+A bounded read-only probe fetched three consecutive pages at each of three depths, 3-second delay, aggregate output only. Medians, source time excluding the client delay:
+
+| Depth | Median page time |
+| ---: | ---: |
+| page 10 | 8.24 s |
+| page 900 | 14.31 s |
+| page 5,000 | **38.39 s** |
+
+**4.7x from page 10 to page 5,000.** Every page returned a full 20 rows and ~21 KB, so the source is not thinning out; this is ordinary `OFFSET n` cost, the server walking n rows to discard them before returning the twenty wanted. `t(p) ≈ 8.2 + 0.0060·p` fits all three points within 5%, putting the deepest page of a blank traversal near three minutes on its own.
+
+Combined with the fixed page size of 20, this is the binding constraint on any full traversal, and it cannot be engineered around from the client side. Two consequences worth carrying into any future collection plan:
+
+- **Shallow work is disproportionately cheap.** A filtered query whose whole result set is a few hundred pages costs far less per row than the same rows reached at depth in a blank search.
+- **Estimates must name the depth they were taken at.** A per-page rate quoted without one is meaningless for projecting a long run; this project has now made that mistake twice.
+
+### Only TOW and PVTTOW carry event dates
+
+Confirmed on the live traversal, not just the earlier 20-row samples: of 18,878 rows collected by the blank ascending run, **18,758 are dated**, and all but one of those are TOW or PVTTOW. Because the traversal sorts `TOW_DATE ASC`, the dated rows are collected first — the 242,509 TOW + PVTTOW rows occupy the first **12,126 pages**, and the remaining 15,755 pages hold only undated records.
+
+Those undated records cannot be placed on a time axis, and the largest type among them, STLVEH at 178,530, is covered more fully by the 447,609 official motor-vehicle-theft rows already imported. Page 12,126 is therefore the point at which a tow-focused traversal has what it came for.
+
 ### The advertised total is not a reliable completion target (2026-09-21)
 
 Mid-traversal probing found the blank search's advertised record count **changing within a single sequence of requests**, minutes apart, in both sort directions:
