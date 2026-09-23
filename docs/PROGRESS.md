@@ -604,16 +604,79 @@ Note that the probe requests above share this machine's address with the collect
 not perfectly independent of what they measure — but 15 requests cannot account for a four-hour
 pattern driven by thousands.
 
+### The lid closed again: 22.6 of 33.1 hours lost to sleep (2026-09-23 18:05Z)
+
+The driver logs awake time and wall time side by side, and two consecutive chunks show the
+failure exactly:
+
+```
+07:57:23Z  chunk 38  page=2142  elapsed=10.0h awake / 23.1h wall
+17:57:19Z  chunk 39  page=2221  elapsed=10.5h awake / 33.1h wall
+```
+
+Ten hours of wall clock bought **half an hour** of collection. Over the driver's whole life the
+duty cycle is **10.5 h awake / 33.1 h wall = 32%**; 22.6 hours have been lost to sleep. This is
+the same fault recorded under "Overnight stall: the lid, not the source" and "Power: the run
+will not survive the next two hours" — `caffeinate -is` holds off idle sleep but does not
+survive a closed lid. Nothing is corrupted: the run resumes from its committed page, and
+`first_seen_at` is never rewritten on replay (`ingestion/db.py:98-127` omits it from the
+`DO UPDATE SET` list). The only cost is time, and it is now the single largest cost in the
+project.
+
+### The page-cost model was measured cold; the collector runs warm
+
+Grouping `first_seen_at` reveals one distinct timestamp per page of 20 rows, so the interval
+between them is the true per-page cost. Over 2,244 pages the collector's real distribution is:
+
+| interval | pages | |
+| --- | ---: | --- |
+| ≤ 8 s | 382 | 26% |
+| 9–15 s | 697 | 47% |
+| 16–30 s | 351 | 23% |
+| 31–120 s | 38 | 3% |
+| > 120 s | 28 | 2% — the stall episodes |
+
+**Mean 14.8 s/page, median 9.0 s.** Against this, a fresh read-only probe run minutes later at
+comparable depth measured 4.49 s at page 12, **28.85 s at page 2,240**, 22.11 s at 2,400 and
+38.77 s at 6,000 — while the collector was committing pages 5.6 s apart at page 2,220 in the
+same minute.
+
+Every "clean-page cost" in this document above was measured with a short-lived probe client. A
+cold client pays a cost the collector's warm, sequential session does not, so the published
+decomposition — clean 21.5 s/page inflated 1.59x by stalls — was miscalibrated. The honest
+statement is the inverse: **the typical page is fast (median 9 s) and stalls plus depth account
+for nearly all of the cost.** This is not a short-window artefact; it is 2,244 pages, the whole
+run.
+
+What it does *not* change much is the projection, because that was always anchored on the
+driver's own throughput rather than on the probes: 2,266 pages in 10.5 h awake is **16.7 s/page
+all-in**, which is 1.54x the cold-probe curve `4.4 + 0.0057·p` at the run's mean depth. Carrying
+that factor forward:
+
+| From page 2,266 | Awake time | Wall clock at 32% duty |
+| --- | ---: | ---: |
+| all dated rows collected (12,126) | 8.0 days | **25.1 days** |
+| end of traversal (27,881) | 41.1 days | **129.7 days** |
+
+**Sleep, not throttling, is now the schedule.** Keeping the machine awake on mains is worth
+about **17 days** on the page-12,126 target alone.
+
 ### Current position
 
-**Page 1,724 / 27,881 (6.18%), 33,872 rows seen**, run `979e18b8` running. Python suite:
-**268 tests pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all
-records mapped.
+**Page 2,266 / 27,881 (8.13%), 45,320 rows seen**, run `979e18b8` running, driver PID 46784
+alive. 43,729 CPD rows loaded, spanning **1991-08-29 to 2026-09-20**; the ascending front sits
+at 2023-10. Python suite: **268 tests pass**.
 
 The run advances in bursts separated by source stalls of one to three chunks; the driver's
 failure counter resets on progress, so these do not accumulate toward the abandon threshold.
-Bursts have shortened from ~90–120 pages to ~20–60 as depth grows, but the clean-page rate
-between stalls is unchanged.
+At the time of writing chunks 39 and 40 both exited 5 with no progress and the driver was in
+its 120 s backoff — normal episodic behaviour, not a fault.
+
+**The record-type split is expected, not a bug.** The database holds PVTTOW 41,886 against TOW
+1,511, which looks wrong beside the source's own totals (PVTTOW 184,848 / TOW 57,661). The two
+types occupy different eras — roughly 97% of TOW records are 2024 or later — and an ascending
+traversal whose front is still in 2023-10 has not reached them. The counts fill unevenly and
+converge only near the end. `/api/summary?types=TOW,PVTTOW` correctly combines them.
 
 Geocode coverage checked mid-run at page 1,666: of 30,692 CPD rows settled longer than the
 current chunk, **369 are unmapped — 98.8% mapped**. The remaining gap is entirely rows waiting
@@ -637,7 +700,12 @@ nohup caffeinate -is python3 -s -B data/research/crawl_driver.py >> data/researc
 tail -5 data/research/crawl.log
 ```
 
-Next task: keep the traversal on mains power toward page 12,126, at which point both tow types
-are complete — **about 9.5 days from page 1,724** at the converged 1.59x stall overhead.
-Whether to spend a further **23 days clean / ~37 days measured** on the undated tail is an open
-question for the operator and should not be decided by letting the run drift into it.
+`caffeinate -is` does not survive a closed lid. For the run to make its estimate the machine
+must stay on mains **with the lid open**, or with sleep disabled outright
+(`sudo pmset -a disablesleep 1`, reverted with `0` when the run finishes).
+
+Next task: keep the traversal awake toward page 12,126, at which point both tow types are
+complete — **8.0 days of awake time from page 2,266**, or 25 days of calendar time if the 32%
+duty cycle continues. Whether to spend a further **33 days awake / ~105 days wall** on the
+undated tail is an open question for the operator and **must not be decided by letting the run
+drift into it** — the traversal will cross page 12,126 and keep going unless stopped.

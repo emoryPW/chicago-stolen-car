@@ -193,6 +193,19 @@ Combined with the fixed page size of 20, this is the binding constraint on any f
 - **Shallow work is disproportionately cheap.** A filtered query whose whole result set is a few hundred pages costs far less per row than the same rows reached at depth in a blank search.
 - **Estimates must name the depth they were taken at.** A per-page rate quoted without one is meaningless for projecting a long run; this project has now made that mistake twice.
 
+#### These are cold-client numbers, and a sustained collector beats them (2026-09-23)
+
+The curve above was measured with short-lived probe clients, and it does **not** describe what a warm, sequentially paginating session pays. Measured against the live collector, whose per-page cost is recoverable exactly from `first_seen_at` (one distinct timestamp per 20-row page):
+
+| | Probe, cold client | Collector, warm session |
+| --- | ---: | ---: |
+| page ~2,240, same minute | 28.85 s | **5.6 s** |
+| distribution over 2,244 pages | — | mean 14.8 s, median 9.0 s |
+
+Whether the source caches a sorted result set per session or the collector simply benefits from connection reuse is not established here, and a single fast window would be equally consistent with landing between throttle episodes — but 2,244 pages is the whole run, not a window. So the effect is real even though its mechanism is not pinned down.
+
+The practical rule: **use probes to diagnose behaviour, never to estimate throughput.** Take throughput from the collector's own committed pages. The depth *slope* still applies — deeper pages cost more for warm and cold clients alike — but its intercept and scale must be re-anchored on measured collector output.
+
 ### Only TOW and PVTTOW carry event dates
 
 Confirmed on the live traversal, not just the earlier 20-row samples: of 18,878 rows collected by the blank ascending run, **18,758 are dated**, and all but one of those are TOW or PVTTOW. Because the traversal sorts `TOW_DATE ASC`, the dated rows are collected first — the 242,509 TOW + PVTTOW rows occupy the first **12,126 pages**, and the remaining 15,755 pages hold only undated records.
