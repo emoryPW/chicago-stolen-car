@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS import_runs (
   rows_seen        INTEGER NOT NULL DEFAULT 0,
   rows_written     INTEGER NOT NULL DEFAULT 0,
   -- Safe short code only: budget_reached, schema_changed, access_denied, interrupted,
-  -- request_failed, traversal_complete.
+  -- request_failed, source_fault, traversal_complete.
   reason           TEXT,
   schema_version   TEXT NOT NULL DEFAULT '1',
   -- PRIVATE replay material (JSON): query signature and pagination cursor.
