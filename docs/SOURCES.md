@@ -193,6 +193,14 @@ Combined with the fixed page size of 20, this is the binding constraint on any f
 - **Shallow work is disproportionately cheap.** A filtered query whose whole result set is a few hundred pages costs far less per row than the same rows reached at depth in a blank search.
 - **Estimates must name the depth they were taken at.** A per-page rate quoted without one is meaningless for projecting a long run; this project has now made that mistake twice.
 
+#### `total_count` is unreliable on a single read (2026-09-23)
+
+Two blank ASC searches minutes apart returned advertised totals of **350,886** and **558,198** — the low one understating by 37%. The saved audit page from 2026-09-21 (`data/research/audit-ALL.html`) parses to 557,490, and `audit-type-sort-27875.html` holds 10 rows, so ~27,875 pages was the genuine extent then and ~27,910 is the extent now. The dataset did not shrink; one response simply reported a bad count.
+
+Nothing was lost, and the traversal is unaffected. Checked at the time: page 2,477 served `Nov 11, 2023` against a collected front of 2023-11-07, so the cursor is coherent and no records had been deleted behind it.
+
+**Never rest a completeness claim on one `total_count` read.** Sample it several times, spread apart, and prefer the maximum; a single low read looks exactly like a source that has purged a third of its records. The collector itself is not exposed to this — it terminates on an empty page or a missing Next link, cross-checks each response's count against that same response's offset in `validate_page`, and records the figure only as `observed_total_count`. Its docstring already states that a live total legitimately moves between requests.
+
 #### These are cold-client numbers, and a sustained collector beats them (2026-09-23)
 
 The curve above was measured with short-lived probe clients, and it does **not** describe what a warm, sequentially paginating session pays. Measured against the live collector, whose per-page cost is recoverable exactly from `first_seen_at` (one distinct timestamp per 20-row page):
