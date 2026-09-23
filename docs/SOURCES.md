@@ -247,6 +247,24 @@ The second shape is deliberately **not** reclassified as transient. A next link 
 
 A completed traversal should therefore show private tows first, CPD stolen-vehicle rows second, and municipal tows a distant third. Separately, the dashboard's Stolen Vehicle figure also carries 447,609 official theft reports from the Chicago Data Portal, so stolen-vehicle records will outnumber municipal tows by roughly an order of magnitude once collection finishes.
 
+### The two tow types occupy different eras, so counts fill in unevenly (2026-09-23)
+
+Measured over the 27,480 rows collected by page 1,392, with the traversal front at event date 2023-06-04. The two dated types are not interleaved the way a single date-ordered stream suggests:
+
+| Type | Before 2022 | 2022 | 2023 (to June) |
+| --- | ---: | ---: | ---: |
+| PVTTOW | 21 | 6,006 | 19,875 |
+| TOW | ~1,100 | 182 | 95 |
+
+**PVTTOW's archive effectively begins in 2022.** Twenty-one rows precede it across nine years, then the volume arrives all at once.
+
+**TOW runs the other way**: thinly and continuously from 2000, never more than ~200 in a year, totalling about 1,375 across that entire period. Against an advertised 57,661, that puts roughly **97% of municipal tows in 2024 or later** — a part of the archive the traversal has not reached.
+
+Two consequences for reading the dashboard mid-run:
+
+- The municipal `TOW` count stays near 1,400 for most of the traversal and then climbs steeply. In the ~215,000 dated rows still to collect, TOW should be about **26%** of rows against the **0.4%** it yields at the 2023 front. A flat TOW count mid-run is the expected shape, not a collection fault.
+- That 26% is inferred from the advertised 57,661, and advertised counts are recorded above as drifting. It is worth treating as a **prediction with a checkpoint**: TOW should pick up sharply once the front crosses into 2024, near page 2,600. If it does not, the advertised total is wrong, which is itself worth knowing.
+
 **The two shapes are sequential, not alternative.** Observed twice, at page 745 and page 800: the run halts on `a page with no rows still offers a next page`, and a read-only probe minutes later finds that page *and its successor* serving the 5,324-byte `No Results Found` document. The empty-table-with-intact-pagination is the **leading edge** of a bad window; the full error page is the same outage a little further in. That is why the stricter exit-3 handling on the first shape is worth keeping: it catches the degradation early, before the source stops answering at all.
 
 Frequency is not yet characterised. Bursts of clean collection before a bad window have measured 84, 257, 45 and 54 pages — too variable to support any claim that sustained sequential requests provoke it, and no basis for lengthening the 2-second delay. Recorded as an open observation, not a cause.
