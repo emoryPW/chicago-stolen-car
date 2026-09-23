@@ -594,7 +594,7 @@ pattern driven by thousands.
 
 ### Current position
 
-**Page 1,593 / 27,881 (5.71%), 32,360 rows seen**, run `979e18b8` running. Python suite:
+**Page 1,666 / 27,881 (5.98%), 33,840 rows seen**, run `979e18b8` running. Python suite:
 **268 tests pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all
 records mapped.
 
@@ -602,6 +602,19 @@ The run advances in bursts separated by source stalls of one to three chunks; th
 failure counter resets on progress, so these do not accumulate toward the abandon threshold.
 Bursts have shortened from ~90–120 pages to ~20–60 as depth grows, but the clean-page rate
 between stalls is unchanged.
+
+Geocode coverage checked mid-run at page 1,666: of 30,692 CPD rows settled longer than the
+current chunk, **369 are unmapped — 98.8% mapped**. The remaining gap is entirely rows waiting
+on the next geocode pass, which runs after any chunk that advances.
+
+**Careful with recency filters against this database.** Timestamp columns store ISO-8601 with a
+`T` and a trailing `Z` (`2026-09-20T18:17:37Z`), while SQLite's `datetime('now')` returns
+`2026-09-23 04:47:34`. `'T'` sorts above `' '`, so a raw `first_seen_at > datetime('now', …)`
+matches **every row bearing today's date** regardless of time. Wrap the column —
+`datetime(first_seen_at) > datetime('now', …)`. Uncorrected, that filter reported 14,629 rows
+collected in 40 minutes against a true rate near 1,460 and put mapped coverage at a misleading
+95.3%. Application code is unaffected: `server/meta.ts:182` builds its cutoff with
+`toISOString()` and strips milliseconds, so it compares like with like.
 
 Restart, if the driver is ever stopped (no `--refresh` — it would restart at page 1 and discard
 the rows already collected):
