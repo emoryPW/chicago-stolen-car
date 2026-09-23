@@ -234,6 +234,26 @@ The supervising driver keeps its exit-3 retry (four attempts, five-minute interv
 
 The second shape is deliberately **not** reclassified as transient. A next link implies more data, so an empty row set alongside one is genuinely contradictory — and a schema change that broke only the row selector while pagination kept rendering would look exactly like this. Silently retrying it would violate the fail-visibly rule for schema changes. The bounded exit-3 retry is the right balance: a few-minute outage is ridden out, while a page that never recovers still stops the run visibly rather than being explained away.
 
+**A third shape: the response is stalled, not refused.** On 2026-09-23, after six hours of sustained collection, chunks began running 4m42s ≈ 282 s and committing nothing — which is `--retries 3` × `--timeout 90` plus delays, i.e. every attempt timing out. No error page was involved.
+
+This one is not a property of the page. Probed read-only at the same minute the driver was failing on them, with the collector's exact URL shape (blank search, `sortdir=ASC`):
+
+| page | secs | rows | `active_page` |
+| ---: | ---: | ---: | ---: |
+| 12 | 4.31 | 20 | 12 |
+| 1,437 | 22.32 | 20 | 1,437 |
+| **1,438** | 15.38 | 20 | 1,438 |
+| 1,439 | 10.93 | 20 | 1,439 |
+| 1,440 | 8.45 | 20 | 1,440 |
+| 1,460 | 12.38 | 20 | 1,460 |
+
+Every page the sustained client could not get returned 20 rows with the correct `active_page` to a fresh one, at costs matching the depth model — and page 12 answered in 4.31 s against the 8.24 s shallow baseline, so the source was not slow in general. **The variable is the client's history, not the offset.** Treat this as the source throttling a long-running client by stalling its responses.
+
+Two practical consequences:
+
+- **Do not read it as a bad offset window and do not skip the page.** It recovers: after the failures at page 1,437 the run resumed unaided and advanced to 1,496 at 16.2 s per page, clean speed for that depth.
+- **Depth makes it likelier.** A request at page 1,500 occupies the source ~17 s against ~8 s at page 300, so an unchanged request rate is roughly double the server-side work deeper in the traversal. Expect stall episodes to grow more frequent with depth even though the delay never changes.
+
 ### Advertised per-type counts, for expectation-setting
 
 `TOW` is **not** the largest record type in this source:

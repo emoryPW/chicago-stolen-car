@@ -472,21 +472,25 @@ would take about three minutes on its own.
 **These are clean-page costs and exclude time lost to bad windows.** The source stalls for
 minutes at a time (see "Intermittent unparseable pages" in `docs/SOURCES.md`), and the driver
 answers with backoff, so real throughput is lower than any per-page figure implies. Measured
-end to end across pages 952 → 1,324 on the night of 2026-09-23, a two-hour stretch containing
-six windows: 372 pages in 7,202 s = **19.4 s per page effective against 15.2 s clean, an
-overhead of 1.27x**.
+end to end across pages 952 → 1,496 on the night of 2026-09-23, a 3.9-hour stretch:
+544 pages in 14,030 s = **25.8 s per page effective against 15.5 s clean, an overhead of
+1.66x**.
 
-| From page 1,324 | Clean-page cost | At the measured effective rate |
+| From page 1,496 | Clean-page cost | At the measured effective rate |
 | --- | ---: | ---: |
-| all dated rows collected (12,126) | 6.1 days | **7.7 days** |
-| end of traversal (27,881) | 29.5 days | **37.5 days** |
+| all dated rows collected (12,126) | 6.0 days | **10.0 days** |
+| end of traversal (27,881) | 29.4 days | **48.8 days** |
 
 Do not quote the clean figures as end-to-end estimates; that is how the 42-hour and 94-hour
-mistakes were made. An earlier version of this entry gave the overhead as 1.21x and called it
-an upper bound. That was wrong in both parts: it was a point estimate from a 90-minute sample,
-and extending the baseline raised it rather than lowering it. Any effective rate quoted here
-should name the page span and wall-clock window it came from, so the next reader can tell how
-much baseline is behind it.
+mistakes were made.
+
+**The overhead multiplier has risen every time the baseline was extended: 1.21x at 90 minutes,
+1.27x at two hours, 1.66x at 3.9 hours.** It has not converged, and three consecutive revisions
+in one direction is a pattern rather than noise. Treat 1.66x as the current lower bound on the
+penalty, not as the answer — the honest statement is that the end-to-end rate is still unknown
+and every measurement so far has been optimistic. Any effective rate quoted here should name
+the page span and wall-clock window it came from, so the next reader can tell how much baseline
+is behind it.
 
 ### The traversal reaches the wanted data long before the end
 
@@ -529,14 +533,65 @@ It is not worth taking, for three reasons:
 
 The run therefore continues unchanged. No strategy switch has been made.
 
+### The stalls are the source throttling this client, not a bad offset (2026-09-23 04:21Z)
+
+Throughput appeared to be collapsing: 30-minute page counts fell 90, 116, 91, 75, 68, 23, 22
+across four hours. Read as a cumulative average that is a 3.7x monotonic decline, and the
+obvious response is to back off the 2-second delay. **That reading was wrong, and acting on it
+would have thrashed a healthy run.**
+
+A read-only probe requested the collector's exact URL shape (blank search, `sortdir=ASC`) at a
+shallow page, at the pages the driver was failing on, and at one page beyond, while the driver
+was still failing on them:
+
+| page | secs | rows | `active_page` |
+| ---: | ---: | ---: | ---: |
+| 12 | 4.31 | 20 | 12 |
+| 1,437 | 22.32 | 20 | 1,437 |
+| **1,438** | 15.38 | 20 | 1,438 |
+| 1,439 | 10.93 | 20 | 1,439 |
+| 1,440 | 8.45 | 20 | 1,440 |
+| 1,460 | 12.38 | 20 | 1,460 |
+
+Three things follow, and they rule out the explanations that looked likely:
+
+- **The source is not generally degraded.** Page 12 answered in 4.31 s against the 8.24 s
+  shallow baseline — faster than when the depth probe ran.
+- **There is no bad offset window.** Every page the driver could not get returned 20 rows with
+  the correct `active_page`, at costs matching the depth model.
+- **The difference is the client, not the page.** At the same minute, on the same offsets, a
+  fresh short-lived client was served normally while the six-hour-old sustained one was not.
+
+The failing chunks time out rather than receiving an error page: chunks 22 and 23 each ran
+**4m42s ≈ 282 s** and committed nothing, which is `--retries 3` × `--timeout 90` plus delays.
+The responses are being stalled, not refused. Depth compounds this — at page 1,500 each request
+occupies the source ~17 s against ~8 s at page 300, so the same request rate is roughly double
+the server-side work it was earlier in the run, which is the likeliest reason the stalls began
+when they did.
+
+**The backoff already handles it.** After the failures at page 1,437 the run recovered on its
+own and advanced 1,437 → 1,496 in 16 minutes — **16.2 s per page**, clean speed for this depth.
+The behaviour is episodic throttling with recovery, not a ratchet. A cumulative average taken
+across an episode boundary is what made it look terminal.
+
+No change was made to the delay or the driver. The evidence that would justify slowing down is
+a *sustained* fall in the clean-page rate between episodes, which has not been observed; the
+current 2 s sequential delay with capped backoff is already the polite-collection posture the
+project requires, and the source's own recovery confirms the backoff is answering correctly.
+Note that the probe requests above share this machine's address with the collector, so they are
+not perfectly independent of what they measure — but 15 requests cannot account for a four-hour
+pattern driven by thousands.
+
 ### Current position
 
-**Page 1,249 / 27,881 (4.48%), 24,726 rows**, run `979e18b8` running. Python suite: **268 tests
-pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all records mapped.
+**Page 1,496 / 27,881 (5.36%), 30,240 rows seen**, run `979e18b8` running. Python suite:
+**268 tests pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all
+records mapped.
 
-The run advances in bursts of roughly 90–120 pages separated by source stalls of one to three
-chunks; the driver's failure counter resets on progress, so these do not accumulate toward the
-abandon threshold. Four such windows occurred between pages 952 and 1,249.
+The run advances in bursts separated by source stalls of one to three chunks; the driver's
+failure counter resets on progress, so these do not accumulate toward the abandon threshold.
+Bursts have shortened from ~90–120 pages to ~20–60 as depth grows, but the clean-page rate
+between stalls is unchanged.
 
 Restart, if the driver is ever stopped (no `--refresh` — it would restart at page 1 and discard
 the rows already collected):
@@ -548,5 +603,7 @@ tail -5 data/research/crawl.log
 ```
 
 Next task: keep the traversal on mains power toward page 12,126, at which point both tow types
-are complete. Whether to spend a further 18–24 days on the undated tail is an open question for
-the operator and should not be decided by letting the run drift into it.
+are complete — **about 10 days from page 1,496 at the measured 1.66x rate**, and longer if that
+multiplier keeps rising as it has three times so far. Whether to spend a further **23 days clean
+/ ~39 days measured** on the undated tail is an open question for the operator and should not be
+decided by letting the run drift into it.
