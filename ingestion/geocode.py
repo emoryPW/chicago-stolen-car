@@ -44,6 +44,17 @@ UPDATE events
         OR NOT EXISTS (SELECT 1 FROM block_centroids c WHERE c.block_key = events.block_key))
 """
 
+# The final clause skips rows that already hold exactly the position this pass would write.
+# Without it every invocation rewrote every mapped row - roughly 450,000 of them, each with two
+# correlated subqueries and an index update on idx_events_mapped - to land on the values it
+# already had. That cost nothing when geocoding ran once after an import, but the collection
+# driver now runs a pass per advancing chunk, where only the few thousand rows collected since
+# the last pass can possibly need a position. Measured 2026-09-22 mid-backfill: a pass took
+# over twelve minutes and blocked the traversal behind it for the whole of that.
+#
+# `IS NOT` is null-safe, so an unmapped row (NULL latitude) still compares unequal to a real
+# centroid and is picked up. Re-assignment when a centroid genuinely moves is preserved: such
+# a row's stored coordinates no longer match, so it falls through the guard and is rewritten.
 _ASSIGN = """
 UPDATE events
    SET latitude = (SELECT c.latitude FROM block_centroids c WHERE c.block_key = events.block_key),
@@ -52,6 +63,9 @@ UPDATE events
  WHERE location_method <> 'source'
    AND block_key IS NOT NULL
    AND EXISTS (SELECT 1 FROM block_centroids c WHERE c.block_key = events.block_key)
+   AND (location_method <> 'block-centroid'
+        OR latitude IS NOT (SELECT c.latitude FROM block_centroids c WHERE c.block_key = events.block_key)
+        OR longitude IS NOT (SELECT c.longitude FROM block_centroids c WHERE c.block_key = events.block_key))
 """
 
 
@@ -66,6 +80,10 @@ def _clear_unsupported(conn) -> int:
 
 
 def _assign(conn) -> int:
+    """Rows whose derived position this pass actually changed, not rows currently mapped.
+
+    A repeat pass over unchanged data now reports 0 rather than re-counting every mapped row.
+    """
     return conn.execute(_ASSIGN).rowcount or 0
 
 

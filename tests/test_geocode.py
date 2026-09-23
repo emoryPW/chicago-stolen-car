@@ -162,6 +162,37 @@ class GeocodeTests(unittest.TestCase):
         self.assertEqual(first["block_centroids"], second["block_centroids"])
         self.assertEqual(second["records_unmapped"], 0)
 
+    def test_a_repeat_pass_rewrites_nothing(self):
+        """Already-correct rows are skipped, so a pass costs work only for what changed.
+
+        The collection driver runs a pass per advancing chunk against the whole table, so a
+        repeat pass that rewrote every mapped row stalled the traversal behind it.
+        """
+        self.add(self.crime("C1", "022XX N EXAMPLE AVE", 41.90, -87.80))
+        self.add(self.cpd("T1", "022XX N EXAMPLE AVE"))
+        self.assertEqual(geocode(self.conn)["records_assigned"], 1)
+        self.assertEqual(geocode(self.conn)["records_assigned"], 0)
+
+        # A newly collected row is still picked up by the very next pass.
+        self.add(self.cpd("T2", "022XX N EXAMPLE AVE"))
+        self.assertEqual(geocode(self.conn)["records_assigned"], 1)
+
+    def test_a_moved_centroid_still_repositions_an_existing_row(self):
+        """The skip guard must not freeze a row onto a stale position."""
+        self.add(self.crime("C1", "022XX N EXAMPLE AVE", 41.90, -87.80))
+        self.add(self.cpd("T1", "022XX N EXAMPLE AVE"))
+        geocode(self.conn)
+
+        # A second official row on the same block shifts that block's centroid.
+        self.add(self.crime("C2", "022XX N EXAMPLE AVE", 41.92, -87.82))
+        self.assertEqual(geocode(self.conn)["records_assigned"], 1)
+        row = self.conn.execute(
+            "SELECT latitude, longitude FROM events WHERE source_id = ?",
+            (CPD_SOURCE_ID,),
+        ).fetchone()
+        self.assertAlmostEqual(row["latitude"], 41.91)
+        self.assertAlmostEqual(row["longitude"], -87.81)
+
 
 if __name__ == "__main__":
     unittest.main()

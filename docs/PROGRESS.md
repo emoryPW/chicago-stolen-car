@@ -381,3 +381,73 @@ Clean-collection bursts before a bad window have run 84, 257, 45 and 54 pages. T
 ### Position at battery exhaustion
 
 **Page 800 / 27,881 (2.87%), 15,890 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8`. Battery **12%, under an hour**, now draining quickly because the machine is finally awake and collecting. Roughly **42.2 hours of awake time** remain.
+
+### Mains power, and two throughput defects it exposed (2026-09-22 23:00Z – 2026-09-23 00:25Z)
+
+The machine was plugged in and the traversal resumed immediately: page 800 → 917 in one chunk.
+Running at full speed for the first time made two problems visible that a sleeping machine had
+been hiding.
+
+**1. The per-chunk geocode pass was O(the entire dataset).** `_ASSIGN` in `ingestion/geocode.py`
+had no guard against rewriting rows that were already correct, so every invocation rewrote every
+mapped row — roughly 450,000 of them, each with two correlated subqueries and an index update —
+to store the values it already held. That was harmless when geocoding ran once after an import.
+It stopped being harmless when the driver started running a pass per advancing chunk, where only
+the few thousand rows collected since the last pass can possibly need a position.
+
+Measured: a pass was still running after **17 minutes** and was killed, versus **1.5 seconds**
+after the fix on the same 465,000-row database. The pass holds `BEGIN IMMEDIATE` throughout and
+the driver waits on it, so the traversal was blocked for the whole of that time.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Geocode pass, live database | >17 min (killed) | **1.51 s** |
+| Rows rewritten on a repeat pass | ~450,000 | **0** |
+
+The guard uses null-safe `IS NOT`, so unmapped rows are still picked up and a row whose centroid
+genuinely moves is still repositioned. Two tests pin both halves: `test_a_repeat_pass_rewrites_nothing`
+and `test_a_moved_centroid_still_repositions_an_existing_row`. `records_assigned` now counts rows
+actually changed rather than rows currently mapped — a repeat pass reports 0, not the whole table.
+
+**2. Interpreter startup blocked for an hour.** Every new Python process hung, including the
+collector's own chunk subprocess, which sat for ~54 minutes with no socket and no database handle
+open. Timed: `python3 -c "print('hello')"` took **0.02s user, 0% CPU, 1:00:26.70 total** — pure
+I/O wait, not computation. `python3 -S` and `python3 -s` both returned instantly, placing the
+block in the per-user site directory (449 entries, plus an `easy-install.pth` adding an unrelated
+project path). It cleared on its own.
+
+The collectors are standard library only, so the driver now runs them with `-s` and skips that
+directory entirely. Whatever state it gets into is no longer this traversal's problem. The driver
+also logs any geocode pass over 60 seconds, because a slow pass is a stall and should not be
+silent.
+
+**Correction: the "roughly 42 hours remaining" figure repeated in the entries above is wrong.**
+It came from a 4.82 s/request measurement taken at shallow depth with a 1.5-second delay, and was
+never re-measured once the traversal got deep. Measured directly at page ~900:
+
+- 7-minute sample: 34 pages / 420 s = **12.4 s per page**
+- chunk 5, independently: 117 pages / 1,498 s = **12.8 s per page**
+
+Both were taken during collection and before the geocode pass started, so neither is inflated by
+it. At ~12.6 s per page the remaining 26,957 pages need about **94 hours** of awake collection,
+not 42. Whether the cost is flat or grows with offset depth is still open — early chunks suggest
+3–7 s per page, but the one-decimal `elapsed` in the old log format is too coarse to be evidence.
+A bounded depth probe is running; until it reports, treat 94 hours as a figure measured at the
+current depth rather than a constant.
+
+### Current position
+
+**Page 924 / 27,881 (3.31%), 18,325 rows**, span 1991-08-29 → 2026-09-20, run `979e18b8` running.
+TOW+PVTTOW mapped: **17,964 of 18,209 (98.7%)**. Python suite: **268 tests pass**.
+
+Restart, if the driver is ever stopped (no `--refresh` — it would restart at page 1 and discard
+18,325 rows):
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+nohup caffeinate -is python3 -s -B data/research/crawl_driver.py >> data/research/crawl.log 2>&1 < /dev/null &
+tail -5 data/research/crawl.log
+```
+
+Next task: let the traversal run on mains power, and confirm from the depth probe whether the
+94-hour estimate holds at greater depth or degrades.
