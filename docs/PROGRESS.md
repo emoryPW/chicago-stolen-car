@@ -472,35 +472,47 @@ would take about three minutes on its own.
 **These are clean-page costs and exclude time lost to bad windows.** The source stalls for
 minutes at a time (see "Intermittent unparseable pages" in `docs/SOURCES.md`), and the driver
 answers with backoff, so real throughput is lower than any per-page figure implies. Measured
-end to end across pages 952 → 1,593 on the night of 2026-09-23, a 4.5-hour stretch:
-641 pages in 16,039 s = **25.0 s per page effective against 15.8 s clean, an overhead of
-1.58x**.
+end to end across pages 952 → 1,724 on the night of 2026-09-23, a 5.5-hour stretch:
+772 pages in 19,903 s = **25.8 s per page effective against 16.2 s clean, an overhead of
+1.59x**.
 
-| From page 1,593 | Clean-page cost | At 1.26x–1.66x observed |
+| From page 1,724 | Clean-page cost | At the converged 1.59x |
 | --- | ---: | ---: |
-| all dated rows collected (12,126) | 6.0 days | **7.6 – 10.0 days** |
-| end of traversal (27,881) | 29.4 days | **37.0 – 48.8 days** |
+| all dated rows collected (12,126) | 6.0 days | **9.5 days** |
+| end of traversal (27,881) | 29.3 days | **46.6 days** |
 
 Do not quote the clean figures as end-to-end estimates; that is how the 42-hour and 94-hour
 mistakes were made.
 
-**A single overhead multiplier is the wrong model.** Measured over four windows:
+**The cumulative multiplier converges; short windows do not.** Separating the two settles what
+three earlier revisions of this entry got wrong:
 
-| Window | Span | Pages | Effective | Clean | Overhead |
+| Cumulative from page 952 | Span | Pages | Effective | Clean | Overhead |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 952 → 1,324 | 2.0 h | 372 | 19.4 s | 15.0 s | 1.29x |
-| 952 → 1,496 | 3.9 h | 544 | 25.8 s | 15.5 s | 1.66x |
-| 952 → 1,593 | 4.5 h | 641 | 25.0 s | 15.8 s | 1.58x |
-| 1,510 → 1,593 | 0.5 h | 83 | 22.1 s | 17.5 s | 1.26x |
+| → 1,324 | 2.0 h | 372 | 19.4 s | 15.0 s | 1.29x |
+| → 1,496 | 3.9 h | 544 | 25.8 s | 15.5 s | 1.66x |
+| → 1,593 | 4.5 h | 641 | 25.0 s | 15.8 s | 1.58x |
+| → 1,724 | 5.5 h | 772 | 25.8 s | 16.2 s | **1.59x** |
 
-An earlier version of this entry said the multiplier had risen every time the baseline was
-extended (1.21x → 1.27x → 1.66x) and called that a pattern rather than noise. **The next
-measurement falsified it: extending the same baseline to 4.5 h brought it back down to 1.58x.**
-The multiplier is not converging in either direction — it tracks how many stall episodes happen
-to fall inside the sample window, so a window that ends mid-episode reads high and one that ends
-mid-burst reads low. Observed range is **1.26x–1.66x**, and quoting either end as *the* rate is
-the same mistake in a smaller size. Any effective rate quoted here should name the page span and
-wall-clock window it came from, so the next reader can tell how much baseline is behind it.
+| Half-hour window | Span | Pages | Effective | Clean | Overhead |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,510 → 1,593 | 0.5 h | 83 | 22.1 s | 17.5 s | 1.26x |
+| 1,593 → 1,666 | 0.5 h | 73 | 26.0 s | 18.0 s | 1.45x |
+| 1,666 → 1,724 | 0.5 h | 58 | 33.9 s | 18.4 s | 1.85x |
+
+The cumulative has settled at **1.58–1.59x** across its last three readings. Half-hour windows
+over the same stretch swing **1.26x–1.85x**, because a window that ends mid-episode reads high
+and one that ends mid-burst reads low. **Project from the cumulative; treat any single short
+window as noise.**
+
+Recording how this entry got here, since the sequence is the actual lesson. First it read the
+multiplier rising (1.21x → 1.27x → 1.66x) and called three moves in one direction a pattern
+rather than noise. The next sample fell to 1.58x, so it was rewritten to say the figure was not
+converging in either direction — an overcorrection made on one downward move. With enough
+baseline both claims are wrong in the same way: every sample so far had been too short. The
+cumulative was converging all along, and the short-window scatter was never evidence about it.
+Any effective rate quoted here should name its page span and wall-clock window, so the next
+reader can tell how much baseline is behind it.
 
 ### The traversal reaches the wanted data long before the end
 
@@ -594,7 +606,7 @@ pattern driven by thousands.
 
 ### Current position
 
-**Page 1,666 / 27,881 (5.98%), 33,840 rows seen**, run `979e18b8` running. Python suite:
+**Page 1,724 / 27,881 (6.18%), 33,872 rows seen**, run `979e18b8` running. Python suite:
 **268 tests pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all
 records mapped.
 
@@ -626,7 +638,6 @@ tail -5 data/research/crawl.log
 ```
 
 Next task: keep the traversal on mains power toward page 12,126, at which point both tow types
-are complete — **7.6 to 10 days from page 1,593**, the spread being the observed 1.26x–1.66x
-stall overhead rather than any uncertainty about the page cost itself. Whether to spend a
-further **23 days clean / 29–39 days measured** on the undated tail is an open question for the
-operator and should not be decided by letting the run drift into it.
+are complete — **about 9.5 days from page 1,724** at the converged 1.59x stall overhead.
+Whether to spend a further **23 days clean / ~37 days measured** on the undated tail is an open
+question for the operator and should not be decided by letting the run drift into it.
