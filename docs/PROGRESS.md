@@ -469,6 +469,16 @@ probe's ceiling. Estimates below are stated as that range; neither end is a sche
 So the committed 94-hour figure is wrong by roughly six-fold at the far end. The deepest page
 would take about three minutes on its own.
 
+**These are clean-page costs and exclude time lost to bad windows.** The source stalls for
+minutes at a time (see "Intermittent unparseable pages" in `docs/SOURCES.md`), and the driver
+answers with backoff, so real throughput is lower than any per-page figure implies. Measured
+across pages 952 → 1,249 on the night of 2026-09-23, a stretch with four windows in it: 297
+pages in 5,403 s = **18.2 s per page effective against 15.0 s clean, an overhead of 1.21x**,
+which would put the tow milestone at 7.4 days and the full traversal at 35.8. That was a bad
+night rather than the norm, so treat 1.21x as an upper bound on the penalty and not a constant —
+but do not quote the clean figures as end-to-end estimates, which is how the 42-hour and
+94-hour mistakes were made.
+
 ### The traversal reaches the wanted data long before the end
 
 `TOW` and `PVTTOW` are the only types that carry an event date at all (recorded above under the
@@ -512,8 +522,12 @@ The run therefore continues unchanged. No strategy switch has been made.
 
 ### Current position
 
-**Page 952 / 27,881 (3.41%), 18,878 rows**, run `979e18b8` running, traversal front at event date
-**2023-03-29**. Python suite: **268 tests pass**.
+**Page 1,249 / 27,881 (4.48%), 24,726 rows**, run `979e18b8` running. Python suite: **268 tests
+pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all records mapped.
+
+The run advances in bursts of roughly 90–120 pages separated by source stalls of one to three
+chunks; the driver's failure counter resets on progress, so these do not accumulate toward the
+abandon threshold. Four such windows occurred between pages 952 and 1,249.
 
 Restart, if the driver is ever stopped (no `--refresh` — it would restart at page 1 and discard
 the rows already collected):
