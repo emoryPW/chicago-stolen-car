@@ -472,25 +472,35 @@ would take about three minutes on its own.
 **These are clean-page costs and exclude time lost to bad windows.** The source stalls for
 minutes at a time (see "Intermittent unparseable pages" in `docs/SOURCES.md`), and the driver
 answers with backoff, so real throughput is lower than any per-page figure implies. Measured
-end to end across pages 952 → 1,496 on the night of 2026-09-23, a 3.9-hour stretch:
-544 pages in 14,030 s = **25.8 s per page effective against 15.5 s clean, an overhead of
-1.66x**.
+end to end across pages 952 → 1,593 on the night of 2026-09-23, a 4.5-hour stretch:
+641 pages in 16,039 s = **25.0 s per page effective against 15.8 s clean, an overhead of
+1.58x**.
 
-| From page 1,496 | Clean-page cost | At the measured effective rate |
+| From page 1,593 | Clean-page cost | At 1.26x–1.66x observed |
 | --- | ---: | ---: |
-| all dated rows collected (12,126) | 6.0 days | **10.0 days** |
-| end of traversal (27,881) | 29.4 days | **48.8 days** |
+| all dated rows collected (12,126) | 6.0 days | **7.6 – 10.0 days** |
+| end of traversal (27,881) | 29.4 days | **37.0 – 48.8 days** |
 
 Do not quote the clean figures as end-to-end estimates; that is how the 42-hour and 94-hour
 mistakes were made.
 
-**The overhead multiplier has risen every time the baseline was extended: 1.21x at 90 minutes,
-1.27x at two hours, 1.66x at 3.9 hours.** It has not converged, and three consecutive revisions
-in one direction is a pattern rather than noise. Treat 1.66x as the current lower bound on the
-penalty, not as the answer — the honest statement is that the end-to-end rate is still unknown
-and every measurement so far has been optimistic. Any effective rate quoted here should name
-the page span and wall-clock window it came from, so the next reader can tell how much baseline
-is behind it.
+**A single overhead multiplier is the wrong model.** Measured over four windows:
+
+| Window | Span | Pages | Effective | Clean | Overhead |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 952 → 1,324 | 2.0 h | 372 | 19.4 s | 15.0 s | 1.29x |
+| 952 → 1,496 | 3.9 h | 544 | 25.8 s | 15.5 s | 1.66x |
+| 952 → 1,593 | 4.5 h | 641 | 25.0 s | 15.8 s | 1.58x |
+| 1,510 → 1,593 | 0.5 h | 83 | 22.1 s | 17.5 s | 1.26x |
+
+An earlier version of this entry said the multiplier had risen every time the baseline was
+extended (1.21x → 1.27x → 1.66x) and called that a pattern rather than noise. **The next
+measurement falsified it: extending the same baseline to 4.5 h brought it back down to 1.58x.**
+The multiplier is not converging in either direction — it tracks how many stall episodes happen
+to fall inside the sample window, so a window that ends mid-episode reads high and one that ends
+mid-burst reads low. Observed range is **1.26x–1.66x**, and quoting either end as *the* rate is
+the same mistake in a smaller size. Any effective rate quoted here should name the page span and
+wall-clock window it came from, so the next reader can tell how much baseline is behind it.
 
 ### The traversal reaches the wanted data long before the end
 
@@ -584,7 +594,7 @@ pattern driven by thousands.
 
 ### Current position
 
-**Page 1,496 / 27,881 (5.36%), 30,240 rows seen**, run `979e18b8` running. Python suite:
+**Page 1,593 / 27,881 (5.71%), 32,360 rows seen**, run `979e18b8` running. Python suite:
 **268 tests pass**. Live API serves 20,513 tow rows against ~1.4k before this run, 99.9% of all
 records mapped.
 
@@ -603,7 +613,7 @@ tail -5 data/research/crawl.log
 ```
 
 Next task: keep the traversal on mains power toward page 12,126, at which point both tow types
-are complete — **about 10 days from page 1,496 at the measured 1.66x rate**, and longer if that
-multiplier keeps rising as it has three times so far. Whether to spend a further **23 days clean
-/ ~39 days measured** on the undated tail is an open question for the operator and should not be
-decided by letting the run drift into it.
+are complete — **7.6 to 10 days from page 1,593**, the spread being the observed 1.26x–1.66x
+stall overhead rather than any uncertainty about the page cost itself. Whether to spend a
+further **23 days clean / 29–39 days measured** on the undated tail is an open question for the
+operator and should not be decided by letting the run drift into it.
