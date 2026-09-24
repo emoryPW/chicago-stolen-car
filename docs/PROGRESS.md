@@ -1028,12 +1028,13 @@ Opus 5.5.
     2. It waits 60 s and retries P.
     3. Only if P is still all-500 does it record `{"page", "after_date", "at"}` in private
        cursor key `skipped_pages` and continue.
-  - *Bound.* At most 10 skips per run, then `failed/source_fault`.
+  - *Bound.* At most 10 skips per run, then `failed/source_fault`. (Replaced on 2026-09-24
+    evening by a depth-scaled allowance plus a 10-in-200 window; see the last section.)
   - *Cursor shape.* Both keys are left out while empty, so an untroubled cursor keeps its
     exact shape. A run that completes without another checkpoint still writes them.
   - *Undated tail.* `after_date` is null when the last committed page was all undated.
 - **`ingestion/traverse.py`:** `skipped_pages=N` and `replay_unreadable=N` are added to the
-  progress line only when non-zero. Decisions are unchanged, because a skip advances the
+  progress line only when non-zero (now `skipped_pages=N/<allowance>`; see the last section). Decisions are unchanged, because a skip advances the
   committed page.
 - **`server/meta.ts` and `server/catalog.ts`:** one aggregate CPD warning: "Find My Car
   returned a server error for N results page(s) … up to N×20 records near {dates} are
@@ -1121,3 +1122,105 @@ Next task: **F, D1 recovery probe.** Check whether Find My Car accepts a second 
 event-date filter. If it does, re-query the dense 2022-11 → 2024 days one day at a time to
 recover the ~2% of rows that offset paging skipped. If not, keep the documented loss. The
 undated-tail decision in the section above is still the operator's.
+
+## The TOW pass is complete; the skip bound now scales with depth (2026-09-24 evening)
+
+### TOW pass result
+
+Run `61e59c40` (TOW only, newest first) ended `complete/traversal_complete` at 14:50:22Z:
+
+- 2,883 results pages in 7.7 awake hours; the frontier reached 2000-01-06.
+- **56,946 TOW rows are now held, against an upstream TOW total of about 57,684 (98.7%).** Before
+  the pass (01:50Z snapshot) the DB held 1,692. PVTTOW is 86,183.
+- 1,990 of the rows it read were already held, and there were 457 repeats. It recorded 10 skipped
+  pages (461, 611, 874, 1058, 1118, 1180, 1284, 1309, 1323, 1357) and 3 unreadable replays.
+
+The flat cap of 10 skips was spent by page 1357. After that the pass stalled at five more points:
+
+| Pages | Tow date | What happened |
+| --- | --- | --- |
+| 1495–1496 | 2025-10-16 | passed by an unreadable replay (drift) |
+| 1516–1517 | 2025-10-06/07 | passed by an unreadable replay after 11 of 12 strikes (10:33–11:27Z) |
+| 1753–1754 | 2025-08-12/13 | eventually read; cause not logged |
+| 2171 | 2025-05-13 | eventually read; cause not logged |
+| 2571 | 2025-01-02 | eventually read; cause not logged |
+
+`traverse` logs a failed chunk's exit code, not the collector's error text, so the last three
+are not confirmed as unrenderable records.
+
+### The unrenderable records are real and recurrent
+
+An evening fresh read-only probe, run from `data/research/poison_probe.py` (ignored), made
+sequential requests with a 2 s delay:
+
+- TOW DESC page 458 (2026-07-18) answered 500 on 5 of 5 requests, while 455–457 and 459–462
+  read.
+- Page 1354 (2025-11-23) answered 500, while 1353 and 1355–1359 read.
+
+These are the skips recorded at 461 and 1357, three pages further back because tows were
+released. With the morning's page-386 wall, the pass met 11–16 such records, one per 180–260
+pages. The blank ASC pass has about 7,500 dated pages still ahead, so a flat 10 would run out.
+
+### What changed (commit `0d5e480`)
+
+The code was written by claude-opus-5 (high effort) workflow agents, checked by two rounds of
+adversarial review with fixers, and coordinated by Opus 5.5.
+
+- **`ingestion/cpd.py`:** two bounds replace `MAX_SKIPPED_PAGES`. Both are checked before a
+  skip, and either one ends the run `failed/source_fault` with nothing skipped:
+  - `skip_allowance(page) = max(10, page // 50)` across the run;
+  - `recent_skips()`: at most 10 skips within any 200 pages, computed from the page numbers
+    already in `skipped_pages`. The cursor shape is unchanged.
+  - The fault message names which bound was reached.
+- **`ingestion/traverse.py`:** the progress line shows `skipped_pages=N/<allowance>`. The
+  window is not shown there.
+- **`docs/SOURCES.md`:** the evening evidence and the three limits that remain. The third: a
+  steady false-skip episode below the window's rate is stopped only by the allowance. A
+  simulation put that at about 123 further pages from page 4,437. Each such skip still needs
+  its own evidence and is disclosed.
+
+### Verification
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`: 405 OK (391 before).
+- Mutation checks, run in a /tmp copy:
+  - Dropping the window clause fails `test_ten_skips_in_one_window_stop_a_run_whose_allowance_is_ample`
+    (re-checked by the coordinator).
+  - A 199, 201 or 211 window, a `<=` edge, dropping the bool guard, and ignoring entries ahead
+    each fail a test.
+- `server/` is unchanged, so the API was not restarted.
+
+### Deployed (2026-09-24T20:40Z)
+
+- Chunks 1 and 2 had each exited 5 at page 4510 (20:27–20:28Z). Chunk 3 got past that page.
+- 20:39:31Z: one TERM to traverse 44177. 20:39:33Z: one TERM to collector 55879. The chunk
+  exited 0, and the run is `partial/interrupted` at page 4550, frontier 2024-08-31.
+- The main checkout was fast-forwarded to `0d5e480` and pushed.
+- 20:40:04Z: resumed with no `--refresh`. The run kept ID `979e18b8` and was committing page
+  4551 by 20:40:23Z. The processes are traverse 59334, caffeinate 59336 and collector 59337.
+
+### Blockers: power, sleep and network
+
+- **Idle, 14:50–18:50Z.** Nothing ran after the TOW pass completed until the operator resumed
+  the ASC run.
+- **Lid closed.** The machine then slept from about 18:5xZ to 19:58Z: the driver's 20:27Z line
+  reads 0.5 h awake against 1.6 h wall.
+- **On battery and an iPhone hotspot.** At 20:22Z it was on battery at 83%, discharging. One
+  fresh request took about 22 s, and the ASC run averaged about 2 pages a minute. At that rate
+  the ~7,500 dated pages left would take about 60 awake hours; recompute it on mains and wired
+  or Wi-Fi networking before relying on it.
+- **The machine needs mains power, the lid open and a stable network.**
+
+### Restart commands
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+pgrep -fl "ingestion (traverse|cpd)"   # stop: TERM traverse once, then the collector once
+# Resume the blank traversal (run 979e18b8). Never pass --refresh.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+```
+
+Next task: **F, D1 recovery probe.** Check whether Find My Car accepts a second sort key or
+any event-date filter. Run it only while no collector is running, so the source sees a single
+client. If it does, re-query the dense 2022-11 → 2024 days one day at a time. If not, keep the
+documented ~2% loss. The undated-tail decision is still the operator's.
