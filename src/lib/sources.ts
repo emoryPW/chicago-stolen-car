@@ -59,6 +59,41 @@ export function incompleteSources(sources: MetaSource[]): MetaSource[] {
   return sources.filter((source) => source.status !== 'ready');
 }
 
+/**
+ * The always-visible coverage sentence.
+ *
+ * A run still in flight is deliberately kept separate from a partial one. "Partial" means a
+ * run stopped short of its scope, so applying that word to a live traversal reads as a
+ * finished, gappy import rather than a total that is still climbing — and a reader comparing
+ * type counts mid-traversal then has no way to know the smaller ones are simply not loaded yet.
+ */
+export function coverageDetail(sources: MetaSource[]): string {
+  const incomplete = incompleteSources(sources);
+  if (incomplete.length === 0) {
+    return 'Each source finished its last requested scope; that is not proof of complete history.';
+  }
+
+  const importing = incomplete.filter((source) => source.status === 'importing');
+  const rest = incomplete.filter((source) => source.status !== 'importing');
+  const parts: string[] = [];
+
+  if (importing.length > 0) {
+    parts.push(
+      `Still importing: ${importing
+        .map((source) => source.name)
+        .join('; ')} — these totals are still rising and per-type counts are provisional.`,
+    );
+  }
+  if (rest.length > 0) {
+    parts.push(
+      `Partial import: ${rest
+        .map((source) => `${source.name} — ${statusPresentation(source.status).label.toLowerCase()}`)
+        .join('; ')}.`,
+    );
+  }
+  return parts.join(' ');
+}
+
 export function sumUndated(sources: MetaSource[]): number {
   return sources.reduce((total, source) => total + (source.undated || 0), 0);
 }

@@ -1,7 +1,7 @@
 import { Database } from 'lucide-react';
 import type { MetaResponse } from '../types/api';
 import { formatCount, formatDateRange } from '../lib/format';
-import { incompleteSources, statusPresentation } from '../lib/sources';
+import { coverageDetail } from '../lib/sources';
 
 interface CoverageStripProps {
   meta: MetaResponse | null;
@@ -22,13 +22,7 @@ export default function CoverageStrip({ meta, loading, error }: CoverageStripPro
   } else if (!meta || meta.total === 0) {
     state = 'No records have been imported into this database yet.';
   } else {
-    const incomplete = incompleteSources(meta.sources);
-    const detail =
-      incomplete.length > 0
-        ? `Partial import: ${incomplete
-            .map((source) => `${source.name} — ${statusPresentation(source.status).label.toLowerCase()}`)
-            .join('; ')}.`
-        : 'Each source finished its last requested scope; that is not proof of complete history.';
+    const detail = coverageDetail(meta.sources);
     state = `${formatCount(meta.total)} records loaded, dated ${formatDateRange(
       meta.dateRange.from,
       meta.dateRange.to,

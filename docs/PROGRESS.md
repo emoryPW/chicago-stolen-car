@@ -684,6 +684,22 @@ now asserts both strings. **268 Python tests, 143 TypeScript tests, clean `tsc -
 The API server runs `npm start` (`tsx server/index.ts`, no watch), so it was restarted to pick
 this up; it logs to the ignored `data/server.log`.
 
+Then the same gap one layer up: `WarningList` is a `<details>` closed by default, so the new
+text only appears after a click, and the always-visible `CoverageStrip` was rendering the live
+traversal as `Partial import: … — importing`. "Partial" is the word for a run that *stopped
+short*, which is the opposite of what is happening. Extracted the sentence into a pure
+`coverageDetail()` in `src/lib/sources.ts` that keeps importing and partial in separate clauses,
+with `src/lib/sources.test.ts` (9 cases) pinning the distinction. Verified against live meta:
+
+```
+Still importing: Chicago Police Find My Car vehicle search — these totals are
+still rising and per-type counts are provisional.
+```
+
+**152 TypeScript tests (was 143), 268 Python tests, clean `tsc --noEmit`, `npm run build` ok.**
+Live meta at the time of writing: 504,422 records dated 1991-08-29 → 2026-09-20; crimes `ready`
+at 447,609; CPD `importing` at 56,830.
+
 ### Current position
 
 **Page 2,266 / 27,881 (8.13%), 45,320 rows seen**, run `979e18b8` running, driver PID 46784
