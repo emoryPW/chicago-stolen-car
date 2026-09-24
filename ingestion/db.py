@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from . import SCHEMA_VERSION
 
@@ -191,6 +191,13 @@ class Run:
     pages_committed: int = 0
     rows_seen: int = 0
     rows_written: int = 0
+    # When this run first started. Carried so a page can tell rows this same run already wrote
+    # apart from rows that were in the table before it began.
+    started_at: Optional[str] = None
+    # The stretches between this run's invocations in which another run of the same source was
+    # writing. Carried so "first seen after this run started" does not mean "this run wrote
+    # it"; see ``written_by_this_run``.
+    dormant_gaps: List[List[str]] = field(default_factory=list)
 
 
 def recover_abandoned_runs(conn: sqlite3.Connection, source_id: str) -> int:
@@ -212,28 +219,117 @@ def recover_abandoned_runs(conn: sqlite3.Connection, source_id: str) -> int:
 # A transient network failure must not throw that cursor away and restart from scratch.
 RESUMABLE_STATUSES = ("running", "partial", "failed", "unavailable")
 
+# Where an operator reset of a source is recorded: the highest import_runs rowid that existed
+# when its rows were deleted. Every run at or below it predates the reset. Kept in schema_meta
+# rather than on the run rows themselves - status is a CHECK-constrained vocabulary and reason
+# is published, and this is private bookkeeping that must become neither. A rowid rather than
+# an instant because import_runs timestamps have one-second resolution: a reset and the run it
+# supersedes can share a second, and rowids are the order the rest of this module already
+# reads runs in.
+RESET_KEY_PREFIX = "runs_retired_through:"
 
-def latest_run(conn: sqlite3.Connection, source_id: str) -> Optional[sqlite3.Row]:
-    return conn.execute(
-        "SELECT * FROM import_runs WHERE source_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
-        (source_id,),
-    ).fetchone()
 
+def retired_through(conn: sqlite3.Connection, source_id: str) -> Optional[int]:
+    """The last run rowid superseded by an operator reset of this source, if there was one.
 
-def find_resumable_run(conn: sqlite3.Connection, source_id: str) -> Optional[sqlite3.Row]:
-    """The latest run for this source, if it is still resumable.
-
-    Only the latest run is ever considered. Scanning further back would let an old partial run
-    resurface behind a newer completed refresh and reopen coverage that has since been
-    superseded. A run recorded under a different schema version is not resumed either: its
-    cursor was written by code this collector cannot vouch for, so a fresh run starts instead.
+    Raises ResumeMismatch if the marker is there but unreadable.
     """
-    row = latest_run(conn, source_id)
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = ?", (RESET_KEY_PREFIX + source_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        return int(row["value"])
+    except (TypeError, ValueError):
+        # Neither silently resuming a run the reset superseded nor silently restarting every
+        # traversal from page 1 is acceptable, so this is said out loud.
+        raise ResumeMismatch(
+            "this source's reset marker cannot be read, so no run can be shown to postdate "
+            "the reset; rerun with --refresh to start a new run"
+        )
+
+
+def signature_scope(signature: Dict[str, Any]) -> str:
+    """The record-type scope a run covers.
+
+    A run that filters on one record type ("TOW") and a broad run that filters on none ("")
+    traverse different result sets, so they are different scopes and each keeps its own
+    resumable cursor. Signatures without the key at all - the crime imports - are broad.
+    """
+    value = signature.get("record_type")
+    return str(value) if value else ""
+
+
+def stored_signature(row: sqlite3.Row) -> Dict[str, Any]:
+    """The run's stored query signature, or ResumeMismatch.
+
+    A signature that cannot be read is not treated as "some other scope" and skipped: nothing
+    can then be said about what that run covered, and continuing past it silently would risk
+    resuming the wrong traversal. It fails visibly instead.
+    """
+    try:
+        parsed = json.loads(row["query_signature"])
+    except (TypeError, ValueError):
+        parsed = None
+    if not isinstance(parsed, dict):
+        raise ResumeMismatch(
+            "a stored run for this source has an unreadable query signature; "
+            "rerun with --refresh to start a new run"
+        )
+    return parsed
+
+
+def latest_run(
+    conn: sqlite3.Connection, source_id: str, scope: Optional[str] = None
+) -> Optional[sqlite3.Row]:
+    """The source's latest run, or its latest run of one record-type scope.
+
+    ``scope`` None means the latest run of any scope, which is what a reporting caller wants.
+    With a scope, runs are walked newest first and the first one of that scope is returned, so
+    a finished TOW-only pass never hides the unfinished broad traversal behind it.
+    """
+    if scope is None:
+        return conn.execute(
+            "SELECT rowid AS run_rowid, * FROM import_runs WHERE source_id = ? "
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (source_id,),
+        ).fetchone()
+    for row in conn.execute(
+        "SELECT rowid AS run_rowid, * FROM import_runs WHERE source_id = ? "
+        "ORDER BY started_at DESC, rowid DESC",
+        (source_id,),
+    ).fetchall():
+        if signature_scope(stored_signature(row)) == scope:
+            return row
+    return None
+
+
+def find_resumable_run(
+    conn: sqlite3.Connection, source_id: str, scope: Optional[str] = None
+) -> Optional[sqlite3.Row]:
+    """The latest run for this source and scope, if it is still resumable.
+
+    Only the latest run *of that scope* is ever considered. Scanning further back within the
+    scope would let an old partial run resurface behind a newer completed refresh and reopen
+    coverage that has since been superseded. A run recorded under a different schema version is
+    not resumed either: its cursor was written by code this collector cannot vouch for, so a
+    fresh run starts instead.
+
+    Nor is a run that predates an operator reset of this source. Resume is by scope, so a
+    reset in one scope no longer ends every other scope's run by becoming the source's latest
+    run; without this check a blank traversal would carry on from page 3,472 of a table whose
+    first 3,471 pages had just been deleted, and nothing would ever report the hole.
+    """
+    row = latest_run(conn, source_id, scope)
     if row is None:
         return None
     if row["status"] not in RESUMABLE_STATUSES:
         return None
     if (row["schema_version"] or "") != SCHEMA_VERSION:
+        return None
+    retired = retired_through(conn, source_id)
+    if retired is not None and int(row["run_rowid"]) <= retired:
         return None
     return row
 
@@ -246,8 +342,13 @@ def start_run(
     requested_to: Optional[str] = None,
     page_budget: Optional[int] = None,
 ) -> Run:
-    run = Run(id=str(uuid.uuid4()), source_id=source_id, query_signature=query_signature)
     now = utcnow()
+    run = Run(
+        id=str(uuid.uuid4()),
+        source_id=source_id,
+        query_signature=query_signature,
+        started_at=now,
+    )
     conn.execute("BEGIN IMMEDIATE")
     conn.execute(
         "INSERT INTO import_runs (id, source_id, status, started_at, heartbeat_at, "
@@ -269,6 +370,84 @@ def start_run(
     return run
 
 
+# Each interleaved pass of another scope adds at most one gap, so this is generous. Beyond it
+# the two oldest gaps are merged into the stretch that spans them: that marks a little more
+# time as "not this run's", which mistakes a re-served row for one already held - the harmless
+# direction - and never the reverse.
+MAX_DORMANT_GAPS = 64
+
+
+def parse_dormant_gaps(value: Any) -> List[List[str]]:
+    """The gap list from a stored cursor, ignoring anything not shaped like one.
+
+    A malformed private counter is not worth halting a multi-day traversal for: the run keeps
+    collecting and only loses precision in its own re-serve statistics.
+    """
+    gaps: List[List[str]] = []
+    if not isinstance(value, list):
+        return gaps
+    for item in value:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and all(isinstance(edge, str) for edge in item)
+            and item[0] <= item[1]
+        ):
+            gaps.append([item[0], item[1]])
+    return gaps
+
+
+def record_dormant_gap(
+    conn: sqlite3.Connection,
+    source_id: str,
+    run_id: str,
+    gaps: Sequence[Sequence[str]],
+    since: Optional[str],
+    until: Optional[str],
+) -> List[List[str]]:
+    """Adds the stretch this run has just spent dormant, if anything else could have written.
+
+    ``since`` is the run's heartbeat as it stood before this resume - its last sign of life -
+    and ``until`` is the moment it is being resumed. One collector holds a source's lock at a
+    time, so every row written in between was written by some other run. The gap is only
+    recorded when another run of this source actually overlaps it, which keeps the cursor of
+    an uninterrupted traversal exactly as small as it was.
+    """
+    kept = [[start, end] for start, end in gaps]
+    if not since or not until or since >= until:
+        return kept
+    overlapping = conn.execute(
+        "SELECT 1 FROM import_runs WHERE source_id = ? AND id <> ? AND started_at <= ? "
+        "AND COALESCE(finished_at, heartbeat_at) >= ? LIMIT 1",
+        (source_id, run_id, until, since),
+    ).fetchone()
+    if overlapping is None:
+        return kept
+    kept.append([since, until])
+    while len(kept) > MAX_DORMANT_GAPS:
+        kept = [[kept[0][0], kept[1][1]]] + kept[2:]
+    return kept
+
+
+def written_by_this_run(run: Run, first_seen_at: Optional[str]) -> bool:
+    """Whether this run is what first wrote a row, judged from timestamps alone.
+
+    "First seen after this run started" is not enough. Resume is by scope, so a TOW-only pass
+    can run between two chunks of the blank traversal and write rows the blank traversal has
+    not reached yet; counted as re-serves, tens of thousands of them would swamp the ~2% skid
+    the counter exists to measure. Those rows were all written while this run was dormant
+    between invocations, and the dormant gaps recorded on resume are exactly where they sit.
+
+    Both boundaries are exclusive, so a row written in the same second as this run's last
+    heartbeat or its resume counts as this run's own. That second is where its own last and
+    first pages of a chunk land, twenty rows at a time; another run landing in it is a race
+    the source lock makes rare.
+    """
+    if not first_seen_at or not run.started_at or first_seen_at < run.started_at:
+        return False
+    return not any(start < first_seen_at < end for start, end in run.dormant_gaps)
+
+
 def resume_or_start_run(
     conn: sqlite3.Connection,
     source_id: str,
@@ -278,36 +457,104 @@ def resume_or_start_run(
     page_budget: Optional[int] = None,
     refresh: bool = False,
 ) -> Run:
-    """Resumes the latest compatible unfinished run, or starts a new one.
+    """Resumes the latest compatible unfinished run of this scope, or starts a new one.
 
     A deliberate ``refresh`` always starts a new run from the beginning. Resuming with
-    different query settings is rejected rather than silently mixing two scopes, so a changed
-    date range or page size is an explicit operator decision.
+    different query settings *within the same scope* - another sort direction, another page
+    size, another date range - is rejected rather than silently mixing two traversals, so it
+    stays an explicit operator decision.
+
+    Runs of a different record-type scope are neither resumed nor disturbed. A TOW-only pass
+    can therefore run to completion beside an unfinished broad traversal, and the broad
+    traversal afterwards continues from its own cursor rather than starting over.
     """
     if not refresh:
-        existing = find_resumable_run(conn, source_id)
+        existing = find_resumable_run(conn, source_id, signature_scope(query_signature))
         if existing is not None:
-            stored = json.loads(existing["query_signature"])
+            stored = stored_signature(existing)
             if stored != query_signature:
                 raise ResumeMismatch(
-                    "an unfinished run for this source used different settings; "
-                    "rerun with --refresh to start a new run"
+                    "an unfinished run for this source and record type used different "
+                    "settings; rerun with --refresh to start a new run"
                 )
+            cursor = json.loads(existing["cursor"]) if existing["cursor"] else {}
+            resumed_at = utcnow()
+            # Recorded before the heartbeat is overwritten: afterwards there is no trace of
+            # how long this run was dormant, or of who wrote while it was.
+            gaps = record_dormant_gap(
+                conn,
+                source_id,
+                existing["id"],
+                parse_dormant_gaps(cursor.get("dormant_gaps")),
+                existing["heartbeat_at"],
+                resumed_at,
+            )
             conn.execute(
                 "UPDATE import_runs SET status = 'running', heartbeat_at = ?, finished_at = NULL, "
                 "reason = NULL, page_budget = ? WHERE id = ?",
-                (utcnow(), page_budget, existing["id"]),
+                (resumed_at, page_budget, existing["id"]),
             )
             return Run(
                 id=existing["id"],
                 source_id=source_id,
                 query_signature=stored,
-                cursor=json.loads(existing["cursor"]) if existing["cursor"] else {},
+                cursor=cursor,
                 pages_committed=int(existing["pages_committed"]),
                 rows_seen=int(existing["rows_seen"]),
                 rows_written=int(existing["rows_written"]),
+                started_at=existing["started_at"],
+                dormant_gaps=gaps,
             )
     return start_run(conn, source_id, query_signature, requested_from, requested_to, page_budget)
+
+
+@dataclass
+class PageCensus:
+    """What a page's rows already were, read before the page is upserted over them.
+
+    ``repeats`` are rows this same run has already committed once: the source served them
+    again at a later offset, which is the skid offset pagination produces over a live table
+    and the only local evidence of it. ``already_held`` were written by somebody else - an
+    earlier sample, or another record type's run, whether that run went before this one or
+    between two of its chunks - and say nothing about pagination.
+    """
+
+    repeats: int = 0
+    already_held: int = 0
+
+
+def census_page(
+    conn: sqlite3.Connection, records: Sequence[EventRecord], run: Run
+) -> PageCensus:
+    """Counts how many of these rows the table already holds, and who first wrote them.
+
+    Callers run this inside the page transaction, before the upsert: afterwards every row
+    exists and the question can no longer be asked. ``first_seen_at`` is written once by
+    ``upsert_event`` and never updated on replay, so it keeps the original arrival.
+
+    Both it and the run's own instants are written by ``utcnow()`` as fixed-width ISO
+    'YYYY-MM-DDTHH:MM:SSZ', so the lexicographic comparisons in ``written_by_this_run`` are
+    the chronological ones. Never compare these against SQLite's ``datetime()``, which
+    renders 'YYYY-MM-DD HH:MM:SS': 'T' sorts above ' ' and such a comparison matches
+    everything bearing today's date.
+    """
+    census = PageCensus()
+    if not run.started_at:
+        # Without the run's start instant the two cases cannot be told apart, so neither is
+        # claimed. Only a run row written before this field existed can land here.
+        return census
+    for record in records:
+        row = conn.execute(
+            "SELECT first_seen_at FROM events WHERE source_id = ? AND source_row_key = ?",
+            (record.source_id, record.source_row_key),
+        ).fetchone()
+        if row is None:
+            continue
+        if written_by_this_run(run, row["first_seen_at"]):
+            census.repeats += 1
+        else:
+            census.already_held += 1
+    return census
 
 
 def commit_page(
@@ -316,17 +563,24 @@ def commit_page(
     records: Sequence[EventRecord],
     salt: str,
     authoritative_location: bool,
-    cursor: Dict[str, Any],
+    cursor: Union[Dict[str, Any], Callable[[PageCensus], Dict[str, Any]]],
     public_id_fn,
 ) -> int:
     """Writes one page and its checkpoint in a single transaction.
 
     Either the whole page and the advanced cursor are durable, or neither is: a crash mid-page
     leaves the previous checkpoint intact, and replaying that page upserts the same rows.
+
+    ``cursor`` is the checkpoint to store with the page. A callable is passed a
+    ``PageCensus`` of what the page's rows were before the upsert and returns the checkpoint,
+    which is how a caller records re-served rows without a second transaction that could
+    disagree with the one that wrote them.
     """
     now = utcnow()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if callable(cursor):
+            cursor = cursor(census_page(conn, records, run))
         written = 0
         for record in records:
             upsert_event(
@@ -369,10 +623,23 @@ def finish_run(conn: sqlite3.Connection, run: Run, status: str, reason: Optional
 
 
 def delete_source_rows(conn: sqlite3.Connection, source_id: str) -> int:
-    """Used only by an explicit operator reset (correction re-import), never by a partial run."""
+    """Used only by an explicit operator reset (correction re-import), never by a partial run.
+
+    Every run that exists when the rows go is retired in the same transaction, so none of them
+    is ever resumed over the emptied table: a cursor pointing into pages that no longer exist
+    would otherwise carry on from where it was and leave those rows uncollected for good, with
+    the site still reporting the coverage they represented. Every scope starts again from its
+    first page instead.
+    """
     conn.execute("BEGIN IMMEDIATE")
     try:
         cursor = conn.execute("DELETE FROM events WHERE source_id = ?", (source_id,))
+        highest = conn.execute("SELECT MAX(rowid) AS top FROM import_runs").fetchone()["top"]
+        conn.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (RESET_KEY_PREFIX + source_id, str(int(highest or 0))),
+        )
         conn.execute("COMMIT")
         return cursor.rowcount or 0
     except Exception:

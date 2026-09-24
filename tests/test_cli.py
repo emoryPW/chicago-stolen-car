@@ -3,8 +3,10 @@
 import argparse
 import contextlib
 import io
+import signal
 import unittest
 from datetime import date, datetime, timezone
+from unittest import mock
 
 from ingestion import cli
 from ingestion.crimes import MAX_YEAR, MIN_YEAR, chicago_today, default_since, default_until
@@ -129,12 +131,84 @@ class ParserTests(unittest.TestCase):
         self.assertIn("Chicago date", text)
         self.assertIn("description", text)
 
+    def test_traverse_defaults_to_the_historical_ascending_traversal(self):
+        args = cli.build_parser().parse_args(["traverse"])
+        self.assertIs(args.func, cli.cmd_traverse)
+        self.assertEqual(args.sortdir, "ASC")
+        self.assertIsNone(args.type)
+        self.assertEqual(args.chunk_pages, 500)
+        self.assertEqual(args.max_chunks, 0)  # 0 means no chunk limit
+        self.assertFalse(args.continue_undated)
+        self.assertFalse(args.refresh)
+        text = subcommand_help("traverse")
+        self.assertIn("CRAWL_CHUNK_PAGES", text)
+        self.assertIn("--continue-undated", text)
+
+    def test_a_targeted_pass_can_be_told_to_start_at_page_one(self):
+        # Without it a `--type TOW` pass resumes an old one-page sample at page 2 and never
+        # requests the newest rows, while the site goes on to advertise that type as
+        # collected across every date.
+        args = cli.build_parser().parse_args(["traverse", "--type", "TOW", "--refresh"])
+        self.assertTrue(args.refresh)
+        self.assertIn("first chunk only", subcommand_help("traverse"))
+
     def test_crimes_defaults_are_bounded(self):
         args = cli.build_parser().parse_args(["crimes"])
         self.assertIsNone(args.since)
         self.assertIsNone(args.until)
         self.assertEqual(args.max_pages, 10)
         self.assertFalse(args.all_pages)
+
+
+class TraverseStopTests(unittest.TestCase):
+    """The driver has to honour the same stop request as a collector chunk.
+
+    No database and no socket: the chunk runner and the state reader are both replaced. The
+    signal handler that sets the flag is the CLI's own, and it is left exactly as it was
+    found.
+    """
+
+    def setUp(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        self.addCleanup(setattr, cli, "_stop_requested", False)
+
+    def run_traverse(self, argv, on_chunk):
+        launched = []
+
+        def fake_run(command, **kwargs):
+            launched.append(command)
+            on_chunk()
+            return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch("ingestion.traverse.subprocess.run", fake_run), mock.patch(
+            "ingestion.traverse.run_state", lambda *args, **kwargs: None
+        ):
+            # The driver's progress lines belong in an operator's log, not in test output.
+            with contextlib.redirect_stdout(io.StringIO()):
+                return cli.main(argv), launched
+
+    def test_the_driver_stops_at_the_first_signal_instead_of_needing_a_second(self):
+        # Ctrl-C reaches the chunk, which finishes its page and exits 0 as a partial run.
+        # Read as a clean chunk, that started the next one; stopping then took a second
+        # signal, which killed a collector mid-page and left its run 'running'.
+        def interrupt():
+            cli._stop_requested = True
+
+        code, launched = self.run_traverse(
+            ["traverse", "--db", "unused.sqlite", "--max-chunks", "3"], interrupt
+        )
+        self.assertEqual(code, 130)
+        self.assertEqual(len(launched), 1)
+
+    def test_the_traverse_stop_message_claims_no_page_and_no_run_of_its_own(self):
+        # The collector's wording belongs to the collector: this process owns neither the
+        # page in flight nor the run that records it.
+        self.assertIn("no further chunk", cli.TRAVERSE_STOP_MESSAGE)
+        self.assertNotIn("partial run", cli.TRAVERSE_STOP_MESSAGE)
+        self.assertIs(
+            cli.build_parser().parse_args(["traverse"]).stop_message, cli.TRAVERSE_STOP_MESSAGE
+        )
 
 
 if __name__ == "__main__":

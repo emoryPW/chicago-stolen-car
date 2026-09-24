@@ -792,13 +792,148 @@ tail -5 data/research/crawl.log
 must stay on mains **with the lid open**, or with sleep disabled outright
 (`sudo pmset -a disablesleep 1`, reverted with `0` when the run finishes).
 
+**This restart command is the standalone driver, not the packaged one.** `crawl_driver.py` has
+no dated/undated boundary check, reads the source's latest run of any scope rather than the one
+it supervises, and treats exit 6 (another collector holds the lock) as transient. The boundary
+pause and the scope-filtered progress line arrive only with `ingestion traverse`, which
+supersedes it — the supervisor has to be swapped for them to apply:
+
+```bash
+# Stop the standalone driver first; the collector releases the source lock on exit.
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC >> data/research/crawl.log 2>&1 < /dev/null &
+```
+
+Resume is by scope and lives in the collector, so this continues run `979e18b8` from its stored
+cursor exactly as the standalone driver would; no `--refresh` here either. A TOW-only pass is a
+separate matter: it must be started with `--refresh`
+(`python3 -B -s -m ingestion traverse --type TOW --sortdir DESC --refresh`, see `docs/SOURCES.md`),
+or the 2026-09-20 sample `fcd03a08` is resumed from page 2; and it can only run while **no** other CPD
+collector holds the lock, so the blank traversal must be stopped or finished first.
+
 Next task: keep the traversal awake toward page 12,126, at which point both tow types are
 complete — **1.6 days of awake time from page 2,958**, or 7.3 days of calendar time if the 22.5%
 duty cycle continues. Whether to spend a further **2.8 days awake / 12 days wall** on the undated
 tail is an open question for the operator and **must not be decided by letting the run drift into
-it** — the traversal will cross page 12,126 and keep going unless stopped.
+it** — under the standalone `crawl_driver.py` now supervising the run, the traversal will cross
+page 12,126 and keep going unless stopped. The automatic pause at that boundary exists only in
+`ingestion traverse`, so it does not protect this run until the supervisor is swapped as
+described above.
 
 The earlier figures (8.0 / 25 / 33 / 105 days) were an arithmetic error downstream of a correct
 rate; see the recomputation above. The decision is roughly four times cheaper than it looked,
 which is an argument for finishing the whole traversal rather than stopping at 12,126 — but it
 is still the operator's call, and it has not been made.
+
+## Why municipal tows read low; backfill frontier and scope-aware resume (2026-09-24)
+
+Branch `feat/backfill-frontier`, worktree `../chicago_stolen_car-frontier`. The operator asked why
+TOW is so far below PVTTOW and STLVEH. Planning and coordination ran on Opus 5.5; the code was
+written by `claude-opus-5` agents at high effort and then went through adversarial review and
+fixes. The live `ingestion/` and `data/vehicles.sqlite` were never written; all checks ran on a
+read-only snapshot in `/tmp`.
+
+**Verdict: the collected TOW data is correct.** At 2026-09-24T04:03Z the live run `979e18b8` was
+at page 4,181, its front near 2024-07-16, holding TOW 1,851 and PVTTOW 80,359.
+- *Classification is exact.* A TOW-only upstream probe counted 1,612 TOW rows dated on or
+  before 2024-02-29; the database held 1,610 of them (99.9%).
+- *The oldest-first traversal has not reached the TOW years.* Roughly 97% of the source's
+  ~57.7k TOW rows are dated 2024 or later: about 1.6k up to 2023, 4.5k in 2024, 27.8k in 2025,
+  23.8k in 2026.
+- *The source keeps little old TOW.* It holds 252 TOW rows for 2023, while the Inspector
+  General counts ~81k City impoundments that year. Even when finished, expect ~57.7k TOW
+  against ~185k PVTTOW.
+- *STLVEH is a different population*: 447,609 rows from the Crimes dataset, 2001–2026.
+
+The detail is in `docs/SOURCES.md`, and the site now explains it in the methodology panel.
+
+### What changed
+
+M1, the site:
+- `/api/meta` gains `sources[].backfill` (`inProgress`, `order`, `frontierDate`,
+  `coveredTypes`).
+- Status comes from the coverage run, which is the latest broad-scope run.
+- The backfill warning stays while a chunk has failed or its heartbeat has gone stale.
+- `source_fault` and `no_results` are now public reason codes.
+
+M1, the UI:
+- The coverage strip names the front.
+- The monthly chart shades the months not yet collected and carries a text equivalent.
+- All-type bars use a neutral colour.
+- The methodology panel adds a "Why municipal tows (TOW) look low" section.
+
+M2, the collector:
+- Resume is by record-type scope.
+- The cursor gains `frontier_date`, `last_page_rows`, `last_page_dated_rows`, `repeats`,
+  `already_held`, `counted_from_page` and `dormant_gaps`, and the per-page log reports
+  re-served rows (D1, D7).
+- `--reset` retires every run of the source.
+- `python3 -B -s -m ingestion traverse` supersedes `data/research/crawl_driver.py`. It adds a
+  scope-filtered state read (D6), the dated-boundary pause (ASC only), SIGINT/SIGTERM
+  handling, and `--refresh` applied to the first chunk only.
+
+The research probes' date sort (D4) is fixed locally; those files are ignored and not
+committed. The mis-dated depth table and the stale forecast (D5) are corrected in
+`docs/SOURCES.md`.
+
+### Verification
+
+- Python: `python3 -B -m unittest discover -s tests -p 'test_*.py' -q` — **351 OK** (baseline
+  268).
+- `npm test` — **211 passed in 16 files** (baseline 152). `npm run build` is clean.
+- Live-shaped checks against the `/tmp` snapshot with the worktree server on port 3099:
+  - CPD is `importing`, with `backfill.inProgress=true` and `order=oldest_first`.
+  - `frontierDate` is null on the live legacy cursor `{"committed_page": N}`, as specified;
+    the first page the new collector commits establishes it.
+  - No cursor key appears anywhere in `/api/meta`.
+  - With the run set to `failed`/`source_fault` and a `frontier_date`, the backfill warning
+    persists, names the date and is published with that reason.
+  - With a synthetic completed TOW-only pass, status stays `failed`, not `ready`;
+    `coveredTypes=["TOW"]`; and the warning drops its municipal-tows clause.
+- Resume dry-run with the worktree `ingestion` package on scratch copies:
+  - The blank ASC signature the new code builds is identical to run `979e18b8`'s, and resumes
+    it at its stored page.
+  - Blank DESC raises `ResumeMismatch`.
+  - TOW DESC without `--refresh` resumes the 2026-09-20 sample `fcd03a08` at page 2, which is
+    exactly why the documented command passes `--refresh`. With `--refresh` a new TOW run
+    starts, the blank run still resumes afterwards, and a later TOW resume returns the new run.
+- Browser check (headless Chrome, light and dark) of the built UI: the coverage text, the
+  "Collected to May 2024" marker and shading, the note under the chart, the neutral bars and
+  the methodology section all render, with no console errors.
+
+**Incident during verification.** `pkill -f "tsx server/index.ts"`, meant to stop the port-3099
+verify server, also matched the production `npm start` on port 3001. It was down for about two
+minutes before being restarted as `nohup npm start >> data/server.log 2>&1 < /dev/null &` from
+the main checkout. Health and UI returned 200 on the live database. The collector was not
+touched. Stop verify servers by PID or port listener, never by command pattern.
+
+### Switching the live run to the new supervisor (after this branch merges)
+
+```bash
+# 1. Stop the collector first, then the standalone driver. Order matters: the old driver runs
+#    each chunk through subprocess.run, which on Python 3.9 answers an interrupt by SIGKILLing
+#    the child mid-page. The collector handles SIGTERM itself and ends partial/interrupted
+#    (exit 130) with its checkpoint intact.
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+pgrep -fl "ingestion cpd|crawl_driver"   # note the collector PID and the driver's Python PID
+kill -TERM <collector pid>
+tail -f data/research/crawl.log          # wait for "transient failure ... sleeping", then:
+kill -TERM <driver python pid>           # no child runs during its backoff; caffeinate follows
+pgrep -fl "ingestion cpd|crawl_driver"   # must print nothing
+# 2. Fast-forward the main checkout to this branch.
+git merge --ff-only feat/backfill-frontier
+# 3. Municipal tows first, newest first (~2,884 pages, ~9-12 awake hours). --refresh is needed.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --type TOW --sortdir DESC --refresh \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+# 4. When it logs TRAVERSAL COMPLETE, resume the blank traversal; never pass --refresh here.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+```
+
+Keep the machine on mains with the lid open throughout. Restart the API server afterwards (it
+has no watch mode) so that `/api/meta` serves the new fields.
+
+Next task: **F, D1 recovery probe.** Check whether Find My Car accepts a second sort key or any
+event-date filter. If it does, re-query the dense 2022-11 → 2024 days one day at a time to
+recover the ~2% of rows that offset paging skipped. If not, keep the documented loss. The
+undated-tail decision in the section above is still the operator's.

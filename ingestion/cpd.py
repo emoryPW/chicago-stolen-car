@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from datetime import date
 from html.parser import HTMLParser
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import CPD_SOURCE_ID
@@ -614,6 +614,40 @@ def query_signature(record_type: Optional[str], sortdir: Optional[str] = None) -
     }
 
 
+def advance_frontier(
+    previous: Optional[str], dates: Sequence[Optional[str]], sortdir: str
+) -> Optional[str]:
+    """How far into the archive this run has got, in the direction it is travelling.
+
+    An ascending traversal's frontier is the newest accepted event date it has committed; a
+    descending one's is the oldest. It only ever moves forward: a page whose rows sit behind
+    the frontier - the source reordering under a live traversal, a stray earlier date - leaves
+    it where it was, so the published "collected up to" never walks backwards.
+
+    Rows with no accepted date are ignored, which includes tow dates rejected as future: those
+    are not evidence that the traversal reached that year.
+    """
+    accepted = [value for value in dates if value]
+    if not accepted:
+        return previous
+    edge = max(accepted) if sortdir == "ASC" else min(accepted)
+    if previous is None:
+        return edge
+    if sortdir == "ASC":
+        return max(previous, edge)
+    return min(previous, edge)
+
+
+def dated_row_count(rows: Sequence[Dict[str, Optional[str]]]) -> int:
+    """How many rows carry a tow date at all, before any judgement about that date.
+
+    Counted from the raw column rather than from the normalized record so that a date rejected
+    as future still counts as dated. The number exists to find the source's own boundary
+    between its dated rows and its undated tail, and a future date is on the dated side of it.
+    """
+    return sum(1 for row in rows if squash(row.get("tow_date")))
+
+
 def import_cpd(
     conn,
     client: HttpClient,
@@ -644,7 +678,25 @@ def import_cpd(
     )
     # Replay the last committed page: offsets shift between requests, so the overlap is
     # deliberate. Residual skips remain possible and are reported, not hidden.
-    page = int(run.cursor.get("committed_page", 0) or 0) or 1
+    committed_page = int(run.cursor.get("committed_page", 0) or 0)
+    page = committed_page or 1
+    # The one page this invocation refetches on purpose. Its rows are re-served because this
+    # collector asked for them again, not because the source shifted, so they are kept out of
+    # the repeat counters. Only the first iteration can be this page; later pages are higher.
+    replay_page = committed_page or None
+    # Private cursor state, carried across pages and across invocations. A cursor written
+    # before these keys existed holds only committed_page; the rest are established from the
+    # next page this run commits, and counted_from_page records where that was.
+    frontier = run.cursor.get("frontier_date")
+    frontier = frontier if isinstance(frontier, str) else None
+    repeats = int(run.cursor.get("repeats") or 0)
+    already_held = int(run.cursor.get("already_held") or 0)
+    counted_from = run.cursor.get("counted_from_page")
+    # Established by the resume itself: the stretches in which another scope's pass, and not
+    # this run, was the collector writing. Carried through every checkpoint this run stores,
+    # and left out while there are none, so an uninterrupted traversal's cursor keeps exactly
+    # the shape it has always had.
+    dormant_gaps = run.dormant_gaps
     pages = 0
     status, reason = "partial", "interrupted"
     total_count: Optional[int] = None
@@ -682,9 +734,52 @@ def import_cpd(
                 break
 
             records = [to_record(row, today) for row in parsed.rows]
-            commit_page(conn, run, records, salt, False, {"committed_page": page}, public_id)
+            replayed = page == replay_page
+            page_frontier = advance_frontier(
+                frontier, [record.occurred_date for record in records], direction
+            )
+            dated = dated_row_count(parsed.rows)
+
+            def page_cursor(
+                census, page=page, replayed=replayed, reached=page_frontier, dated=dated
+            ):
+                # Built inside the page transaction from the census taken before the upsert,
+                # so the counters and the rows they describe commit together or not at all.
+                checkpoint = {
+                    "committed_page": page,
+                    "frontier_date": reached,
+                    "last_page_rows": len(records),
+                    "last_page_dated_rows": dated,
+                    "repeats": repeats if replayed else repeats + census.repeats,
+                    "already_held": already_held if replayed else already_held + census.already_held,
+                    # A legacy cursor upgraded on its replayed page counts from the first
+                    # forward page instead, since the replay itself is never counted.
+                    "counted_from_page": counted_from
+                    if counted_from is not None
+                    else (page + 1 if replayed else page),
+                }
+                if dormant_gaps:
+                    checkpoint["dormant_gaps"] = dormant_gaps
+                return checkpoint
+
+            commit_page(conn, run, records, salt, False, page_cursor, public_id)
             pages += 1
-            log("[cpd] committed page {} ({} rows)".format(page, len(records)))
+            written = run.cursor  # the checkpoint commit_page actually stored
+            if replayed:
+                log("[cpd] replayed page {} ({} rows)".format(page, len(records)))
+            else:
+                log(
+                    "[cpd] committed page {} ({} rows, {} repeats, {} already held)".format(
+                        page,
+                        len(records),
+                        int(written["repeats"]) - repeats,
+                        int(written["already_held"]) - already_held,
+                    )
+                )
+            frontier = written["frontier_date"]
+            repeats = int(written["repeats"])
+            already_held = int(written["already_held"])
+            counted_from = written["counted_from_page"]
 
             if not parsed.has_next:
                 status, reason = "complete", "traversal_complete"

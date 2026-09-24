@@ -11,6 +11,9 @@ database file. Run `geocode` once after the imports you want have finished, not 
 `source-audit` is the exception: it is read-only, opens no database, takes no lock and writes
 nothing, so it can run at any time. It reports the same exit codes without recording a run.
 
+`traverse` supervises a multi-day historical collection: it runs `cpd` in bounded chunks as
+subprocesses, so the lock, the checkpoint and these exit codes stay with the collector itself.
+
 Exit codes: 0 ok, 2 resume/schema problem, 3 parse failure, 4 access denied, 5 request
 failure, 6 another collector holds the lock, 130 interrupted.
 """
@@ -48,6 +51,10 @@ from .geocode import geocode
 from .http_client import DEFAULT_DELAY, DEFAULT_TIMEOUT, AccessDenied, HttpClient, RequestFailed
 from .locks import LockUnavailable, source_lock
 from .normalize import ParseError, valid_date
+from .traverse import MAX_CONSECUTIVE_FAILURES, Options as TraverseOptions
+from .traverse import DEFAULT_RETRIES as TRAVERSE_RETRIES
+from .traverse import DEFAULT_TIMEOUT as TRAVERSE_TIMEOUT
+from .traverse import env_chunk_pages, env_delay, env_max_chunks, traverse
 
 # Upper bounds exist so a typo cannot turn into an unbounded or absurd request.
 MAX_PAGE_SIZE = 50000
@@ -63,6 +70,11 @@ STOP_MESSAGE = "\n[ingest] stop requested: finishing the current page, then reco
 # The audit records nothing, so it must not claim a partial run was written.
 AUDIT_STOP_MESSAGE = (
     "\n[audit] stop requested: finishing the current request, then reporting an incomplete audit"
+)
+# The driver owns no page and writes no run: the chunk it launched is a separate collector
+# process with its own checkpoint, which a terminal interrupt reaches on its own.
+TRAVERSE_STOP_MESSAGE = (
+    "\n[traverse] stop requested: no further chunk will start once the one now running returns"
 )
 
 
@@ -171,7 +183,10 @@ def cmd_crimes(args: argparse.Namespace) -> int:
             recover_abandoned_runs(conn, CRIME_SOURCE_ID)
             if args.reset:
                 removed = delete_source_rows(conn, CRIME_SOURCE_ID)
-                print("[crimes] reset removed {} previously imported rows".format(removed))
+                print(
+                    "[crimes] reset removed {} previously imported rows; every unfinished "
+                    "run of this source starts again from the beginning".format(removed)
+                )
             headers = {}
             token = os.environ.get("SOCRATA_APP_TOKEN", "").strip()
             if token:
@@ -203,7 +218,11 @@ def cmd_cpd(args: argparse.Namespace) -> int:
             recover_abandoned_runs(conn, CPD_SOURCE_ID)
             if args.reset:
                 removed = delete_source_rows(conn, CPD_SOURCE_ID)
-                print("[cpd] reset removed {} previously imported rows".format(removed))
+                print(
+                    "[cpd] reset removed {} previously imported rows; every unfinished run "
+                    "of this source, in any record-type scope, starts again from page "
+                    "1".format(removed)
+                )
             if args.all_pages:
                 print(
                     "[cpd] --all-pages: traversing every offset page sequentially. This source has "
@@ -224,6 +243,33 @@ def cmd_cpd(args: argparse.Namespace) -> int:
             return 0 if summary["status"] in ("complete", "partial") else 1
         finally:
             conn.close()
+
+
+def cmd_traverse(args: argparse.Namespace) -> int:
+    """Supervises a full traversal as a sequence of bounded `cpd` chunks.
+
+    Takes no lock and opens no writable connection of its own: each chunk is a collector
+    process that takes the source lock for its own duration, and the driver only ever reads
+    the database back read-only to see how far that chunk got. Its exit code is the chunk's.
+    """
+    _validate_http(args)
+    _bounded_int(args.chunk_pages, "chunk-pages", 1, MAX_PAGE_BUDGET)
+    _bounded_int(args.max_chunks, "max-chunks", 0, MAX_PAGE_BUDGET)
+    options = TraverseOptions(
+        # Resolved once here, so every chunk opens the same file this driver reads whatever
+        # directory it is started from.
+        db=os.path.abspath(args.db),
+        record_type=args.type or "",
+        sortdir=args.sortdir,
+        chunk_pages=args.chunk_pages,
+        delay=args.delay,
+        timeout=args.timeout,
+        retries=args.retries,
+        max_chunks=args.max_chunks or None,
+        continue_undated=args.continue_undated,
+        refresh=args.refresh,
+    )
+    return traverse(options, should_stop=_should_stop)
 
 
 def cmd_repair_future_dates(args: argparse.Namespace) -> int:
@@ -298,6 +344,10 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "FROM events WHERE source_id = ?",
                 (source["id"],),
             ).fetchone()
+            # The latest run of any scope, as the API's latestRun means it: a typed pass that
+            # finished after the broad traversal is genuinely the latest attempt. Columns are
+            # listed rather than selected with *, because the run row also carries the private
+            # cursor and query signature, which this report must never print.
             run = conn.execute(
                 "SELECT id, status, reason, started_at, finished_at, pages_committed, rows_written "
                 "FROM import_runs WHERE source_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
@@ -415,6 +465,64 @@ def build_parser() -> argparse.ArgumentParser:
     cpd.add_argument("--reset", action="store_true", help="delete this source's rows, then recollect")
     cpd.add_argument("--geocode", action="store_true", help="assign block centroids after import")
     cpd.set_defaults(func=cmd_cpd)
+
+    traverse_parser = sub.add_parser(
+        "traverse",
+        help="supervise a full historical Find My Car traversal in bounded chunks",
+        description="Runs `cpd` in bounded chunks until the run reports traversal_complete, "
+        "retrying transient source and network failures with backoff and stopping for good on "
+        "a refused resume, an access denial or a held lock. Each chunk is a separate collector "
+        "process that checkpoints every page, so an interruption loses at most the page in "
+        "flight. An ascending traversal pauses where the source's dated records end, unless "
+        "--continue-undated. It gives up only after {} consecutive failures that made no "
+        "progress. Only aggregate progress is logged.".format(MAX_CONSECUTIVE_FAILURES),
+    )
+    _add_common(traverse_parser)
+    _add_http(
+        traverse_parser, timeout_default=TRAVERSE_TIMEOUT, retries_default=TRAVERSE_RETRIES
+    )
+    # The polite delay between the collector's own requests, overridable by CRAWL_DELAY as in
+    # the standalone driver. Same bounds as every other command's --delay.
+    traverse_parser.set_defaults(delay=env_delay())
+    traverse_parser.add_argument(
+        "--chunk-pages",
+        type=int,
+        default=env_chunk_pages(),
+        help="page budget per chunk, 1-{} (default {}, or CRAWL_CHUNK_PAGES)".format(
+            MAX_PAGE_BUDGET, env_chunk_pages()
+        ),
+    )
+    traverse_parser.add_argument(
+        "--max-chunks",
+        type=int,
+        default=env_max_chunks(),
+        help="stop after this many chunks; 0 means no limit (default {}, or CRAWL_MAX_CHUNKS)".format(
+            env_max_chunks()
+        ),
+    )
+    traverse_parser.add_argument("--type", help="record type filter, e.g. STLVEH, TOW, PVTTOW")
+    traverse_parser.add_argument(
+        "--sortdir",
+        choices=SORT_DIRECTIONS,
+        default="ASC",
+        help="traversal order (default ASC, oldest first, which is the only coherent order "
+        "for a multi-day historical traversal)",
+    )
+    traverse_parser.add_argument(
+        "--continue-undated",
+        action="store_true",
+        help="do not stop where the source's dated records end; collect the undated tail too",
+    )
+    traverse_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="start a new pass from page 1 instead of continuing this record type and "
+        "direction's unfinished run. Applies to the first chunk only. Needed for a targeted "
+        "pass that must cover page 1: without it an old one-page sample of the same scope is "
+        "resumed at page 2 and the newest rows are never requested. It discards that run's "
+        "resumable cursor, so never pass it for the blank historical traversal.",
+    )
+    traverse_parser.set_defaults(func=cmd_traverse, stop_message=TRAVERSE_STOP_MESSAGE)
 
     repair = sub.add_parser(
         "repair-future-dates",

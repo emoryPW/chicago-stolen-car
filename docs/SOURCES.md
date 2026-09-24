@@ -139,7 +139,7 @@ The crime aggregate check, skipped by the first run's abort, succeeded in place 
 
 ## Outstanding limits
 
-Operational retention and completeness are unknown. Offset pagination can shift during long collection; first-seen snapshots cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
+Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and that too is now measured rather than feared: over pages 1–3,397 about 2% of read positions re-served rows already held, implying a similar number of skips. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
 
 ## 2026-09-21 — depth probe and the decision to traverse ascending
 
@@ -150,9 +150,11 @@ Eight read-only probe requests (`data/research/depth_probe.py`, ignored) fetched
 | `TOW` | 1 | Sep 21, 2026 (plus a future-dated Aug 2032 row sorting first) |
 | `TOW` | 500 | Jul 08–09, 2026 |
 | `TOW` | 1,500 | Oct 12, 2025 |
-| `TOW` | 2,883 (last) | **Aug 01, 2002 – Sep 22, 2007** |
+| `TOW` | 2,883 (last) | multi-date; **range unverified**, see note |
 | `PVTTOW` | 4,000 | Dec 27, 2024 |
-| `PVTTOW` | 9,242 (last) | **Aug 05, 2020 – Sep 22, 2021** |
+| `PVTTOW` | 9,242 (last) | multi-date; **range unverified**, see note |
+
+**Two rows of that table were wrong, corrected in place 2026-09-24.** `data/research/depth_probe.py` (and `asc_probe.py`) computed each page's range by sorting `'Mon DD, YYYY'` strings alphabetically, so any page carrying more than one date reported alphabetical month order rather than chronology. Those two rows originally read `Aug 01, 2002 – Sep 22, 2007` and `Aug 05, 2020 – Sep 22, 2021`; both are artefacts of that sort, not observed extremes, and the true extremes on those pages remain unverified. The single-date anchors — `TOW` pages 1, 500 and 1,500, and `PVTTOW` page 4,000 — are unaffected. Separately, collected TOW event dates in the local database do reach back to **2000-01-06**.
 
 **Find My Car is a historical archive, not only a list of vehicles currently held.** The blank search reaches back to **1991-08-29**. An earlier working note in this session described it as an operational snapshot of the current pound; that was wrong and contradicted this file's own first-session finding of tow dates in 2000 and 2002. A complete traversal therefore does yield decades of tow history.
 
@@ -304,8 +306,85 @@ Measured over the 27,480 rows collected by page 1,392, with the traversal front 
 Two consequences for reading the dashboard mid-run:
 
 - The municipal `TOW` count stays near 1,400 for most of the traversal and then climbs steeply. In the ~215,000 dated rows still to collect, TOW should be about **26%** of rows against the **0.4%** it yields at the 2023 front. A flat TOW count mid-run is the expected shape, not a collection fault.
-- That 26% is inferred from the advertised 57,661, and advertised counts are recorded above as drifting. It is worth treating as a **prediction with a checkpoint**: TOW should pick up sharply once the front crosses into 2024, near page 2,600. If it does not, the advertised total is wrong, which is itself worth knowing.
+- That 26% is inferred from the advertised 57,661, and advertised counts are recorded above as drifting. It was recorded as a **prediction with a checkpoint**: TOW should pick up sharply once the front crossed into 2024, near page 2,600, and if it did not, the advertised total was wrong.
+
+**That checkpoint did not hold, and its second half was wrong too (2026-09-24).** The front crossed 2024-01-01 near pages 2,760–2,815 and TOW stayed at about 1/day through early April 2024. That does not show the advertised total is wrong; the steep rise simply comes later — TOW density climbs through 2024 and runs 60–115/day across 2025–26, and blank pages in mid-2025 are roughly 45% TOW. The forecast stands as written above because it was made; the measurement replaces it. See the 2026-09-24 audit below.
 
 **The two shapes are sequential, not alternative.** Observed twice, at page 745 and page 800: the run halts on `a page with no rows still offers a next page`, and a read-only probe minutes later finds that page *and its successor* serving the 5,324-byte `No Results Found` document. The empty-table-with-intact-pagination is the **leading edge** of a bad window; the full error page is the same outage a little further in. That is why the stricter exit-3 handling on the first shape is worth keeping: it catches the degradation early, before the source stops answering at all.
 
 Frequency is not yet characterised. Bursts of clean collection before a bad window have measured 84, 257, 45 and 54 pages — too variable to support any claim that sustained sequential requests provoke it, and no basis for lengthening the 2-second delay. Recorded as an open observation, not a cause.
+
+## 2026-09-24: why municipal TOW is low (audit)
+
+The dashboard shows far fewer municipal tows (`TOW`) than private tows (`PVTTOW`) or stolen vehicles (`STLVEH`). **Nothing is being dropped, remapped or miscounted.** Three separate things produce the gap:
+
+1. The historical backfill runs oldest-first and has not reached the years where municipal tows actually are — about 97% of them are dated after the traversal's current front.
+2. Find My Car itself keeps very little old municipal-tow history, and what it keeps behaves like a rolling operational list rather than an archive.
+3. `STLVEH` is dominated by the official Crimes dataset, 2001–2026, which is a different population altogether.
+
+Even when the traversal finishes, municipal tows stay a distant third: the source advertises about 57.7k TOW against about 185k PVTTOW.
+
+### What has been collected is correct
+
+Record types are stored exactly as the source's Record Type column gives them, trimmed and uppercased; nothing in the pipeline remaps or reclassifies TOW or PVTTOW. An upstream TOW-only probe counted **1,612** TOW records dated on or before 2024-02-29 where the database held **1,610** — 99.9%, a two-row difference well inside the drift these advertised counts show between reads. The TOW that has been collected is right; there is simply not much of it yet.
+
+### Almost all municipal tows are dated after the front
+
+Measured 2026-09-24T01:50Z. The blank ascending traversal (run `979e18b8`, started 2026-09-21T16:46:43Z) had committed page **3,472** of about **12,126** dated pages — about 27,881 in total — with its ascending front at event date **2024-04-09**. The database then held **TOW 1,692** and **PVTTOW 66,486**.
+
+Estimated upstream TOW by year, from anchors in a TOW-filtered probe. Approximate, and resting on advertised counts that this file records as drifting:
+
+| Dated | Upstream TOW, estimated |
+| --- | ---: |
+| up to 2023 | ~1,565 |
+| 2024 | ~4.4k–4.6k |
+| 2025 | ~27.8k |
+| 2026 to late September | ~23.75k |
+
+About **97%** of the ~57.7k advertised TOW is dated after the front. Upstream TOW density measures about 0.7/day in 2023 and about 1/day in early 2024, rises through 2024, runs 60–115/day across 2025–26 and reaches about 144/day in the most recent month. PVTTOW is dense from about 2022-11-13 onward at about 130/day. That is the whole shape of the complaint: an ascending traversal whose front sits in 2024 has passed through years that are thick with private tows and nearly empty of municipal ones.
+
+### The source keeps very little old municipal-tow history
+
+Find My Car holds **252** TOW records for 2023. The Inspector General's August 2026 audit of the Department of Streets and Sanitation's auto-pound administration counts **80,976** City impoundments that year (Central 22,964 + Doty 25,408 + Sacramento 32,604; O'Hare excluded). For 2023 the public search is not an archive of municipal tows, it is a residue of one.
+
+No retention rule is published anywhere — not by CPD, not by the City, not in statute. **Unverified:** a TOW-filtered re-probe suggested a net loss of at least about 247 rows dated on or before 2026-09-21 over about 57 hours, with no comparable loss in PVTTOW, which is what a rolling operational list would look like. Those readings were not saved, so the direction is a hypothesis and the number indicative only.
+
+### STLVEH is a different population
+
+The site's 447,609 STLVEH rows are the official Chicago Crimes dataset, 2001-01-01 through 2026-09-11: reported motor-vehicle thefts over 25 years, not Find My Car operational records. Setting that figure beside a tow count compares two unrelated populations.
+
+### The official Towed Vehicles dataset adds nothing here
+
+`ygr5-vcbg` is a rolling 90-day window — **7,326** rows dated 2026-06-26 to 2026-09-23, about 81/day — listing pound destinations only and excluding private tows. Its copies `q2wg-bxsg` and `jw6v-43r9` add no history. Under this project's rule (map occurrence blocks, never pound or storage addresses) it cannot be mapped at all. It stays documented and is not ingested.
+
+### Offset pagination re-serves rows, and therefore skips them
+
+`TOW_DATE` carries no time part, and in 2022–2024 roughly 84–174 PVTTOW rows share each day, so a date-only sort leaves same-date rows in an order the source does not hold stable across requests. Over pages 1–3,397 the traversal read **67,940** positions and obtained **66,634** distinct new rows: **1,306** positions re-served a row already held, which implies roughly the same number never served at all, mostly 2023 PVTTOW. About 2%. Pre-2022 pages, where few rows share a date, show none of it.
+
+This is separate from the deliberate replay of the last committed page on resume. The collector now counts the effect instead of leaving it inferred: each committed page records in its private cursor how many of its rows this run wrote itself and was served again at a later offset (`repeats`) and how many were written by something else (`already_held`), and logs both per page. "Something else" is an earlier sample **or another scope's pass that ran between two chunks of this run** — the documented TOW workflow. A row counts as re-served only if it was first seen while this run, and not another, held the source; without that distinction a TOW pass writing tens of thousands of rows ahead of the blank front would be counted as re-serves and swamp the ~2% the measurement exists to take. A recovery pass — first probing whether the source offers a second sort key or any event-date filter — is future work.
+
+### Defects found, and what changed
+
+- The site's backfill explanation vanished whenever a chunk ended `failed`/`source_fault` or the heartbeat went stale, which is exactly when a reader most needs it. The warning is now emitted whenever the CPD backfill is in progress, whatever the run's momentary status.
+- Two run reasons, `source_fault` and `no_results`, published as `null`. Both are now in the public reason allowlist.
+- Nothing showed how far the traversal had got. The private cursor now carries a `frontier_date` per committed page, `/api/meta` publishes it as `backfill.frontierDate`, coverage text reads "collected oldest first, up to {date}", and the monthly chart shades later months as not yet collected.
+- Status was derived from the source's latest run of any scope, so a short filtered run could flip CPD to `ready` mid-backfill. Status now comes from the **coverage run** — the latest broad-scope run — while `latestRun` keeps its existing meaning.
+- Resume only ever considered a source's single latest run, so a TOW-only traversal would have destroyed the blank run's resumable cursor. Resume is now **by scope**: a TOW-only DESC run and the blank ASC run coexist, and a later blank ASC pass still continues run `979e18b8` from its cursor, whichever supervisor runs it — resume is a property of the collector, not of the driver above it.
+- Scope isolation opened a hole in `--reset`, which deletes **every** row of the source: the other scopes' runs stayed resumable and would have carried on from a cursor pointing into pages that no longer existed, with the site still reporting the coverage they represented. A reset now retires every run of that source, so each scope starts again from its first page.
+- `ingestion traverse` ignored SIGINT and SIGTERM: it printed the collector's stop message and launched the next chunk anyway, so stopping it took a second signal that killed a collector mid-page and left its run `running`. The driver now starts no further chunk once a stop is requested — checked before each chunk and before each backoff — and exits 130. Its stop message no longer claims a page or a run it does not own.
+- The driver announced `TRAVERSAL COMPLETE` on a chunk that collected nothing, whenever a completed run of the same scope and direction was already in the database: re-running a finished TOW pass while the blank traversal held the lock exited 6, and the driver reported success and exit 0. Fatal exits and unparseable pages are now judged before the run's status.
+
+That last change makes a targeted pass practical. At about 2,884 pages a TOW-only DESC pass is an estimated 9–12 awake hours, against the days the blank traversal still needs to reach page 12,126. Row identity does not depend on query scope, so the two passes dedupe against each other, and the filtered pass recovers some of the rows the blank one skipped in the TOW range.
+
+**Start that pass with `--refresh`, or it will not start at all.** Resume is by scope, and a TOW/DESC run already exists: the 2026-09-20 sample `fcd03a08`, `partial`/`budget_reached`, schema version 1, cursor `{"committed_page": 2}`, signature identical to the one a TOW/DESC pass builds today. Without `--refresh` the driver resumes that sample at page 2 — it replays page 2 and never requests page 1, silently dropping the ~20 newest municipal tows as of the moment it starts, while the pass still ends `traversal_complete`, `/api/meta` still lists `TOW` in `backfill.coveredTypes`, and the site still tells readers that a separate pass has read Tow records across every date.
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+python3 -B -s -m ingestion traverse --type TOW --sortdir DESC --refresh
+```
+
+`--refresh` is passed to the first chunk only: it starts a fresh TOW/DESC run at page 1, and every chunk after it resumes *that* run. Never pass it for the blank historical traversal — there it would discard run `979e18b8`'s cursor and begin again at page 1.
+
+**Only one CPD collector may hold the source at a time.** `ingestion/locks.py` takes a single exclusive advisory lock per (database, source), and both passes are the same source, so a TOW pass can only run while no other CPD collector is collecting. A second collector exits 6, which `traverse` treats as fatal and stops on at once. Stop the blank traversal first, or wait for it to finish.
+
+**The boundary pause belongs to `ingestion traverse`, not to the run in flight.** The live traversal is supervised by `data/research/crawl_driver.py`, the standalone driver that `docs/PROGRESS.md` still gives as the restart command. That driver has no dated/undated check, so it will cross page 12,126 and keep going into the undated tail; it reads the source's latest run of *any* scope rather than the one it is supervising; and it treats exit 6 as transient rather than fatal. The pause at the boundary and the scope-filtered progress line apply only once that driver is stopped and collection is restarted from the project root with `python3 -B -s -m ingestion traverse`, which supersedes it.
