@@ -28,6 +28,10 @@
   --series-stlveh: #eb6834;
   --series-pvttow: #1baf7a;
   --series-other: #898781;
+  --series-total: #898781;
+
+  --chart-uncollected-wash: rgba(11, 11, 11, 0.035);
+  --chart-uncollected-line: rgba(11, 11, 11, 0.13);
 
   --status-good: #0ca30c;
   --status-warning: #fab219;
@@ -62,6 +66,10 @@
   --series-stlveh: #d95926;
   --series-pvttow: #199e70;
   --series-other: #898781;
+  --series-total: #898781;
+
+  --chart-uncollected-wash: rgba(255, 255, 255, 0.05);
+  --chart-uncollected-line: rgba(255, 255, 255, 0.16);
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.35);
   --shadow-float: 0 16px 48px rgba(0, 0, 0, 0.6);
@@ -1014,8 +1022,15 @@ input[type='checkbox'] {
   font-variant-numeric: tabular-nums;
 }
 
+/* A column totals every selected record type, so it is not a TOW mark and must not wear
+   the TOW hue — a blue bar beside a blue TOW swatch in the filter panel reads as "this
+   chart plots TOW". `--series-total` is the palette's mode-invariant neutral step: it
+   fails the categorical chroma floor on purpose (a summed series must read as no
+   category at all) and passes the lightness band and the 3:1 mark contrast against both
+   surfaces. Identity of the individual types stays where it belongs — the legend
+   swatches, which still use --series-tow and friends. */
 .chart-bar {
-  fill: var(--series-tow);
+  fill: var(--series-total);
 }
 
 .chart-hit {
@@ -1050,6 +1065,60 @@ input[type='checkbox'] {
 .chart-readout__idle {
   color: var(--muted);
   font-size: 12.5px;
+}
+
+/* "Not yet collected": the months the oldest-first backfill has not reached. A 45°
+   hand-drawn-style hatch over a faint wash — 45°/135° only, never horizontal or
+   vertical, which would read as gridlines or as bars. It sits behind the columns and
+   changes no value; the counts in those months are real, they are simply still rising.
+   The pattern is the texture channel, so the band survives grayscale print and
+   forced-colors, where a wash alone would vanish. */
+.chart-uncollected__wash {
+  fill: var(--chart-uncollected-wash);
+}
+
+.chart-uncollected__line {
+  stroke: var(--chart-uncollected-line);
+  stroke-width: 1;
+}
+
+.chart-uncollected__edge {
+  stroke: var(--axis);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.chart-frontier-label {
+  fill: var(--ink-2);
+  font-size: 11px;
+  font-weight: 560;
+}
+
+.chart-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+/* The same wash + 45° hatch as the band, so the sentence and the shading are visibly
+   the same thing without relying on the reader to infer it. */
+.chart-note__swatch {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background-color: var(--chart-uncollected-wash);
+  background-image: repeating-linear-gradient(
+    45deg,
+    transparent 0 3px,
+    var(--chart-uncollected-line) 3px 4px
+  );
 }
 
 /* ============================================================================

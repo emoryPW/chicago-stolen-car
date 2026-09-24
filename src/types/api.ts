@@ -59,10 +59,29 @@ export interface LatestRun {
   reason: string | null;
 }
 
+/**
+ * How far a source's historical backfill has got, derived server-side from that
+ * source's **coverage run** (its latest broad-scope run) — never from a narrow
+ * single-type pass, so a finished TOW-only run cannot make the traversal look done.
+ *
+ * `frontierDate` is the oldest-first traversal's front: a Chicago-local calendar
+ * date, already validated server-side, and the only thing the private run cursor
+ * ever exposes. `coveredTypes` are record types a separate scoped pass has read across
+ * every date, so they are *not* underrepresented behind the front. That is date coverage,
+ * not proven completeness: the pass shares the offset-pagination caveat.
+ */
+export interface SourceBackfill {
+  inProgress: boolean;
+  order: 'oldest_first' | 'newest_first' | null;
+  frontierDate: string | null;
+  coveredTypes: string[];
+}
+
 export interface MetaSource {
   id: string;
   name: string;
   url: string | null;
+  /** Derived from the coverage run, not from whichever run finished most recently. */
   status: SourceStatus;
   count: number;
   analyticsCount: number;
@@ -75,7 +94,9 @@ export interface MetaSource {
   coverage: string | null;
   freshnessTtlSeconds: number | null;
   staleCount: number;
+  /** Latest run of **any** scope — not necessarily the run `status` describes. */
   latestRun: LatestRun | null;
+  backfill: SourceBackfill;
 }
 
 export interface MetaResponse {

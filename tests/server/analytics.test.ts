@@ -243,6 +243,9 @@ describe('coverage metadata', () => {
       status: 'running',
       startedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
       heartbeatAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      // The blank historical traversal: broad scope, ascending by tow date. The ordering
+      // claim in the warning is read off this signature, never assumed.
+      querySignature: { source: CPD_SOURCE, record_type: '', sortdir: 'ASC', page_size: 20 },
     });
     const api = await start();
     const { body } = await getJson(api, '/api/meta');

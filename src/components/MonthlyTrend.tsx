@@ -1,9 +1,17 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { BarChart3, Table2 } from 'lucide-react';
-import type { MonthlyBucket } from '../types/api';
+import type { MetaSource, MonthlyBucket } from '../types/api';
 import { useElementWidth } from '../hooks/useElementWidth';
-import { columnLayout, monthTickPlan, niceTicks, roundedTopBarPath } from '../lib/chart';
-import { formatCompact, formatCount, formatMonthLabel } from '../lib/format';
+import type { TypeSelection } from '../lib/backfill';
+import { typeLabelList, uncollectedMonths } from '../lib/backfill';
+import {
+  columnLayout,
+  frontierLabelSide,
+  monthTickPlan,
+  niceTicks,
+  roundedTopBarPath,
+} from '../lib/chart';
+import { formatCompact, formatCount, formatEventDate, formatMonthLabel } from '../lib/format';
 import StateBlock from './StateBlock';
 
 interface MonthlyTrendProps {
@@ -12,6 +20,9 @@ interface MonthlyTrendProps {
   loading: boolean;
   stale: boolean;
   error: string | null;
+  /** Only for the backfill front; every count still comes from /api/summary. */
+  sources: MetaSource[];
+  filters: TypeSelection;
 }
 
 const HEIGHT = 240;
@@ -20,18 +31,33 @@ const MARGIN = { top: 16, right: 10, bottom: 32, left: 52 };
 /** Narrow screens get a tighter gutter and compact value labels ("12K") to match. */
 const NARROW = 360;
 const NARROW_LEFT = 42;
+const HATCH_ID = 'cva-uncollected-hatch';
 
 /**
- * Monthly record counts. One series, so one hue (categorical slot 1) and no legend
- * box — the heading says what is plotted. Every value in the chart is also reachable
- * from the table view and from each column's focusable label.
+ * Monthly record counts. One series, so one hue (a neutral — the column totals every
+ * selected type and is not a category) and no legend box; the heading says what is
+ * plotted. Every value in the chart is also reachable from the table view and from each
+ * column's focusable label.
+ *
+ * Months the oldest-first backfill has not reached are shaded behind the columns. Their
+ * counts are untouched and real; the shading says only that they are still rising, which
+ * is otherwise invisible — the chart's own shape ("tows collapse after 2023") is an
+ * artefact of where the traversal has got to, not of Chicago.
  *
  * The chart is drawn at the measured width of its own container (never at a fixed or
  * minimum pixel width), and the SVG additionally carries a viewBox with
  * `max-width: 100%`, so a stale measurement can only scale the drawing down — it can
  * never widen the document.
  */
-export default function MonthlyTrend({ monthly, undated, loading, stale, error }: MonthlyTrendProps) {
+export default function MonthlyTrend({
+  monthly,
+  undated,
+  loading,
+  stale,
+  error,
+  sources,
+  filters,
+}: MonthlyTrendProps) {
   const [asTable, setAsTable] = useState(false);
   const [hovered, setHovered] = useState<number | null>(null);
   const { ref: wrapRef, width, measured } = useElementWidth(640);
@@ -48,6 +74,23 @@ export default function MonthlyTrend({ monthly, undated, loading, stale, error }
     innerWidth,
   );
   const active = hovered !== null ? monthly[hovered] : undefined;
+
+  const uncollected = useMemo(
+    () =>
+      uncollectedMonths(
+        monthly.map((bucket) => bucket.month),
+        sources,
+        filters,
+      ),
+    [monthly, sources, filters],
+  );
+  const bandX = uncollected
+    ? columnLayout(uncollected.fromIndex, monthly.length, innerWidth).bandX
+    : 0;
+  const labelSide = uncollected ? frontierLabelSide(bandX, innerWidth) : null;
+  const frontierLabel = uncollected
+    ? `Collected to ${formatMonthLabel(uncollected.frontierMonth)}`
+    : '';
 
   return (
     <section className="panel chart-panel" aria-labelledby="trend-title">
@@ -94,27 +137,43 @@ export default function MonthlyTrend({ monthly, undated, loading, stale, error }
           detail="Monthly buckets need dated records. Records without an event date are counted in the summary instead."
         />
       ) : asTable ? (
-        <div className="table-scroll">
-          <table className="data-table">
-            <caption className="visually-hidden">Matching source records per month</caption>
-            <thead>
-              <tr>
-                <th scope="col">Month</th>
-                <th scope="col" className="num">
-                  Records
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {monthly.map((bucket) => (
-                <tr key={bucket.month}>
-                  <th scope="row">{formatMonthLabel(bucket.month)}</th>
-                  <td className="num">{formatCount(bucket.count)}</td>
+        <>
+          <div className="table-scroll">
+            <table className="data-table">
+              <caption className="visually-hidden">
+                Matching source records per month.
+                {uncollected
+                  ? ` The collection column marks the months after ${formatMonthLabel(
+                      uncollected.frontierMonth,
+                    )} that the Find My Car backfill has not reached yet; their counts are still rising.`
+                  : ''}
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Month</th>
+                  <th scope="col" className="num">
+                    Records
+                  </th>
+                  {uncollected ? <th scope="col">Collection</th> : null}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {monthly.map((bucket, index) => (
+                  <tr key={bucket.month}>
+                    <th scope="row">{formatMonthLabel(bucket.month)}</th>
+                    <td className="num">{formatCount(bucket.count)}</td>
+                    {uncollected ? (
+                      <td>
+                        {index >= uncollected.fromIndex ? 'Not yet collected' : 'Collected'}
+                      </td>
+                    ) : null}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {uncollected ? <UncollectedNote uncollected={uncollected} /> : null}
+        </>
       ) : (
         <div className={`chart-wrap${stale ? ' is-stale' : ''}`} ref={wrapRef}>
           {!measured ? (
@@ -132,8 +191,30 @@ export default function MonthlyTrend({ monthly, undated, loading, stale, error }
                 monthly[0].month,
               )} to ${formatMonthLabel(monthly[monthly.length - 1].month)}. Peak month ${formatCount(
                 max,
-              )} records. The same numbers are available in the table view.`}
+              )} records.${
+                uncollected
+                  ? ` Months after ${formatMonthLabel(
+                      uncollected.frontierMonth,
+                    )} are shaded as not yet collected: the Find My Car backfill has not reached them, so those counts are still rising.`
+                  : ''
+              } The same numbers are available in the table view.`}
             >
+              {uncollected ? (
+                <defs>
+                  {/* 45° via patternTransform; the pattern itself draws upright lines. */}
+                  <pattern
+                    id={HATCH_ID}
+                    width={8}
+                    height={8}
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(45)"
+                  >
+                    <rect className="chart-uncollected__wash" width={8} height={8} />
+                    <line className="chart-uncollected__line" x1={0} y1={0} x2={0} y2={8} />
+                  </pattern>
+                </defs>
+              ) : null}
+
               <g transform={`translate(${left},${MARGIN.top})`}>
                 {ticks.map((tick) => {
                   const y = innerHeight - (tick / scaleMax) * innerHeight;
@@ -146,13 +227,47 @@ export default function MonthlyTrend({ monthly, undated, loading, stale, error }
                     </g>
                   );
                 })}
+
+                {/* Behind the columns: annotation, never a value. */}
+                {uncollected ? (
+                  <g aria-hidden="true">
+                    <rect
+                      x={bandX}
+                      y={0}
+                      width={Math.max(0, innerWidth - bandX)}
+                      height={innerHeight}
+                      fill={`url(#${HATCH_ID})`}
+                    />
+                    <line
+                      className="chart-uncollected__edge"
+                      x1={bandX}
+                      x2={bandX}
+                      y1={0}
+                      y2={innerHeight}
+                    />
+                    {labelSide ? (
+                      <text
+                        className="chart-frontier-label"
+                        x={labelSide === 'left' ? bandX - 6 : bandX + 6}
+                        y={-5}
+                        textAnchor={labelSide === 'left' ? 'end' : 'start'}
+                      >
+                        {frontierLabel}
+                      </text>
+                    ) : null}
+                  </g>
+                ) : null}
+
                 <line className="chart-axis" x1={0} x2={innerWidth} y1={innerHeight} y2={innerHeight} />
 
                 {monthly.map((bucket, index) => {
                   const layout = columnLayout(index, monthly.length, innerWidth);
                   const height = scaleMax === 0 ? 0 : (bucket.count / scaleMax) * innerHeight;
                   const y = innerHeight - height;
-                  const label = `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records`;
+                  const pending = uncollected !== null && index >= uncollected.fromIndex;
+                  const label = `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records${
+                    pending ? ', not yet fully collected' : ''
+                  }`;
                   return (
                     <g
                       key={bucket.month}
@@ -205,6 +320,9 @@ export default function MonthlyTrend({ monthly, undated, loading, stale, error }
               <>
                 <strong>{formatCount(active.count)}</strong> records ·{' '}
                 {formatMonthLabel(active.month)}
+                {uncollected && hovered !== null && hovered >= uncollected.fromIndex
+                  ? ' · not yet fully collected'
+                  : ''}
               </>
             ) : (
               <span className="chart-readout__idle">
@@ -212,8 +330,34 @@ export default function MonthlyTrend({ monthly, undated, loading, stale, error }
               </span>
             )}
           </p>
+
+          {uncollected ? <UncollectedNote uncollected={uncollected} /> : null}
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * The shading's text equivalent, shown in both the chart and the table view. It names the
+ * front as a date rather than leaving the reader to infer it from a hatch, and names the
+ * types it applies to, because the same shaded months are already covered for the types a
+ * separate scoped pass has already read across every date.
+ */
+function UncollectedNote({
+  uncollected,
+}: {
+  uncollected: NonNullable<ReturnType<typeof uncollectedMonths>>;
+}) {
+  return (
+    <p className="chart-note">
+      <span className="chart-note__swatch" aria-hidden="true" />
+      <span>
+        <strong>Not yet collected.</strong> The Find My Car backfill reads the source oldest
+        record first and has reached {formatEventDate(uncollected.frontierDate)}. Months after{' '}
+        {formatMonthLabel(uncollected.frontierMonth)} hold only what earlier samples caught, so{' '}
+        {typeLabelList(uncollected.types)} counts there will rise as the traversal continues.
+      </span>
+    </p>
   );
 }

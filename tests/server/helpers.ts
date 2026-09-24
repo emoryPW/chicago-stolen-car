@@ -122,8 +122,17 @@ export function insertRun(
     pageBudget?: number | null;
     requestedFrom?: string | null;
     requestedTo?: string | null;
+    /** Private replay material. Objects are stored as JSON; strings are stored verbatim, so
+     *  a test can plant malformed JSON and check that the API still answers. */
+    querySignature?: Record<string, unknown> | string;
+    cursor?: Record<string, unknown> | string | null;
   },
 ): void {
+  const encode = (value: Record<string, unknown> | string | null | undefined, fallback: string) => {
+    if (value === undefined) return fallback;
+    if (value === null) return null;
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  };
   db.prepare(
     `INSERT INTO import_runs (id, source_id, status, started_at, heartbeat_at, finished_at,
        requested_from, requested_to, page_budget, pages_committed, rows_seen, rows_written,
@@ -143,8 +152,8 @@ export function insertRun(
     run.rowsSeen ?? 0,
     0,
     run.reason ?? null,
-    '{"private":"replay-parameters"}',
-    '{"private":"cursor"}',
+    encode(run.querySignature, '{"private":"replay-parameters"}'),
+    encode(run.cursor, '{"private":"cursor"}'),
   );
 }
 

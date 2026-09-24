@@ -1,6 +1,7 @@
 import { ExternalLink } from 'lucide-react';
 import type { MetaResponse, MetaSource } from '../types/api';
-import { formatCount, formatDateRange, formatUtcTimestamp } from '../lib/format';
+import { backfillRunNote, pendingFront } from '../lib/backfill';
+import { formatCount, formatDateRange, formatEventDate, formatUtcTimestamp } from '../lib/format';
 import { statusPresentation } from '../lib/sources';
 import StateBlock from './StateBlock';
 
@@ -151,6 +152,8 @@ export default function MethodologyPanel({ meta, loading, error, onRetry }: Meth
         </li>
       </ul>
 
+      <WhyTowsLookLow meta={meta} />
+
       <h3 className="subhead">Sources</h3>
       <ul className="prose-list">
         {OFFICIAL_SOURCES.map((source) => (
@@ -176,9 +179,68 @@ export default function MethodologyPanel({ meta, loading, error, onRetry }: Meth
   );
 }
 
+/**
+ * The comparison a reader makes unprompted — TOW against PVTTOW, or TOW against STLVEH —
+ * and the three separate reasons it does not mean what it looks like. Written after an
+ * audit confirmed the loaded TOW rows are correct: the gap is in the collection and in the
+ * source, not in the database. The only live number here comes from meta; the audit
+ * figures are dated so they age visibly rather than silently.
+ */
+function WhyTowsLookLow({ meta }: { meta: MetaResponse | null }) {
+  // Only the first bullet is contingent: it claims the traversal has not arrived yet, which
+  // stops being true the moment the backfill finishes or a TOW-only pass collects the type in
+  // full — and was never true on a build with no backfill running. The two bullets below it
+  // are properties of the source and hold in every case.
+  const frontier = pendingFront(meta?.sources ?? [], 'TOW');
+
+  return (
+    <>
+      <h3 className="subhead">Why municipal tows (TOW) look low</h3>
+      <ul className="prose-list">
+        {frontier ? (
+          <li>
+            <strong>The collection has not reached them yet.</strong> Find My Car is read oldest
+            record first
+            {frontier.frontierDate
+              ? `, and has reached ${formatEventDate(frontier.frontierDate)}`
+              : ''}
+            . Municipal tow records in that source sit overwhelmingly in the most recent years, so
+            they are among the last to arrive. Until the traversal finishes, the TOW total here is
+            a measure of collection progress, not of how often the City tows.
+          </li>
+        ) : (
+          <li>
+            <strong>What is loaded matches the source.</strong> A tow-only probe of the search on
+            23 September 2026 returned 1,612 municipal tow records dated on or before 29 February
+            2024, against 1,610 held here for the same window. The shortfall is a property of the
+            source and of what it keeps, not of the import.
+          </li>
+        )}
+        <li>
+          <strong>The source itself keeps little old tow history.</strong> A direct probe of the
+          search on 23 September 2026 returned 252 TOW records dated anywhere in 2023, against
+          roughly 81,000 City impoundments reported for that year by the Office of Inspector
+          General. Municipal tows appear to drop out of the search as they age; no retention
+          rule is published, so the size of that loss cannot be stated — only that early years
+          are not a usable tow history from this source.
+        </li>
+        <li>
+          <strong>Stolen vehicles are a different population.</strong> Most STLVEH records here
+          come from the official Crimes dataset, which covers 2001 onward and is bulk-published.
+          Setting that total beside a tow total compares two collections with different reach
+          and different retention, not two real-world rates.
+        </li>
+      </ul>
+    </>
+  );
+}
+
 function SourceCard({ source }: { source: MetaSource }) {
   const status = statusPresentation(source.status);
+  // `latestRun` is the latest run of any scope; the status badge above describes the
+  // broad coverage run, so the two can legitimately disagree.
   const run = source.latestRun;
+  const backfillNote = backfillRunNote(source);
 
   return (
     <li className="source-card">
@@ -240,6 +302,8 @@ function SourceCard({ source }: { source: MetaSource }) {
       </dl>
 
       {source.coverage ? <p className="source-card__note">{source.coverage}</p> : null}
+
+      {backfillNote ? <p className="source-card__note">{backfillNote}</p> : null}
 
       {run ? (
         <p className="source-card__note">

@@ -162,6 +162,27 @@ export function monthTickPlan(months: readonly string[], innerWidth: number): Mo
   }));
 }
 
+/** Approximate rendered width of the frontier marker's label at the 11px tick size. */
+export const FRONTIER_LABEL_WIDTH = 116;
+
+/**
+ * Which side of the frontier rule its label can sit on, or null when neither side has
+ * room. The collected side is preferred, so the label reads as the end of what is
+ * loaded rather than as a caption for the shaded gap; on a narrow chart the label is
+ * dropped entirely and the sentence below the chart carries the date instead.
+ */
+export function frontierLabelSide(
+  x: number,
+  innerWidth: number,
+  labelWidth = FRONTIER_LABEL_WIDTH,
+  gap = 6,
+): 'left' | 'right' | null {
+  if (!Number.isFinite(x) || !Number.isFinite(innerWidth)) return null;
+  if (x >= labelWidth + gap) return 'left';
+  if (innerWidth - x >= labelWidth + gap) return 'right';
+  return null;
+}
+
 function round(value: number): number {
   return Math.round(value * 100) / 100;
 }

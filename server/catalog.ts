@@ -81,6 +81,8 @@ export const PUBLIC_RUN_REASONS = new Set<string>([
   'access_denied',
   'interrupted',
   'request_failed',
+  'source_fault',
+  'no_results',
   'traversal_complete',
 ]);
 
@@ -104,17 +106,58 @@ export const WARNINGS = {
     'Many Find My Car stolen-vehicle rows have no tow date. Undated records are excluded whenever a date filter is applied.',
   cpdStatusUnknown:
     'Find My Car observations describe when a record was last seen in search results, not whether a vehicle is currently missing or held.',
-  // Only emitted while a Find My Car run is still importing. The ordering claim describes the
-  // blank historical traversal, which sorts by tow date ascending; revisit this wording if a
-  // descending or recency-first backfill is ever added.
+  // Fallback wording for an oldest-first backfill whose cursor carries no usable frontier
+  // date: every run resumed from a legacy `{"committed_page": N}` cursor starts out this way.
+  // Emitted only while that backfill is unfinished; see cpdBackfillWarning.
   cpdBackfillInProgress:
     'The Find My Car historical backfill is still loading and collects oldest records first, so recent tows are underrepresented and record-type counts are provisional until it finishes.',
   approximateGeography:
     'Mapped positions are block-level: official block coordinates or a locally derived block centroid. They are not precise addresses and never impound locations.',
 } as const;
 
+/** "Tow", "Tow and Private Tow", "Tow, Private Tow and Repossession". */
+function joinLabels(codes: readonly string[]): string {
+  const labels = codes.map((code) => describeType(code).label);
+  if (labels.length <= 1) return labels.join('');
+  return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
+}
+
+/**
+ * The standing explanation for why recent months, and municipal tows above all, read low:
+ * the historical traversal is ordered oldest first and has only reached `frontierDate`.
+ * Without a frontier the claim stays qualitative rather than inventing a date.
+ *
+ * Municipal tows are singled out only while TOW is still behind the frontier. Once a
+ * TOW-scoped pass has finished, that clause is false and the warning contradicted itself in
+ * consecutive sentences — "municipal tows in particular are underrepresented", then a
+ * separate pass having collected them — so the clause is dropped for exactly that case.
+ *
+ * A finished scoped pass covers every *date*; it is not proof that every row was served.
+ * It reads the same offset pagination over the same live table, which re-served about 2% of
+ * read positions and so skipped about as many (docs/SOURCES.md), and a DESC scoped pass is
+ * the more exposed direction. The sentence therefore claims date coverage and points back at
+ * the standing offset-pagination warning rather than claiming completeness.
+ */
+export function cpdBackfillWarning(
+  frontierDate: string | null,
+  coveredTypes: readonly string[] = [],
+): string {
+  const worstCase = coveredTypes.includes('TOW') ? '' : ', and municipal tows (TOW) in particular,';
+  const base =
+    frontierDate === null
+      ? WARNINGS.cpdBackfillInProgress
+      : `The Find My Car historical backfill collects oldest records first and has reached ${frontierDate}; ` +
+        'Find My Car records dated after that are only partially collected until it finishes, so recent ' +
+        `months${worstCase} are underrepresented and record-type counts are provisional.`;
+  if (coveredTypes.length === 0) return base;
+  return (
+    `${base} A separate pass over every date has collected ${joinLabels(coveredTypes)} records, ` +
+    'subject to the same offset-pagination caveat.'
+  );
+}
+
 export function partialCoverageWarning(sourceName: string): string {
-  return `${sourceName}: the last import run did not finish its requested scope, so loaded coverage is explicitly partial.`;
+  return `${sourceName}: the source-wide coverage run did not finish its requested scope, so loaded coverage is explicitly partial.`;
 }
 
 export function importingCoverageWarning(sourceName: string): string {

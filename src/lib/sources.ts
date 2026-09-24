@@ -1,4 +1,5 @@
 import type { MetaSource, SourceStatus } from '../types/api';
+import { backfillDetail } from './backfill';
 
 export interface StatusPresentation {
   label: string;
@@ -7,8 +8,14 @@ export interface StatusPresentation {
 }
 
 /**
- * `ready` means the last requested bounded scope finished — never "complete history"
- * and never "current vehicle status" (docs/API.md § meta).
+ * `ready` means the coverage run finished its last requested bounded scope — never "complete
+ * history" and never "current vehicle status" (docs/API.md § meta).
+ *
+ * These describe the *coverage* run (the latest source-wide run), which is what `status` is
+ * derived from, not `latestRun` (the latest run of any scope). A record-type-only pass can be
+ * newer than the coverage run, so the older "last run" wording put "Last run failed" on the
+ * badge beside "Latest attempt: running" on the same card — one card contradicting itself
+ * during exactly the TOW-only pass this milestone exists to allow.
  */
 export const STATUS_PRESENTATION: Record<SourceStatus, StatusPresentation> = {
   not_imported: {
@@ -27,20 +34,22 @@ export const STATUS_PRESENTATION: Record<SourceStatus, StatusPresentation> = {
     meaning: 'Only part of the requested scope was committed. Coverage has gaps.',
   },
   ready: {
-    label: 'Last run complete',
+    label: 'Coverage run complete',
     tone: 'good',
     meaning:
-      'The last requested bounded scope finished successfully. This is not proof of complete historical coverage.',
+      'The source-wide coverage run finished its requested bounded scope. This is not proof of complete historical coverage.',
   },
   failed: {
-    label: 'Last run failed',
+    label: 'Coverage run failed',
     tone: 'critical',
-    meaning: 'The most recent attempt failed. Earlier committed records are retained.',
+    meaning:
+      'The source-wide coverage run failed; a newer record-type-only run may be reported separately. Earlier committed records are retained.',
   },
   unavailable: {
     label: 'Unavailable',
     tone: 'critical',
-    meaning: 'The source could not be reached or refused access during the last attempt.',
+    meaning:
+      'The source could not be reached or refused access during the source-wide coverage run.',
   },
 };
 
@@ -66,31 +75,44 @@ export function incompleteSources(sources: MetaSource[]): MetaSource[] {
  * run stopped short of its scope, so applying that word to a live traversal reads as a
  * finished, gappy import rather than a total that is still climbing — and a reader comparing
  * type counts mid-traversal then has no way to know the smaller ones are simply not loaded yet.
+ *
+ * The backfill clause is computed from meta's own `backfill` block rather than from the
+ * status buckets above, so it survives a chunk that ended failed and a stale heartbeat. Those
+ * are the moments the sentence matters most: the status flips, the counts do not, and without
+ * it the page silently stops explaining why the tow types are so far apart.
  */
 export function coverageDetail(sources: MetaSource[]): string {
   const incomplete = incompleteSources(sources);
-  if (incomplete.length === 0) {
-    return 'Each source finished its last requested scope; that is not proof of complete history.';
-  }
-
-  const importing = incomplete.filter((source) => source.status === 'importing');
-  const rest = incomplete.filter((source) => source.status !== 'importing');
   const parts: string[] = [];
 
-  if (importing.length > 0) {
+  if (incomplete.length === 0) {
     parts.push(
-      `Still importing: ${importing
-        .map((source) => source.name)
-        .join('; ')} — these totals are still rising and per-type counts are provisional.`,
+      'Each source finished its last requested scope; that is not proof of complete history.',
     );
+  } else {
+    const importing = incomplete.filter((source) => source.status === 'importing');
+    const rest = incomplete.filter((source) => source.status !== 'importing');
+
+    if (importing.length > 0) {
+      parts.push(
+        `Still importing: ${importing
+          .map((source) => source.name)
+          .join('; ')} — these totals are still rising and per-type counts are provisional.`,
+      );
+    }
+    if (rest.length > 0) {
+      parts.push(
+        `Partial import: ${rest
+          .map(
+            (source) => `${source.name} — ${statusPresentation(source.status).label.toLowerCase()}`,
+          )
+          .join('; ')}.`,
+      );
+    }
   }
-  if (rest.length > 0) {
-    parts.push(
-      `Partial import: ${rest
-        .map((source) => `${source.name} — ${statusPresentation(source.status).label.toLowerCase()}`)
-        .join('; ')}.`,
-    );
-  }
+
+  const backfill = backfillDetail(sources);
+  if (backfill) parts.push(backfill);
   return parts.join(' ');
 }
 

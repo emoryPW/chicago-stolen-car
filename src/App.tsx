@@ -170,6 +170,8 @@ export default function App() {
             loading={summary.loading}
             stale={summary.stale}
             error={summary.error}
+            sources={meta.data?.sources ?? []}
+            filters={filters}
           />
 
           <RecordsTable

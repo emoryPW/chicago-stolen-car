@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { columnLayout, evenIndexes, monthTickPlan, niceTicks, roundedTopBarPath } from './chart';
+import {
+  FRONTIER_LABEL_WIDTH,
+  columnLayout,
+  evenIndexes,
+  frontierLabelSide,
+  monthTickPlan,
+  niceTicks,
+  roundedTopBarPath,
+} from './chart';
 
 /** Synthetic month keys: `monthsFrom('2001-01', 300)` is the full 25-year span. */
 function monthsFrom(start: string, count: number): string[] {
@@ -62,6 +70,27 @@ describe('roundedTopBarPath', () => {
 
   it('shrinks the radius for very short columns', () => {
     expect(roundedTopBarPath(0, 98, 24, 2)).toContain('A2 2');
+  });
+});
+
+describe('frontierLabelSide', () => {
+  it('labels the collected side when it has room', () => {
+    expect(frontierLabelSide(400, 600)).toBe('left');
+  });
+
+  it('falls to the uncollected side when the front sits near the left edge', () => {
+    expect(frontierLabelSide(20, 600)).toBe('right');
+  });
+
+  it('drops the label rather than clipping it on a narrow chart', () => {
+    // 80px is the floor `MonthlyTrend` clamps the plot to; nothing fits either side.
+    expect(frontierLabelSide(40, 80)).toBeNull();
+    expect(frontierLabelSide(Number.NaN, 600)).toBeNull();
+  });
+
+  it('needs the full label width plus a gap, not just the label width', () => {
+    expect(frontierLabelSide(FRONTIER_LABEL_WIDTH, 600)).toBe('right');
+    expect(frontierLabelSide(FRONTIER_LABEL_WIDTH + 6, 600)).toBe('left');
   });
 });
 

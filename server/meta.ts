@@ -1,11 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { all, get, num, str } from './db';
+import { all, get, num, str, type Row } from './db';
 import type { Config } from './config';
 import {
   CPD_SOURCE_ID,
   CRIME_SOURCE_ID,
   KNOWN_TYPES,
   WARNINGS,
+  cpdBackfillWarning,
   describeType,
   importingCoverageWarning,
   partialCoverageWarning,
@@ -20,7 +21,7 @@ import {
   totals,
   type SerializeContext,
 } from './query';
-import type { Filters, View } from './validate';
+import { isValidDate, type Filters, type View } from './validate';
 
 export interface SourceRow {
   id: string;
@@ -78,24 +79,12 @@ function utc(value: string | null): string | null {
 }
 
 /**
- * Sanitized projection of the run ledger: no query URLs, cursors or private filters.
+ * Sanitized projection of one ledger row: no query URLs, cursors or private filters.
  * `reason` passes through a short-code allowlist, so stored free text can never surface.
  * A `running` run whose heartbeat has gone quiet is reported as an interrupted partial run
  * rather than leaving a source permanently "importing".
  */
-export function latestRun(db: DatabaseSync, sourceId: string, config: Config, now: Date): PublicRun | null {
-  const row = get(
-    db,
-    `SELECT id, status, started_at, heartbeat_at, finished_at, requested_from, requested_to,
-            page_budget, pages_committed, rows_seen, reason
-       FROM import_runs
-      WHERE source_id = ?
-      ORDER BY started_at DESC, rowid DESC
-      LIMIT 1`,
-    [sourceId],
-  );
-  if (!row) return null;
-
+function publicRun(row: Row, config: Config, now: Date): PublicRun {
   let status = String(row.status) as RunStatus;
   let reason = publicRunReason(str(row.reason));
   if (status === 'running') {
@@ -119,7 +108,134 @@ export function latestRun(db: DatabaseSync, sourceId: string, config: Config, no
   };
 }
 
+/**
+ * One ledger row: the sanitized projection that may travel, plus the two classifying values
+ * read out of the private replay material. The replay material itself stops here — nothing
+ * below this line ever puts a signature or a raw cursor into a response.
+ */
+interface LedgerEntry {
+  run: PublicRun;
+  /** `record_type` from the stored signature. '' is the broad traversal, and every crimes run. */
+  scope: string;
+  /** 'ASC' | 'DESC' as the collector normalizes them; null when the signature carries no order. */
+  sortdir: string | null;
+  frontierDate: string | null;
+}
+
+/**
+ * Private JSON is read defensively: an unreadable signature or cursor must never take
+ * /api/meta down. An unparseable signature reads as the broad scope, an unparseable cursor
+ * as no frontier — both are the conservative answer, since they understate coverage.
+ */
+function jsonObject(text: string | null): Record<string, unknown> | null {
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function ledgerEntry(row: Row, config: Config, now: Date): LedgerEntry {
+  const signature = jsonObject(str(row.query_signature));
+  const scope = typeof signature?.record_type === 'string' ? signature.record_type : '';
+  const rawDir = signature?.sortdir;
+  const sortdir = typeof rawDir === 'string' ? rawDir.trim().toUpperCase() : null;
+
+  // Only a strictly valid calendar date is published: a cursor holding '2026-02-30', a
+  // number or a date with trailing text is treated as no frontier at all.
+  const frontier = jsonObject(str(row.cursor))?.frontier_date;
+  const frontierDate =
+    typeof frontier === 'string' && isValidDate(frontier) ? frontier : null;
+
+  return { run: publicRun(row, config, now), scope, sortdir, frontierDate };
+}
+
+/** Every run of a source, newest first, so the first entry of a scope is that scope's latest. */
+function runLedger(db: DatabaseSync, sourceId: string, config: Config, now: Date): LedgerEntry[] {
+  return all(
+    db,
+    `SELECT id, status, started_at, heartbeat_at, finished_at, requested_from, requested_to,
+            page_budget, pages_committed, rows_seen, reason, query_signature, cursor
+       FROM import_runs
+      WHERE source_id = ?
+      ORDER BY started_at DESC, rowid DESC`,
+    [sourceId],
+  ).map((row) => ledgerEntry(row, config, now));
+}
+
+export function latestRun(db: DatabaseSync, sourceId: string, config: Config, now: Date): PublicRun | null {
+  return runLedger(db, sourceId, config, now)[0]?.run ?? null;
+}
+
 export type SourceStatus = 'not_imported' | 'importing' | 'partial' | 'ready' | 'failed' | 'unavailable';
+
+export type BackfillOrder = 'oldest_first' | 'newest_first';
+
+export interface SourceBackfill {
+  /** True only while an unfinished oldest-first pass leaves later records uncollected. */
+  inProgress: boolean;
+  order: BackfillOrder | null;
+  /** Oldest-first: the newest date the traversal has committed. Newest-first: the oldest. */
+  frontierDate: string | null;
+  /** Record types a separate scoped traversal has covered over every date, not every row. */
+  coveredTypes: string[];
+}
+
+/** Scope codes are published, so they pass a short-code allowlist like every other code. */
+const COVERED_TYPE_PATTERN = /^[A-Z]{2,12}$/;
+
+/** After the stale-heartbeat conversion, these are the statuses that leave work undone. */
+const UNFINISHED_STATUSES: ReadonlySet<RunStatus> = new Set<RunStatus>([
+  'running',
+  'partial',
+  'failed',
+]);
+
+/**
+ * The COVERAGE RUN is the source's latest broad-scope run — the traversal with no
+ * `record_type` in its signature, which is the one whose progress describes the source as a
+ * whole. A type-scoped pass covers a narrower population, so it must never be the run that
+ * decides the source's status: a finished TOW-only traversal would otherwise flip Find My Car
+ * to `ready` while the blank historical backfill is still years behind. Sources that have only
+ * ever run scoped passes fall back to their latest run, which is better than no status at all.
+ */
+function coverageEntry(entries: LedgerEntry[]): LedgerEntry | null {
+  return entries.find((entry) => entry.scope === '') ?? entries[0] ?? null;
+}
+
+/** Latest run per scope, newest first, so a later partial retry retracts an earlier claim. */
+function coveredTypes(entries: LedgerEntry[]): string[] {
+  const covered: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.scope === '' || seen.has(entry.scope)) continue;
+    seen.add(entry.scope);
+    if (!COVERED_TYPE_PATTERN.test(entry.scope)) continue;
+    if (entry.run.status === 'complete' && entry.run.reason === 'traversal_complete') {
+      covered.push(entry.scope);
+    }
+  }
+  return covered.sort();
+}
+
+function backfillFor(entries: LedgerEntry[]): SourceBackfill {
+  const coverage = coverageEntry(entries);
+  const order: BackfillOrder | null =
+    coverage?.sortdir === 'ASC' ? 'oldest_first' : coverage?.sortdir === 'DESC' ? 'newest_first' : null;
+  const unfinished = coverage !== null && UNFINISHED_STATUSES.has(coverage.run.status);
+
+  return {
+    // A descending sample collects the recent end first and makes no claim about the old
+    // end, so it is not an in-progress backfill in this sense; nor is a finished one.
+    inProgress: order === 'oldest_first' && unfinished,
+    order,
+    frontierDate: order === null ? null : (coverage?.frontierDate ?? null),
+    coveredTypes: coveredTypes(entries),
+  };
+}
 
 export interface SourceMeta {
   id: string;
@@ -137,7 +253,9 @@ export interface SourceMeta {
   coverage: string;
   freshnessTtlSeconds: number | null;
   staleCount: number;
+  /** Latest run of any scope, which is not necessarily the run `status` is derived from. */
   latestRun: PublicRun | null;
+  backfill: SourceBackfill;
 }
 
 function sourceFilters(sourceId: string): Filters {
@@ -191,13 +309,16 @@ export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, 
     );
   }
 
-  const run = latestRun(db, source.id, config, now);
+  const entries = runLedger(db, source.id, config, now);
+  const run = entries[0]?.run ?? null;
+  const coverage = coverageEntry(entries);
 
   return {
     id: source.id,
     name: source.name,
     url: source.url,
-    status: statusFor(run, rawTotals.total),
+    // Status follows the coverage run, not the latest run: see coverageEntry.
+    status: statusFor(coverage?.run ?? null, rawTotals.total),
     count: rawTotals.total,
     analyticsCount,
     lastUpdated: utc(lastUpdated),
@@ -210,6 +331,7 @@ export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, 
     freshnessTtlSeconds: source.freshnessTtlSeconds,
     staleCount,
     latestRun: run,
+    backfill: backfillFor(entries),
   };
 }
 
@@ -238,7 +360,11 @@ export function buildWarnings(
     if (source.id === CPD_SOURCE_ID) {
       warnings.push(WARNINGS.cpdOffsetPagination, WARNINGS.cpdStatusUnknown);
       if (meta.undated > 0) warnings.push(WARNINGS.cpdUndated);
-      if (meta.status === 'importing') warnings.push(WARNINGS.cpdBackfillInProgress);
+      // Keyed on the backfill itself, not on `importing`: a chunk that ended failed, or a
+      // heartbeat that went stale between chunks, does not mean the later records arrived.
+      if (meta.backfill.inProgress) {
+        warnings.push(cpdBackfillWarning(meta.backfill.frontierDate, meta.backfill.coveredTypes));
+      }
       if (meta.staleCount > 0) warnings.push(staleObservationWarning(source.name, meta.staleCount));
     }
     if (meta.status === 'partial' || meta.status === 'failed' || meta.status === 'unavailable') {
