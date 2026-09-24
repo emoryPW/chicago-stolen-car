@@ -700,11 +700,60 @@ still rising and per-type counts are provisional.
 Live meta at the time of writing: 504,422 records dated 1991-08-29 → 2026-09-20; crimes `ready`
 at 447,609; CPD `importing` at 56,830.
 
+### The ETA table above is wrong by ~4x (2026-09-24 00:45Z)
+
+The table at "From page 2,266" does not follow from the rate in its own paragraph. That
+paragraph measures **16.7 s/page all-in**; 9,860 pages at 16.7 s is 45.7 h — **1.9 days**, not
+the 8.0 days the table prints. The 27,881 row is off by more. Treat both rows as void.
+
+Recomputed from the ledger rather than carried forward. `first_seen_at` is written once per
+`commit_page` and never updated on replay, so the intervals between consecutive distinct values
+*are* the per-page cost — 2,935 of them, the whole run:
+
+| | seconds | |
+| --- | ---: | --- |
+| wall elapsed | 201,352 | 55.9 h |
+| actually collecting (gaps < 120 s) | 33,333 | 9.3 h |
+| throttle stalls (120 s – 30 min) | 11,984 | 3.3 h |
+| **machine asleep (8 events)** | **156,039** | **43.3 h — 77% of the run** |
+
+That gives **11.4 s/page clean, 15.4 s/page awake** (collecting + stalls) and 68.6 s/page all-in,
+at a **22.5% duty cycle**. The awake figure agrees with the 16.7 s/page the earlier paragraph
+measured; only the arithmetic downstream of it was wrong.
+
+**Depth does not penalise the traversal**, which the old projection assumed it would. Mean clean
+cost per 400-page bucket: 6, 6, 12, 16, 16, 12, 11, 7 s. It rises mid-run and comes back down —
+that is source load, not offset cost. Extrapolation beyond page ~2,950 is therefore unverified
+but has no observed trend against it.
+
+| From page 2,958 | Pages | Awake time | Wall clock at 22.5% duty |
+| --- | ---: | ---: | ---: |
+| all dated rows collected (12,126) | 9,168 | **1.6 days** | 7.3 days |
+| end of traversal (27,881) | 24,923 | **4.4 days** | 19.7 days |
+
+Sleep remains the schedule: keeping the machine awake is worth **5.7 days** on the page-12,126
+target and 15 days on the full one.
+
+**The lid closed again.** Contrary to what was reported earlier in this session, the machine was
+not awake continuously after 17:54Z. It slept **20:18:49Z → 00:31:10Z, 4.2 h**, resuming twelve
+minutes before this was written. Eight sleep events so far:
+
+```
+2026-09-21T17:56:57Z → 2026-09-22T05:36:29Z  11.66 h
+2026-09-22T05:38:24Z → 2026-09-22T08:44:01Z   3.09 h
+2026-09-22T08:57:13Z → 2026-09-22T18:41:36Z   9.74 h
+2026-09-22T18:41:36Z → 2026-09-22T22:16:13Z   3.58 h
+2026-09-22T22:57:20Z → 2026-09-23T00:20:14Z   1.38 h
+2026-09-23T08:12:49Z → 2026-09-23T14:05:07Z   5.87 h
+2026-09-23T14:05:38Z → 2026-09-23T17:54:35Z   3.82 h
+2026-09-23T20:18:49Z → 2026-09-24T00:31:10Z   4.21 h
+```
+
 ### Current position
 
-**Page 2,266 / 27,881 (8.13%), 45,320 rows seen**, run `979e18b8` running, driver PID 46784
-alive. 43,729 CPD rows loaded, spanning **1991-08-29 to 2026-09-20**; the ascending front sits
-at 2023-10. Python suite: **268 tests pass**.
+**Page 2,958 / 27,881 (10.6%), 59,020+ rows seen**, run `979e18b8` running, driver PID 46784
+alive, last page committed 5 s before this was written. Span **1991-08-29 to 2026-09-20**; the
+ascending front sits at **2024-01-17**. Suites: **268 Python, 152 TypeScript**.
 
 The run advances in bursts separated by source stalls of one to three chunks; the driver's
 failure counter resets on progress, so these do not accumulate toward the abandon threshold.
@@ -744,7 +793,12 @@ must stay on mains **with the lid open**, or with sleep disabled outright
 (`sudo pmset -a disablesleep 1`, reverted with `0` when the run finishes).
 
 Next task: keep the traversal awake toward page 12,126, at which point both tow types are
-complete — **8.0 days of awake time from page 2,266**, or 25 days of calendar time if the 32%
-duty cycle continues. Whether to spend a further **33 days awake / ~105 days wall** on the
-undated tail is an open question for the operator and **must not be decided by letting the run
-drift into it** — the traversal will cross page 12,126 and keep going unless stopped.
+complete — **1.6 days of awake time from page 2,958**, or 7.3 days of calendar time if the 22.5%
+duty cycle continues. Whether to spend a further **2.8 days awake / 12 days wall** on the undated
+tail is an open question for the operator and **must not be decided by letting the run drift into
+it** — the traversal will cross page 12,126 and keep going unless stopped.
+
+The earlier figures (8.0 / 25 / 33 / 105 days) were an arithmetic error downstream of a correct
+rate; see the recomputation above. The decision is roughly four times cheaper than it looked,
+which is an argument for finishing the whole traversal rather than stopping at 12,126 — but it
+is still the operator's call, and it has not been made.
