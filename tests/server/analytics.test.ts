@@ -248,6 +248,11 @@ describe('coverage metadata', () => {
     const { body } = await getJson(api, '/api/meta');
     const source = body.sources.find((entry: any) => entry.id === CPD_SOURCE);
     expect(source.status).toBe('importing');
+    // An in-flight backfill must say so: counts read mid-traversal are not proportionate to the
+    // finished archive, and the oldest-first ordering is why recent tow types look undercounted.
+    const warnings = body.warnings.join(' ');
+    expect(warnings).toMatch(/still in progress/i);
+    expect(warnings).toMatch(/oldest records first/i);
   });
 
   it('separates raw and analytics contributions per source', async () => {

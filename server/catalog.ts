@@ -104,12 +104,21 @@ export const WARNINGS = {
     'Many Find My Car stolen-vehicle rows have no tow date. Undated records are excluded whenever a date filter is applied.',
   cpdStatusUnknown:
     'Find My Car observations describe when a record was last seen in search results, not whether a vehicle is currently missing or held.',
+  // Only emitted while a Find My Car run is still importing. The ordering claim describes the
+  // blank historical traversal, which sorts by tow date ascending; revisit this wording if a
+  // descending or recency-first backfill is ever added.
+  cpdBackfillInProgress:
+    'The Find My Car historical backfill is still loading and collects oldest records first, so recent tows are underrepresented and record-type counts are provisional until it finishes.',
   approximateGeography:
     'Mapped positions are block-level: official block coordinates or a locally derived block centroid. They are not precise addresses and never impound locations.',
 } as const;
 
 export function partialCoverageWarning(sourceName: string): string {
   return `${sourceName}: the last import run did not finish its requested scope, so loaded coverage is explicitly partial.`;
+}
+
+export function importingCoverageWarning(sourceName: string): string {
+  return `${sourceName}: an import run is still in progress, so loaded coverage is incomplete and these counts will change.`;
 }
 
 export function staleObservationWarning(sourceName: string, staleCount: number): string {

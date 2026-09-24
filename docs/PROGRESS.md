@@ -661,6 +661,29 @@ that factor forward:
 **Sleep, not throttling, is now the schedule.** Keeping the machine awake on mains is worth
 about **17 days** on the page-12,126 target alone.
 
+### The site now says the backfill is mid-flight (2026-09-23 19:35Z)
+
+The operator asked why the site showed ~1k TOW records. The counts were right; the page simply
+never said that CPD collection was still running and loads oldest records first, so a viewer
+reading PVTTOW 53,725 against TOW 1,548 would reasonably conclude Chicago barely tows cars.
+
+`buildWarnings` covered `partial`, `failed` and `unavailable` but not `importing`, so a source
+actively backfilling produced no coverage warning at all. Added two, in `server/catalog.ts` and
+wired in `server/meta.ts:237-252`:
+
+- generic, for any importing source — coverage is still moving and these counts will change;
+- CPD-specific — the backfill loads oldest records first, so recent tows are underrepresented
+  and record-type counts are provisional until it finishes.
+
+The ordering claim is true of the blank ASC traversal and is commented as needing revision if a
+descending backfill is ever added. Verified live: `/api/meta` went from 8 warnings to 10, and
+the UI renders them through `src/components/WarningList.tsx`. The API contract in `docs/API.md`
+was updated to match. The existing "still reports importing while a run is heartbeating" test
+now asserts both strings. **268 Python tests, 143 TypeScript tests, clean `tsc --noEmit`.**
+
+The API server runs `npm start` (`tsx server/index.ts`, no watch), so it was restarted to pick
+this up; it logs to the ignored `data/server.log`.
+
 ### Current position
 
 **Page 2,266 / 27,881 (8.13%), 45,320 rows seen**, run `979e18b8` running, driver PID 46784

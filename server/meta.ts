@@ -7,6 +7,7 @@ import {
   KNOWN_TYPES,
   WARNINGS,
   describeType,
+  importingCoverageWarning,
   partialCoverageWarning,
   publicRunReason,
   staleObservationWarning,
@@ -237,10 +238,16 @@ export function buildWarnings(
     if (source.id === CPD_SOURCE_ID) {
       warnings.push(WARNINGS.cpdOffsetPagination, WARNINGS.cpdStatusUnknown);
       if (meta.undated > 0) warnings.push(WARNINGS.cpdUndated);
+      if (meta.status === 'importing') warnings.push(WARNINGS.cpdBackfillInProgress);
       if (meta.staleCount > 0) warnings.push(staleObservationWarning(source.name, meta.staleCount));
     }
     if (meta.status === 'partial' || meta.status === 'failed' || meta.status === 'unavailable') {
       warnings.push(partialCoverageWarning(source.name));
+    }
+    // A run still in flight is not partial coverage — it is coverage that is still moving, and
+    // counts read mid-traversal are not proportionate to the finished archive.
+    if (meta.status === 'importing') {
+      warnings.push(importingCoverageWarning(source.name));
     }
   }
   return Array.from(new Set(warnings));
