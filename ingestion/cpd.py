@@ -19,7 +19,9 @@ Two layers of checking:
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from datetime import date
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -27,7 +29,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import CPD_SOURCE_ID
 from .crimes import chicago_today
-from .db import EventRecord, Run, commit_page, ensure_salt, finish_run, resume_or_start_run
+from .db import EventRecord, Run, commit_page, ensure_salt, finish_run, resume_or_start_run, utcnow
 from .http_client import AccessDenied, HttpClient, RequestFailed
 from .normalize import (
     ParseError,
@@ -60,6 +62,30 @@ DEFAULT_SORTDIR = "DESC"
 # answer to a search that genuinely matches nothing, and also what it emits when it fails
 # transiently mid-traversal; only the caller's page context tells the two apart.
 NO_RESULTS_MARKER = "No Results Found"
+
+# One unreadable page, and how long to wait before believing it.
+#
+# Probed 2026-09-24 with a fresh read-only client: the source answers HTTP 500, in about a
+# second, for any results page that contains one particular record, while the pages either
+# side of it return 200 with their 20 rows. Seen at TOW DESC page 386 (385 and 387-389 fine)
+# and at TOW ASC page 2502 (2499-2501 fine); both sit inside the dense tow date 2026-08-03.
+# The fault follows the row, not the offset, so the page that fails moves as tows are added
+# and released.
+#
+# Before this the collector could not get past such a page at all. It replays its last
+# committed page at the start of every invocation, so the TOW-only DESC pass (run 61e59c40)
+# crept 383 -> 384 -> 386 and then stalled for 1.7 hours over 25 chunks: each chunk replayed
+# page 386, took three HTTP 500s in about 20 s, exited 5, and the supervisor backed off. At 12
+# strikes it would have abandoned a healthy run over 20 rows.
+#
+# A transient 500 must never cost rows, so a forward page is only skipped on evidence that the
+# page and not the source is broken: its neighbour reads, and it still answers 500 after this
+# wait. The wait uses the client's own sleeper, so nothing in the tests waits.
+UNREADABLE_RECHECK_SECONDS = 60.0
+
+# Per run. One or two unreadable pages is the upstream fault above; ten is something larger,
+# and guessing at it silently would publish a collection with holes nobody chose.
+MAX_SKIPPED_PAGES = 10
 
 
 class TransientSourceFault(ParseError):
@@ -648,6 +674,86 @@ def dated_row_count(rows: Sequence[Dict[str, Optional[str]]]) -> int:
     return sum(1 for row in rows if squash(row.get("tow_date")))
 
 
+def parse_skipped_pages(value: Any) -> List[Dict[str, Any]]:
+    """The skipped-page list from a stored cursor, ignoring anything not shaped like one.
+
+    Read the same way ``db.parse_dormant_gaps`` reads its own: a malformed private record is
+    not worth halting a multi-day traversal for. Dropping an entry loses a disclosure, so the
+    shape accepted here is the shape the server is told to validate, and nothing else.
+    """
+    kept: List[Dict[str, Any]] = []
+    if not isinstance(value, list):
+        return kept
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        page = item.get("page")
+        # bool is an int in Python; a page number that is True is not a page number.
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            continue
+        after = item.get("after_date")
+        at = item.get("at")
+        kept.append(
+            {
+                "page": page,
+                "after_date": after if isinstance(after, str) else None,
+                "at": at if isinstance(at, str) else None,
+            }
+        )
+    return kept
+
+
+def neighbour_reads(
+    client: HttpClient, page: int, record_type: Optional[str], direction: str
+) -> bool:
+    """Whether the page after an unreadable one serves an ordinary results page with rows.
+
+    This is the whole evidence for calling one page broken rather than the source unavailable.
+    Anything short of a page that parses, agrees with the request and carries rows is not that
+    evidence, so the caller keeps its original failure and the existing retry policy applies.
+    An access refusal is never swallowed here; it halts the run as it always has.
+    """
+    try:
+        parsed = parse_results(client.get(build_url(page, record_type, direction)).body)
+        validate_page(parsed, page, record_type)
+    except (ParseError, RequestFailed):
+        return False
+    return bool(parsed.rows)
+
+
+def store_unreadable_record(
+    conn,
+    run: Run,
+    skipped_pages: Sequence[Dict[str, Any]],
+    replay_unreadable: int,
+) -> None:
+    """Writes what this run could not read into its cursor when no page will carry it.
+
+    A skip and an unreadable replay normally ride into the cursor on the next ``commit_page``
+    checkpoint. A run can finish without one - the page after the skip came back empty, or the
+    skipped page was the last page of the traversal - and review found that dropped the record
+    on the floor (2026-09-24). A complete run is never resumed, so nothing would ever have said
+    those rows were missing and the scope would have counted as fully covered.
+
+    Only a run finishing ``complete`` writes this. A partial run keeps its checkpoint before
+    the page it could not read, so the next invocation meets that page again and records it
+    then - or collects it, if the source has recovered. Writing it here as well would count
+    the same page twice, or claim a loss the resume goes on to disprove.
+    """
+    checkpoint = dict(run.cursor)
+    if skipped_pages:
+        checkpoint["skipped_pages"] = [dict(entry) for entry in skipped_pages]
+    if replay_unreadable:
+        checkpoint["replay_unreadable"] = replay_unreadable
+    if checkpoint == run.cursor:
+        return
+    run.cursor = checkpoint
+    conn.execute(
+        "UPDATE import_runs SET cursor = ? WHERE id = ?",
+        (json.dumps(checkpoint, sort_keys=True), run.id),
+    )
+
+
 def import_cpd(
     conn,
     client: HttpClient,
@@ -692,11 +798,22 @@ def import_cpd(
     repeats = int(run.cursor.get("repeats") or 0)
     already_held = int(run.cursor.get("already_held") or 0)
     counted_from = run.cursor.get("counted_from_page")
+    # Dated rows on the last committed page. Past the dated range the frontier stays on the last
+    # dated day, so a page skipped there is not "near" that day and records no date (review,
+    # 2026-09-24). A legacy cursor has no count; its frontier is unset anyway.
+    last_dated = run.cursor.get("last_page_dated_rows")
     # Established by the resume itself: the stretches in which another scope's pass, and not
     # this run, was the collector writing. Carried through every checkpoint this run stores,
     # and left out while there are none, so an uninterrupted traversal's cursor keeps exactly
     # the shape it has always had.
     dormant_gaps = run.dormant_gaps
+    # Pages the source would not serve at all (see UNREADABLE_RECHECK_SECONDS). Both are
+    # carried through every checkpoint, like dormant_gaps, and left out of the checkpoint
+    # while there is nothing to say, so an ordinary cursor keeps exactly the shape it has.
+    skipped_pages = parse_skipped_pages(run.cursor.get("skipped_pages"))
+    replay_unreadable = int(run.cursor.get("replay_unreadable") or 0)
+    # The client's own sleeper, so an injected one keeps the recheck out of the tests' clock.
+    pause = getattr(client, "sleep", None) or time.sleep
     pages = 0
     status, reason = "partial", "interrupted"
     total_count: Optional[int] = None
@@ -710,7 +827,80 @@ def import_cpd(
                 status, reason = "partial", "budget_reached"
                 break
 
-            response = client.get(build_url(page, record_type, direction))
+            try:
+                response = client.get(build_url(page, record_type, direction))
+            except RequestFailed as failure:
+                # Only an all-500 failure is the one-unreadable-page fault. A mixed run of
+                # timeouts, 502s or 429s is the ordinary transient shape and keeps its
+                # ordinary ending.
+                if not failure.all_server_error_500:
+                    raise
+                if page == replay_page:
+                    # (a) The replay re-fetches a page this run already committed, so the
+                    # rows it was committed with are held and the run can go on from here.
+                    # Refusing to pass it cost run 61e59c40 1.7 hours over 25 chunks and
+                    # would have abandoned it at 12 strikes.
+                    #
+                    # It is not free, though, and review caught this code saying it was
+                    # (2026-09-24). The page as committed cannot have held the unrenderable
+                    # record - it would have answered 500 then too - so that record has
+                    # shifted onto it since, and rows shifting with it are exactly what the
+                    # replay exists to catch: ascending, a release ahead of the frontier
+                    # moves rows up onto this page, and they are never served again. So this
+                    # is a loss like a skipped page. It is counted separately because most of
+                    # the page is held either way, and /api/meta discloses both.
+                    replay_unreadable += 1
+                    replay_page = None
+                    log(
+                        "[cpd] replay of page {} unreadable (HTTP 500 on every attempt); the "
+                        "rows it was committed with are held, but up to {} rows that shifted "
+                        "onto it since are missing from this run; continuing at page "
+                        "{}".format(page, PAGE_SIZE, page + 1)
+                    )
+                    page += 1
+                    continue
+                # (b) A forward page holds rows nothing has committed yet, so it is never
+                # given up on the strength of one bad minute. Two independent things have to
+                # agree that this page and not the source is broken.
+                if not neighbour_reads(client, page + 1, record_type, direction):
+                    raise
+                log(
+                    "[cpd] page {} answered HTTP 500 on every attempt but page {} reads; "
+                    "rechecking in {:.0f}s before anything is skipped".format(
+                        page, page + 1, UNREADABLE_RECHECK_SECONDS
+                    )
+                )
+                pause(UNREADABLE_RECHECK_SECONDS)
+                try:
+                    response = client.get(build_url(page, record_type, direction))
+                except RequestFailed as recheck_failure:
+                    if not recheck_failure.all_server_error_500:
+                        raise
+                    if len(skipped_pages) >= MAX_SKIPPED_PAGES:
+                        # (d) One page the source cannot serve is the known fault; ten is a
+                        # different problem, and carrying on would quietly publish a
+                        # collection full of holes nobody decided to accept.
+                        raise TransientSourceFault(
+                            "{} results pages have already been skipped as unreadable in this "
+                            "run; stopping instead of skipping more".format(len(skipped_pages))
+                        )
+                    skipped_pages = skipped_pages + [
+                        {
+                            "page": page,
+                            "after_date": frontier if last_dated != 0 else None,
+                            "at": utcnow(),
+                        }
+                    ]
+                    log(
+                        "[cpd] page {} skipped: unreadable (HTTP 500 on every attempt, twice, "
+                        "{:.0f}s apart), so up to {} rows on it are missing from this "
+                        "run".format(page, UNREADABLE_RECHECK_SECONDS, PAGE_SIZE)
+                    )
+                    page += 1
+                    continue
+                # It was a bad minute after all. The neighbour probe is discarded; the loop
+                # fetches page + 1 again in its own turn.
+                log("[cpd] page {} read on the recheck; no rows skipped".format(page))
             try:
                 parsed = parse_results(response.body)
             except TransientSourceFault:
@@ -741,7 +931,13 @@ def import_cpd(
             dated = dated_row_count(parsed.rows)
 
             def page_cursor(
-                census, page=page, replayed=replayed, reached=page_frontier, dated=dated
+                census,
+                page=page,
+                replayed=replayed,
+                reached=page_frontier,
+                dated=dated,
+                skipped=list(skipped_pages),
+                unreadable_replays=replay_unreadable,
             ):
                 # Built inside the page transaction from the census taken before the upsert,
                 # so the counters and the rows they describe commit together or not at all.
@@ -760,6 +956,10 @@ def import_cpd(
                 }
                 if dormant_gaps:
                     checkpoint["dormant_gaps"] = dormant_gaps
+                if skipped:
+                    checkpoint["skipped_pages"] = skipped
+                if unreadable_replays:
+                    checkpoint["replay_unreadable"] = unreadable_replays
                 return checkpoint
 
             commit_page(conn, run, records, salt, False, page_cursor, public_id)
@@ -777,6 +977,7 @@ def import_cpd(
                     )
                 )
             frontier = written["frontier_date"]
+            last_dated = written["last_page_dated_rows"]
             repeats = int(written["repeats"])
             already_held = int(written["already_held"])
             counted_from = written["counted_from_page"]
@@ -803,6 +1004,10 @@ def import_cpd(
         finish_run(conn, run, "partial", "interrupted")
         raise
 
+    # A traversal that ends without one more checkpoint would take the record of what it could
+    # not read away with it, and a complete run is never resumed to rebuild it.
+    if status == "complete":
+        store_unreadable_record(conn, run, skipped_pages, replay_unreadable)
     finish_run(conn, run, status, reason)
     return {
         "run_id": run.id,

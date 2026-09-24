@@ -976,6 +976,122 @@ lsof -tiTCP:3001 -sTCP:LISTEN            # PID to stop before restarting
 nohup npm start >> data/server.log 2>&1 < /dev/null &
 ```
 
+Keep the machine on mains with the lid open throughout. (Superseded by the restart commands in
+the next section.)
+
+## One record the source will not render (2026-09-24, branch `fix/unreadable-page`)
+
+### Incident
+
+The TOW DESC pass (run `61e59c40`) stopped advancing at page 386:
+
+- Its pages went 383 → 384 → 386, then it **stalled for 1.7 hours across 25 chunks**.
+- Each chunk replayed committed page 386, got three HTTP 500s in about 20 s, and exited 5
+  (`failed/request_failed`). `traverse` backed off to 600 s. It would have abandoned the run
+  at 12 strikes.
+- At the stall the run had 406 pages committed, frontier 2026-08-03, and about 9k TOW rows.
+
+A read-only probe with a fresh client isolated the cause:
+
+| Direction | Page answering HTTP 500 | Neighbouring pages (all 200, 20 rows) |
+| --- | --- | --- |
+| TOW DESC | 386 | 385, 387–389 |
+| TOW ASC | 2,502 | 2,499–2,501 |
+
+Both failing pages sit inside tow date 2026-08-03. One record makes any page that contains it
+fail, and that page moves as the list shifts. Details are in `docs/SOURCES.md`, section
+"2026-09-24: one record the source will not render". The blank ASC traversal would have hit
+the same wall near August 2026.
+
+What was done at the time:
+- At 06:27:40Z, one TERM went to `traverse`; it exited at 06:32:43Z with no new chunk.
+- At 06:32:59Z the blank ASC run `979e18b8` was resumed with no `--refresh`. It kept its ID,
+  replayed page 4185, reached 4189, and has frontier 2024-07-17.
+- Run `61e59c40` is parked `failed/request_failed` at `committed_page` 386 and stays resumable.
+
+### What changed
+
+The coders were claude-opus-5 agents at high effort, followed by three adversarial reviewers
+(data loss, live-resume compatibility, privacy/API) and a fixer. All of it was coordinated by
+Opus 5.5.
+
+- **`ingestion/http_client.py`:** `RequestFailed.statuses` records each failed attempt's HTTP
+  status, or None for a transport failure. `all_server_error_500` is true only when every
+  attempt returned 500. The message text and retry policy are unchanged.
+- **`ingestion/cpd.py`:**
+  - *Replay tolerance.* When the replay of the committed page gets all-500, the run continues
+    at the next page and counts the event in private cursor key `replay_unreadable`. This is
+    not loss-free: rows that shifted onto that page since it was committed go unread.
+  - *Forward skip.* When a forward page P gets all-500:
+    1. It probes P+1. If P+1 is not a valid page with rows, the original failure is raised
+       unchanged.
+    2. It waits 60 s and retries P.
+    3. Only if P is still all-500 does it record `{"page", "after_date", "at"}` in private
+       cursor key `skipped_pages` and continue.
+  - *Bound.* At most 10 skips per run, then `failed/source_fault`.
+  - *Cursor shape.* Both keys are left out while empty, so an untroubled cursor keeps its
+    exact shape. A run that completes without another checkpoint still writes them.
+  - *Undated tail.* `after_date` is null when the last committed page was all undated.
+- **`ingestion/traverse.py`:** `skipped_pages=N` and `replay_unreadable=N` are added to the
+  progress line only when non-zero. Decisions are unchanged, because a skip advances the
+  committed page.
+- **`server/meta.ts` and `server/catalog.ts`:** one aggregate CPD warning: "Find My Car
+  returned a server error for N results page(s) … up to N×20 records near {dates} are
+  missing". For each scope it counts skips and unreadable replays over the latest run and the
+  last finished traversal. Page numbers and cursor keys are never published.
+- **Docs:** `docs/API.md` and `docs/SOURCES.md` (incident, handling, and two residual limits:
+  a poison row on the very last page still stalls, and heavy intermittent 500s could cause
+  false skips, which the bound caps and the warning discloses).
+
+Review findings that were fixed:
+- A skip was lost when the run completed straight after it.
+- Unreadable replays were never disclosed.
+- A later short run erased an earlier pass's disclosure.
+- The "nothing is lost" wording was an overclaim.
+- The failure reason in the incident text was wrong (`request_failed`, not `source_fault`).
+- An undated-tail skip was labelled with the last dated day.
+
+Considered and not changed:
+- If page 1 of a fresh run gets a transient "No Results Found" on its recheck, it ends
+  `no_results`, which is the same as before this change.
+- Rolling back to the old code would drop the two new keys at its next checkpoint.
+
+### Verification
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`: 391 OK (351 before).
+- `npm test`: 239 passed (211 before). `npm run build`: clean.
+- The worktree server ran against a `.backup` copy of the live DB on port 3099, with one
+  synthetic skip injected into the copy:
+  - `/api/meta` and `/api/summary` both carried "…1 results page … up to 20 records near
+    2026-08-03 are missing…".
+  - The serialized JSON contained none of `skipped_pages`, `committed_page`,
+    `replay_unreadable`, `after_date` or the page number.
+  - The server was stopped by PID and the copy deleted.
+
+### Deploy and restart commands
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+# 1. Stop the running traversal (see "Stopping ingestion traverse"): TERM traverse once,
+#    then TERM the collector once; wait until pgrep is empty.
+pgrep -fl "ingestion (traverse|cpd)"
+# 2. Fast-forward this checkout to the fix branch and push (fast-forward only).
+git fetch origin && git merge --ff-only origin/fix/unreadable-page && git push origin build/initial-platform
+# 3. Restart the API by PID (no watch mode).
+kill <pid from: lsof -tiTCP:3001 -sTCP:LISTEN>; nohup npm start >> data/server.log 2>&1 < /dev/null &
+# 4. Finish the TOW pass first. This resumes 61e59c40; no --refresh.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --type TOW --sortdir DESC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+# 5. After it logs TRAVERSAL COMPLETE, resume the blank traversal. This resumes 979e18b8;
+#    never pass --refresh.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+```
+
+Expect the TOW resume to log either "replay of page 386 unreadable …" or a clean replay. The
+record will have drifted by then. If it drifted, a later page logs "rechecking in 60s", then
+"page N skipped …". `/api/meta` then carries the aggregate warning.
+
 Keep the machine on mains with the lid open throughout.
 
 Next task: **F, D1 recovery probe.** Check whether Find My Car accepts a second sort key or any

@@ -116,11 +116,21 @@ export const WARNINGS = {
 } as const;
 
 /** "Tow", "Tow and Private Tow", "Tow, Private Tow and Repossession". */
-function joinLabels(codes: readonly string[]): string {
-  const labels = codes.map((code) => describeType(code).label);
-  if (labels.length <= 1) return labels.join('');
-  return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
+function joinList(items: readonly string[]): string {
+  if (items.length <= 1) return items.join('');
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
+
+function joinLabels(codes: readonly string[]): string {
+  return joinList(codes.map((code) => describeType(code).label));
+}
+
+/**
+ * Find My Car serves a fixed 20 rows per results page (docs/SOURCES.md), so an unreadable
+ * page is a loss of *up to* 20 records — the last page of a traversal holds fewer, and a
+ * skipped page's rows may also have been served at another offset by the same live pagination.
+ */
+export const CPD_PAGE_SIZE = 20;
 
 /**
  * The standing explanation for why recent months, and municipal tows above all, read low:
@@ -153,6 +163,40 @@ export function cpdBackfillWarning(
   return (
     `${base} A separate pass over every date has collected ${joinLabels(coveredTypes)} records, ` +
     'subject to the same offset-pagination caveat.'
+  );
+}
+
+/**
+ * A results page the source will not render.
+ *
+ * Probed 2026-09-24 with a fresh read-only client: Find My Car answers HTTP 500 in about a
+ * second for any results page that happens to contain one particular record, while its
+ * neighbours return 200 with 20 rows each. Seen at a TOW DESC page and again at a TOW ASC
+ * page, both inside the dense tow date 2026-08-03. The fault follows the row, not the offset,
+ * so the failing page moves as tows are added and released. Before this, the collector
+ * replayed its committed page at every resume and could never advance past such a page: the
+ * TOW pass stalled for 1.7 hours across 25 chunks on one of them.
+ *
+ * The collector now skips a page only on page-specific evidence (a neighbour that reads fine
+ * plus a recheck a minute later) and records the skip in its private cursor. It also carries
+ * on when the page it re-fetches at a resume will not render, and that is a loss of the same
+ * kind: the page as committed cannot have held the unrenderable record, so the record has
+ * moved onto it since and was never read. `pageCount` covers both, which is why it counts
+ * pages rather than skips.
+ *
+ * Either way the hole is real, so it is disclosed — in aggregate only. Page numbers stay
+ * internal like every other cursor value; what a reader needs is how much is missing and
+ * roughly when.
+ */
+export function unreadablePagesWarning(
+  pageCount: number,
+  nearDates: readonly string[] = [],
+): string {
+  const pages = pageCount === 1 ? '1 results page' : `${pageCount} results pages`;
+  const near = nearDates.length === 0 ? '' : ` near ${joinList(nearDates)}`;
+  return (
+    `Find My Car returned a server error for ${pages} that could not be read after repeated ` +
+    `attempts, so up to ${pageCount * CPD_PAGE_SIZE} records${near} are missing from this collection.`
   );
 }
 

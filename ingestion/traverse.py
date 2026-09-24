@@ -173,6 +173,17 @@ def _signature(text: Optional[str]) -> Optional[Dict[str, Any]]:
     return parsed if isinstance(parsed, dict) else None
 
 
+def skipped_page_count(value: Any) -> int:
+    """How many pages this run recorded as unreadable - the count only, never the pages.
+
+    The collector skips a results page the source answers HTTP 500 for on every attempt, twice
+    over, while its neighbour reads (see ingestion/cpd.py). A skip advances the checkpoint, so
+    it already counts as progress here and needs no policy of its own; it does need saying out
+    loud in the progress line, because it is rows this traversal will not have.
+    """
+    return len(value) if isinstance(value, list) else 0
+
+
 def run_state(
     db_path: str, record_type: str = "", sortdir: str = "ASC"
 ) -> Optional[Dict[str, Any]]:
@@ -227,6 +238,8 @@ def run_state(
             "last_page_dated_rows": cursor.get("last_page_dated_rows"),
             "repeats": cursor.get("repeats"),
             "already_held": cursor.get("already_held"),
+            "skipped_pages": skipped_page_count(cursor.get("skipped_pages")),
+            "replay_unreadable": cursor.get("replay_unreadable"),
             "cpd_rows": events["rows_held"], "oldest": events["oldest"], "newest": events["newest"],
         }
     return None
@@ -442,6 +455,12 @@ def progress_line(
         parts.append(
             "repeats={} already_held={}".format(state["repeats"], state.get("already_held"))
         )
+    # Only when there is something to report: an untroubled traversal's line stays as it was,
+    # and a line that grows is a line an operator reads.
+    if state.get("skipped_pages"):
+        parts.append("skipped_pages={}".format(state["skipped_pages"]))
+    if state.get("replay_unreadable"):
+        parts.append("replay_unreadable={}".format(state["replay_unreadable"]))
     parts.append("elapsed={:.1f}h awake / {:.1f}h wall".format(awake, wall))
     return " ".join(parts)
 

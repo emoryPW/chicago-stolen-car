@@ -15,7 +15,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import USER_AGENT
 
@@ -52,9 +52,33 @@ _CAPTCHA_MARKERS = (
 
 
 class RequestFailed(RuntimeError):
-    """A request kept failing after the bounded retry budget."""
+    """A request kept failing after the bounded retry budget.
+
+    ``statuses`` is the HTTP status of every attempt, in the order they were made, with None
+    where the attempt never reached a response at all - a timeout, a reset connection, a DNS
+    failure. Callers need it to tell one broken page apart from a source that is down: on
+    2026-09-24 Find My Car answered HTTP 500 in about a second for the one results page that
+    held a particular record while its neighbours served their rows normally, and the message
+    text alone could not say so. Empty by default, so a RequestFailed raised anywhere else
+    carries no claim about what happened.
+
+    Nothing here records the URL or the source's own error text.
+    """
 
     reason = "request_failed"
+
+    def __init__(self, *args, statuses: Sequence[Optional[int]] = ()):
+        super().__init__(*args)
+        self.statuses: Tuple[Optional[int], ...] = tuple(statuses)
+
+    @property
+    def all_server_error_500(self) -> bool:
+        """True only when every attempt was made and every one of them answered exactly 500.
+
+        A single non-500 attempt - another 5xx, a 429, a timeout - makes this False: those are
+        the shapes of a source having a bad minute, not of one page the source cannot serve.
+        """
+        return bool(self.statuses) and all(status == 500 for status in self.statuses)
 
 
 class AccessDenied(RuntimeError):
@@ -139,6 +163,8 @@ class HttpClient:
         raised from here carries the request URL or the source's own error text.
         """
         last_error: Optional[BaseException] = None
+        # One entry per attempt that failed, so the caller can read what kind of failure it was.
+        statuses: List[Optional[int]] = []
         for attempt in range(1, self.max_attempts + 1):
             wait_hint: Optional[float] = None
             self._throttle()
@@ -159,16 +185,21 @@ class HttpClient:
             except urllib.error.HTTPError as error:
                 if error.code in (401, 403):
                     raise AccessDenied("source refused access with status {}".format(error.code))
+                statuses.append(error.code)
                 if error.code == 429 or 500 <= error.code < 600:
                     last_error = error
                     if error.code in (429, 503):
                         wait_hint = retry_after_seconds(error)
                 else:
-                    raise RequestFailed("request failed with status {}".format(error.code))
+                    raise RequestFailed(
+                        "request failed with status {}".format(error.code), statuses=statuses
+                    )
             except urllib.error.URLError as error:
+                statuses.append(None)
                 last_error = error
             except _TRANSIENT_ERRORS as error:
                 # Read timeouts and mid-response disconnects: retry, never a raw traceback.
+                statuses.append(None)
                 last_error = error
 
             if attempt < self.max_attempts:
@@ -178,5 +209,6 @@ class HttpClient:
         raise RequestFailed(
             "request failed after {} attempts ({})".format(
                 self.max_attempts, type(last_error).__name__ if last_error else "unknown"
-            )
+            ),
+            statuses=statuses,
         )

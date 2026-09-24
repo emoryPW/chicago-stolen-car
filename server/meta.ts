@@ -12,6 +12,7 @@ import {
   partialCoverageWarning,
   publicRunReason,
   staleObservationWarning,
+  unreadablePagesWarning,
 } from './catalog';
 import {
   buildWhere,
@@ -120,7 +121,21 @@ interface LedgerEntry {
   /** 'ASC' | 'DESC' as the collector normalizes them; null when the signature carries no order. */
   sortdir: string | null;
   frontierDate: string | null;
+  /** How many pages this run could not read, and the dates they sat near. Never their numbers. */
+  unreadable: UnreadablePages;
 }
+
+/**
+ * The aggregate read of the private unreadable-page record. The page numbers in that record
+ * stop at the parse: only the count and the frontier dates recorded beside them travel any
+ * further, because a page number is a cursor value and cursor values are not published.
+ */
+interface UnreadablePages {
+  count: number;
+  nearDates: string[];
+}
+
+const NO_UNREADABLE_PAGES: UnreadablePages = { count: 0, nearDates: [] };
 
 /**
  * Private JSON is read defensively: an unreadable signature or cursor must never take
@@ -138,19 +153,68 @@ function jsonObject(text: string | null): Record<string, unknown> | null {
   }
 }
 
+/**
+ * The two private records of a page the source would not render, read together because they
+ * are the same loss to a reader.
+ *
+ * `skipped_pages` is a list of `{page, after_date, at}` the collector appends to when it
+ * abandons a forward page. `replay_unreadable` counts the times the page the collector
+ * re-fetched at a resume answered 500 on every attempt and the run went on past it. That
+ * second one is a loss too, and review nearly let it pass as free: a page that answers 500
+ * can never have been the page that was committed, so an unreadable replay means the record
+ * the source cannot render has shifted onto it since — that record, and whatever moved with
+ * it, was never read (2026-09-24).
+ *
+ * Both are read as defensively as the frontier date: anything that is not a list of objects
+ * carrying a real page number, or a positive whole count, contributes nothing, and an
+ * `after_date` that is not a strictly valid calendar date is dropped while the skip itself
+ * still counts — a page is missing whether or not its date is legible. Understating a loss
+ * would be the wrong failure here, but inventing one is worse.
+ */
+function unreadablePages(cursor: Record<string, unknown> | null): UnreadablePages {
+  let count = 0;
+  const dates = new Set<string>();
+
+  const raw = cursor?.skipped_pages;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.page !== 'number' || !Number.isInteger(entry.page) || entry.page < 1) continue;
+      count += 1;
+      const after = entry.after_date;
+      if (typeof after === 'string' && isValidDate(after)) dates.add(after);
+    }
+  }
+
+  // An unreadable replay records no date of its own; it still cost up to a page of records.
+  const replays = cursor?.replay_unreadable;
+  if (typeof replays === 'number' && Number.isInteger(replays) && replays > 0) count += replays;
+
+  if (count === 0) return NO_UNREADABLE_PAGES;
+  return { count, nearDates: Array.from(dates).sort() };
+}
+
 function ledgerEntry(row: Row, config: Config, now: Date): LedgerEntry {
   const signature = jsonObject(str(row.query_signature));
   const scope = typeof signature?.record_type === 'string' ? signature.record_type : '';
   const rawDir = signature?.sortdir;
   const sortdir = typeof rawDir === 'string' ? rawDir.trim().toUpperCase() : null;
 
+  const cursor = jsonObject(str(row.cursor));
   // Only a strictly valid calendar date is published: a cursor holding '2026-02-30', a
   // number or a date with trailing text is treated as no frontier at all.
-  const frontier = jsonObject(str(row.cursor))?.frontier_date;
+  const frontier = cursor?.frontier_date;
   const frontierDate =
     typeof frontier === 'string' && isValidDate(frontier) ? frontier : null;
 
-  return { run: publicRun(row, config, now), scope, sortdir, frontierDate };
+  return {
+    run: publicRun(row, config, now),
+    scope,
+    sortdir,
+    frontierDate,
+    unreadable: unreadablePages(cursor),
+  };
 }
 
 /** Every run of a source, newest first, so the first entry of a scope is that scope's latest. */
@@ -206,19 +270,75 @@ function coverageEntry(entries: LedgerEntry[]): LedgerEntry | null {
   return entries.find((entry) => entry.scope === '') ?? entries[0] ?? null;
 }
 
+/**
+ * One entry per scope: the latest run of each, since `entries` arrives newest first. This is
+ * what a *claim* about a scope rests on — a later partial retry retracts an earlier
+ * completion claim, because the latest attempt is the one that describes the scope now.
+ *
+ * It is not what a *loss* rests on; see `standingTraversals`.
+ */
+function latestPerScope(entries: LedgerEntry[]): LedgerEntry[] {
+  const seen = new Set<string>();
+  return entries.filter((entry) => {
+    if (seen.has(entry.scope)) return false;
+    seen.add(entry.scope);
+    return true;
+  });
+}
+
 /** Latest run per scope, newest first, so a later partial retry retracts an earlier claim. */
 function coveredTypes(entries: LedgerEntry[]): string[] {
-  const covered: string[] = [];
-  const seen = new Set<string>();
+  return latestPerScope(entries)
+    .filter(
+      (entry) =>
+        entry.scope !== '' &&
+        COVERED_TYPE_PATTERN.test(entry.scope) &&
+        entry.run.status === 'complete' &&
+        entry.run.reason === 'traversal_complete',
+    )
+    .map((entry) => entry.scope)
+    .sort();
+}
+
+/**
+ * The runs whose losses still stand, per scope: the scope's latest run, and the last run of
+ * it that finished a traversal.
+ *
+ * The latest run alone is not enough, which review caught before this shipped (2026-09-24). A
+ * finished pass that skipped a page leaves a hole that is still in the database afterwards,
+ * and a later one-page sample of the same scope — `--refresh --max-pages 1`, the run an
+ * operator makes to check a filter, as on 2026-09-20 — neither fills that hole nor knows
+ * about it. Taking only the latest run let such a sample erase the disclosure while the
+ * records were still missing. A scope genuinely traversed again clears it as it should: that
+ * later pass is both the latest run and the latest finished one, so only its own skips count.
+ */
+function standingTraversals(entries: LedgerEntry[]): LedgerEntry[] {
+  const standing = new Set<LedgerEntry>(latestPerScope(entries));
+  const finished = new Set<string>();
   for (const entry of entries) {
-    if (entry.scope === '' || seen.has(entry.scope)) continue;
-    seen.add(entry.scope);
-    if (!COVERED_TYPE_PATTERN.test(entry.scope)) continue;
-    if (entry.run.status === 'complete' && entry.run.reason === 'traversal_complete') {
-      covered.push(entry.scope);
-    }
+    if (finished.has(entry.scope)) continue;
+    if (entry.run.status !== 'complete' || entry.run.reason !== 'traversal_complete') continue;
+    finished.add(entry.scope);
+    standing.add(entry);
   }
-  return covered.sort();
+  return Array.from(standing);
+}
+
+/**
+ * Every page the source refused to render across the traversals that still stand, summed over
+ * scopes: the broad backfill and a type-scoped pass are separate collections, and a page
+ * missing from either is missing from what the site holds. Aggregate only — a count and the
+ * dates the losses sat near, never which pages or which run.
+ */
+function unreadablePagesAcrossScopes(entries: LedgerEntry[]): UnreadablePages {
+  let count = 0;
+  const dates = new Set<string>();
+  for (const entry of standingTraversals(entries)) {
+    count += entry.unreadable.count;
+    for (const date of entry.unreadable.nearDates) dates.add(date);
+  }
+  if (count === 0) return NO_UNREADABLE_PAGES;
+  return { count, nearDates: Array.from(dates).sort() };
 }
 
 function backfillFor(entries: LedgerEntry[]): SourceBackfill {
@@ -364,6 +484,14 @@ export function buildWarnings(
       // heartbeat that went stale between chunks, does not mean the later records arrived.
       if (meta.backfill.inProgress) {
         warnings.push(cpdBackfillWarning(meta.backfill.frontierDate, meta.backfill.coveredTypes));
+      }
+      // Pages the source answered with HTTP 500 and the collector could not read. This is a
+      // hole in the data, so it is disclosed whatever the run's status — including after the
+      // traversal completes, when nothing else on the page would still say so. It stays out
+      // of `SourceMeta`: the public shape gains no field, only this sentence.
+      const unreadable = unreadablePagesAcrossScopes(runLedger(db, source.id, config, now));
+      if (unreadable.count > 0) {
+        warnings.push(unreadablePagesWarning(unreadable.count, unreadable.nearDates));
       }
       if (meta.staleCount > 0) warnings.push(staleObservationWarning(source.name, meta.staleCount));
     }

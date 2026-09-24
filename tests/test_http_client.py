@@ -154,6 +154,52 @@ class TimeoutTests(unittest.TestCase):
         self.assertNotIn("secret-query", message)
 
 
+class FailedStatusTests(unittest.TestCase):
+    """What every attempt answered, so a caller can tell one broken page from an outage.
+
+    Find My Car answers HTTP 500 in about a second for the one results page that holds a
+    particular record while its neighbours serve normally (probed 2026-09-24). The message
+    text could not say that, so ingestion/cpd.py reads the statuses instead.
+    """
+
+    def test_every_attempt_of_an_all_500_failure_is_recorded(self):
+        instance, _ = client([http_error(500)] * 3, max_attempts=3)
+        with self.assertRaises(RequestFailed) as caught:
+            instance.get("https://example.invalid/")
+        self.assertEqual(caught.exception.statuses, (500, 500, 500))
+        self.assertTrue(caught.exception.all_server_error_500)
+
+    def test_a_mixed_failure_is_not_read_as_one_unreadable_page(self):
+        outcomes = [http_error(500), socket.timeout("timed out"), http_error(502)]
+        instance, _ = client(outcomes, max_attempts=3)
+        with self.assertRaises(RequestFailed) as caught:
+            instance.get("https://example.invalid/")
+        # A timeout never reached a response, so it has no status of its own.
+        self.assertEqual(caught.exception.statuses, (500, None, 502))
+        self.assertFalse(caught.exception.all_server_error_500)
+
+    def test_transport_failures_alone_carry_no_statuses_to_judge(self):
+        instance, _ = client([urllib.error.URLError("simulated dns failure")] * 2, max_attempts=2)
+        with self.assertRaises(RequestFailed) as caught:
+            instance.get("https://example.invalid/")
+        self.assertEqual(caught.exception.statuses, (None, None))
+        self.assertFalse(caught.exception.all_server_error_500)
+
+    def test_a_status_that_is_never_retried_still_reports_itself(self):
+        instance, _ = client([http_error(404)])
+        with self.assertRaises(RequestFailed) as caught:
+            instance.get("https://example.invalid/")
+        self.assertEqual(caught.exception.statuses, (404,))
+        self.assertFalse(caught.exception.all_server_error_500)
+
+    def test_the_statuses_add_nothing_to_the_message(self):
+        instance, _ = client([http_error(500)] * 2, max_attempts=2)
+        with self.assertRaises(RequestFailed) as caught:
+            instance.get("https://example.invalid/secret-query")
+        self.assertEqual(str(caught.exception), "request failed after 2 attempts (HTTPError)")
+        self.assertNotIn("example.invalid", str(caught.exception))
+
+
 class RetryAfterTests(unittest.TestCase):
     def test_a_valid_retry_after_is_honoured_for_429(self):
         instance, sleeps = client([http_error(429, {"Retry-After": "7"}), FakeResponse("ok")], delay=2.0)

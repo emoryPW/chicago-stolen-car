@@ -388,3 +388,85 @@ python3 -B -s -m ingestion traverse --type TOW --sortdir DESC --refresh
 **Only one CPD collector may hold the source at a time.** `ingestion/locks.py` takes a single exclusive advisory lock per (database, source), and both passes are the same source, so a TOW pass can only run while no other CPD collector is collecting. A second collector exits 6, which `traverse` treats as fatal and stops on at once. Stop the blank traversal first, or wait for it to finish.
 
 **The boundary pause belongs to `ingestion traverse`, not to the run in flight.** The live traversal is supervised by `data/research/crawl_driver.py`, the standalone driver that `docs/PROGRESS.md` still gives as the restart command. That driver has no dated/undated check, so it will cross page 12,126 and keep going into the undated tail; it reads the source's latest run of *any* scope rather than the one it is supervising; and it treats exit 6 as transient rather than fatal. The pause at the boundary and the scope-filtered progress line apply only once that driver is stopped and collection is restarted from the project root with `python3 -B -s -m ingestion traverse`, which supersedes it.
+
+## 2026-09-24: one record the source will not render, and the page that carries it
+
+Probed read-only with a fresh client, aggregate observations only. Find My Car answers **HTTP
+500 in about a second** for any results page that happens to contain one particular record,
+while the pages on either side return 200 with 20 rows each:
+
+| Pass | Failing page | Neighbours checked | All 200, 20 rows |
+| --- | ---: | --- | --- |
+| TOW, `sortdir=DESC` | 386 | 385, 387, 388, 389 | yes |
+| TOW, `sortdir=ASC` | 2,502 | 2,499, 2,500, 2,501 | yes |
+
+Both failing pages sit inside the dense tow date **2026-08-03**, and the two passes read that
+date from opposite ends, which is what makes this one record rather than one offset. The
+failure follows the row: the list shifts as tows are added and released, so the page that
+fails moves over time. Nothing about the record itself was captured or is needed — the page
+never renders, so there is nothing to read.
+
+This is a fourth shape of bad page, distinct from the three above. It is not the table-less
+`No Results Found` page, not the headers-intact-but-empty contradiction, and not a stalled
+response: the status line is an honest 500, it is immediate rather than slow, it does not
+recover on a later refetch, and it is reproducible from a client with no history.
+
+**It stopped a traversal outright.** The collector re-fetches its last committed page at the
+start of every invocation, so a page it cannot read is a wall. The TOW DESC pass (run
+`61e59c40`) crept 383 → 384 → 386 and then **stalled for 1.7 hours across 25 chunks**: each
+chunk replayed page 386, took three HTTP 500s in about 20 s, exited 5 (`request_failed`), and
+the supervisor backed off. At twelve strikes it would have abandoned the run. The blank
+ascending traversal will reach the same record near 2026-08-03 and stop the same way.
+
+### How the collector handles it now
+
+`RequestFailed` now carries the HTTP status of every attempt, so a caller can tell "every
+attempt was a 500" from a timeout, a connection error or a mixed failure. Only the first case
+is treated as a page the source will not render, and even then only with page-specific
+evidence:
+
+- **Replay tolerance.** If the *replay* of the already-committed page fails with all-500, the
+  run logs the fact and continues at the next page; refusing to is what the stall above was.
+  The rows that page was committed with are held, so the run can resume from it — but this is
+  **not** loss-free, as the first version of this section claimed. A page that answers 500
+  cannot have been the page that was committed, so the unrenderable record has shifted onto it
+  since, and rows shifting with it are exactly what the replay exists to catch: ascending, a
+  release ahead of the frontier moves rows up onto the replayed page and nothing serves them
+  again. A counter in the private cursor records how often this happened, and `/api/meta`
+  discloses it alongside the skipped pages.
+- **Neighbour-checked skip.** A *forward* page that fails with all-500 is never skipped at
+  once; a transient 500 must not cost rows. The collector fetches the next page as a probe.
+  If that also fails, or is not a valid results page with rows, the original failure is
+  raised exactly as before and the existing retry policy handles what is then an outage. Only
+  if the neighbour reads normally does the collector wait 60 s and try the page once more, and
+  only if it is still all-500 is the page recorded as skipped and the traversal continued.
+- **Bounded.** At most 10 skipped pages per run. Reaching that bound means something larger is
+  wrong than one unrenderable record, so the run stops `failed`/`source_fault` rather than
+  skipping its way through an outage.
+- **Disclosed.** Each skip is recorded in the private cursor with the frontier date it sat
+  near (no date when the last committed page was all undated: past the dated range the
+  frontier stays on the last dated day, which the skipped records are not near), and an
+  unreadable replay in its own counter. A run that finishes without committing
+  another page writes both into its cursor before it ends, since a complete run is never
+  resumed to rebuild them. `/api/meta` sums them per scope — over that scope's latest run
+  *and* its last finished traversal, so a one-page sample run afterwards cannot erase what a
+  completed pass could not read — and publishes one aggregate warning: how many pages, up to
+  how many records, and the dates they sat near. The site shows it with the other coverage
+  notes. Page numbers stay internal, and the warning persists after a traversal completes,
+  which is precisely when nothing else would still say records are missing.
+
+A skipped page never advances the frontier date, so the front still means what it meant. The
+loss is real and bounded: up to 20 records per unreadable page, minus whatever the live offset
+pagination happens to serve again at another position.
+
+Two limits remain, recorded rather than engineered away:
+
+- **The last page is still a wall.** The skip needs a readable next page as evidence, so an
+  unrenderable record on the final page of a traversal fails the run as before. The TOW record
+  sits hundreds of pages from either end.
+- **The evidence is strong, not proof.** A skip needs six consecutive 500s on one page across
+  about a minute, bracketing a clean read of the next page. The collection logs do not record
+  which error ended earlier failed chunks, so there is no observed rate of intermittent 500s to
+  set against that; stalls seen so far were slow responses, which never qualify. If a period of
+  heavy intermittent 500s ever produced false skips, the per-run bound of 10 and the public
+  warning cap what it can cost and say so.
