@@ -1088,9 +1088,32 @@ nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
   >> data/research/crawl.log 2>&1 < /dev/null &
 ```
 
-Expect the TOW resume to log either "replay of page 386 unreadable …" or a clean replay. The
-record will have drifted by then. If it drifted, a later page logs "rechecking in 60s", then
-"page N skipped …". `/api/meta` then carries the aggregate warning.
+### Deployed (2026-09-24T07:10Z)
+
+Steps 1–4 were run as written:
+
+- **Blank ASC run `979e18b8`:** the stop was clean and it ended `partial/interrupted` at
+  `committed_page` 4436, frontier 2024-08-17.
+- **Main checkout:** fast-forwarded to `6d0e481` and pushed.
+- **API:** restarted by PID (31865 → 80218). `/api/meta` and `/` return 200.
+- **TOW resume at 07:10:15Z:**
+  - The replay of page 386 still answered all-500, so the cursor now has
+    `replay_unreadable: 1` and the run went on.
+  - By 07:11:02Z it had reached page 392 with frontier 2026-08-02. The 1.7-hour wall is gone.
+  - The run kept its ID (`61e59c40`) and recorded the blank run's stint as a `dormant_gap`.
+- **Live `/api/meta` warning:** "Find My Car returned a server error for 1 results page that
+  could not be read after repeated attempts, so up to 20 records are missing from this
+  collection." It shows no date, because an unreadable replay records none.
+  - No cursor key reaches the JSON.
+  - CPD status stays `partial`, and `backfill` still follows the blank run (frontier
+    2024-08-17).
+
+If the record drifts to a later page, that page logs "rechecking in 60s" and then either
+"read on the recheck" or "page N skipped …", and the warning's count rises.
+
+ETA for the rest of the TOW pass: about 2,490 of about 2,884 pages remain. At 4.3 s/page that
+is about 3.0 awake hours; at 11.4 s/page it is about 7.9. After it logs TRAVERSAL COMPLETE, run
+step 5.
 
 Keep the machine on mains with the lid open throughout.
 
