@@ -907,31 +907,76 @@ minutes before being restarted as `nohup npm start >> data/server.log 2>&1 < /de
 the main checkout. Health and UI returned 200 on the live database. The collector was not
 touched. Stop verify servers by PID or port listener, never by command pattern.
 
-### Switching the live run to the new supervisor (after this branch merges)
+### Switch-over to the new supervisor (done 2026-09-24)
+
+The plan written before the switch got the stop wrong. It said to SIGTERM the collector and
+wait for the old driver's backoff. But a first SIGTERM or SIGINT is the collector's *graceful*
+stop: it finishes the page, records `partial/interrupted` and **exits 0** (only a second signal
+exits 130). The old `crawl_driver.py` reads exit 0 as a clean chunk, so at 04:06Z it launched a
+fresh collector straight away. What worked was freezing the driver first:
 
 ```bash
-# 1. Stop the collector first, then the standalone driver. Order matters: the old driver runs
-#    each chunk through subprocess.run, which on Python 3.9 answers an interrupt by SIGKILLing
-#    the child mid-page. The collector handles SIGTERM itself and ends partial/interrupted
-#    (exit 130) with its checkpoint intact.
-cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
-pgrep -fl "ingestion cpd|crawl_driver"   # note the collector PID and the driver's Python PID
-kill -TERM <collector pid>
-tail -f data/research/crawl.log          # wait for "transient failure ... sleeping", then:
-kill -TERM <driver python pid>           # no child runs during its backoff; caffeinate follows
-pgrep -fl "ingestion cpd|crawl_driver"   # must print nothing
-# 2. Fast-forward the main checkout to this branch.
-git merge --ff-only feat/backfill-frontier
-# 3. Municipal tows first, newest first (~2,884 pages, ~9-12 awake hours). --refresh is needed.
-nohup caffeinate -is python3 -B -s -m ingestion traverse --type TOW --sortdir DESC --refresh \
-  >> data/research/crawl.log 2>&1 < /dev/null &
-# 4. When it logs TRAVERSAL COMPLETE, resume the blank traversal; never pass --refresh here.
-nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
-  >> data/research/crawl.log 2>&1 < /dev/null &
+kill -STOP <driver python pid>    # frozen: it cannot launch another chunk
+kill -TERM <collector pid>        # finishes its page, records partial/interrupted, exits 0
+kill -TERM <driver python pid> && kill -CONT <driver python pid>   # dies; caffeinate follows
 ```
 
-Keep the machine on mains with the lid open throughout. Restart the API server afterwards (it
-has no watch mode) so that `/api/meta` serves the new fields.
+Sending SIGTERM to the driver alone would not have been safe either. On Python 3.9,
+`subprocess.run` answers an interrupt by SIGKILLing the child mid-page.
+
+Result:
+
+- Run `979e18b8` (blank search, oldest first) ended `partial/interrupted` at `committed_page`
+  4185 (4,230 pages committed, front near 2024-07-16). Its checkpoint is intact.
+- The main checkout was fast-forwarded to this branch and `dist` was rebuilt.
+- The TOW pass (run `61e59c40`, `--type TOW --sortdir DESC --refresh`) started at
+  2026-09-24T04:07:42Z. Page 1 committed with frontier 2026-09-23. By page 27 the frontier
+  was 2026-09-19, with 26 rows already held and 2 re-served within the run.
+- Rate: the first 50 pages took 214 s, 4.3 s/page. At that rate the ~2,884 TOW pages need
+  about 3.4 awake hours. At the blank run's long-run clean rate of 11.4 s/page they need
+  about 9.1 awake hours. The earlier "9-12 hours" estimate was the slow end, not the
+  expectation.
+- The API server was restarted by PID on the new code. `/api/meta` shows:
+  - CPD status `partial`, which follows coverage run `979e18b8`;
+  - `latestRun` = `61e59c40` running;
+  - `backfill.inProgress` true;
+  - `frontierDate` null, because the blank run's cursor is still legacy until it resumes;
+  - the backfill warnings present.
+
+### Stopping `ingestion traverse`
+
+`traverse` handles one signal gracefully. It sets a flag and starts no further chunk, but it
+does not touch the chunk that is running, which can take up to 500 pages. To stop promptly,
+signal both processes, **once each**:
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+pgrep -fl "ingestion (traverse|cpd)"     # the traverse Python PID and the collector PID
+kill -TERM <traverse pid>                # flag only: "no further chunk will start"
+kill -TERM <collector pid>               # finishes its page, partial/interrupted, exit 0
+pgrep -fl "ingestion (traverse|cpd)"     # empty once traverse logs "stop requested" (exit 130)
+```
+
+Do not send a second signal to `traverse`. A second signal raises KeyboardInterrupt inside
+`subprocess.run`, which SIGKILLs the collector mid-page.
+
+### Restart commands
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+# While the TOW pass is unfinished (or after a stop), resume it; no --refresh on a resume.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --type TOW --sortdir DESC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+# After it logs TRAVERSAL COMPLETE, resume the blank traversal. Never pass --refresh here:
+# it resumes run 979e18b8 at page 4185, and the log shows "already held" counts.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+# API server (no watch mode): stop it by PID or port listener, never by command pattern.
+lsof -tiTCP:3001 -sTCP:LISTEN            # PID to stop before restarting
+nohup npm start >> data/server.log 2>&1 < /dev/null &
+```
+
+Keep the machine on mains with the lid open throughout.
 
 Next task: **F, D1 recovery probe.** Check whether Find My Car accepts a second sort key or any
 event-date filter. If it does, re-query the dense 2022-11 → 2024 days one day at a time to
