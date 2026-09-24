@@ -83,9 +83,71 @@ NO_RESULTS_MARKER = "No Results Found"
 # wait. The wait uses the client's own sleeper, so nothing in the tests waits.
 UNREADABLE_RECHECK_SECONDS = 60.0
 
-# Per run. One or two unreadable pages is the upstream fault above; ten is something larger,
-# and guessing at it silently would publish a collection with holes nobody chose.
-MAX_SKIPPED_PAGES = 10
+# How many skips one run is allowed: an average that grows with depth, and a local rate.
+#
+# What rules out an outage is the per-skip evidence above - the neighbour reads, and the page
+# is still all-500 a minute later. These bounds are not that check repeated; they only catch a
+# source that is broadly failing, and a flat number confuses "broadly failing" with "long run".
+#
+# Measured 2026-09-24 on the TOW DESC pass (run 61e59c40, 2,883 pages). It skipped ten pages -
+# 461, 611, 874, 1058, 1118, 1180, 1284, 1309, 1323, 1357 - each on its own neighbour read and
+# 60 s recheck, and a fresh read-only probe reconfirmed two of them as records the source will
+# not render rather than intermittent errors: page 458 (tow date 2026-07-18) answered 500 on 5
+# of 5 requests while 455-457 and 459-462 read, and page 1354 (2025-11-23) answered 500 while
+# 1353 and 1355-1359 read (the record drifts back a few pages as tows are released, so 458 and
+# 1354 are the skips recorded at 461 and 1357). The flat cap of ten was spent at 1357, and the
+# pass then stalled at five further points: two were passed by the record drifting onto the
+# replayed page, and the other three eventually read for a reason the logs do not show, since
+# traverse records a failed chunk's exit code and not its error text - it is not known that
+# those were all-500 pages at all. Add the record that walled the pass at page 386 that
+# morning, before the cap was spent (the first of its three unreadable replays), and the pass
+# met between 11 and 16 unrenderable records in 2,883 pages - eleven evidenced, the five stalls
+# unknown: one per 180-260. The blank ASC pass has ~8,000 pages still ahead over every
+# record type, so a flat ten runs out partway through and leaves the rest of it on drift and
+# luck.
+#
+# One skip per 50 pages is several times that rate, while past page 500 a run more than 2% of
+# whose pages are unreadable still stops visibly - below that the floor of MIN_SKIP_ALLOWANCE
+# applies instead, so a 200-page run can skip ten of them and finish. That bound is an average
+# since page 1, too: a run already deep in the listing carries unspent allowance, so a burst of
+# false skips at depth could cost about page // 50 pages (~88 where the ASC pass sits, page
+# 4,436) before stopping. The window caps the burst instead - at most MIN_SKIP_ALLOWANCE skips in any SKIP_WINDOW_PAGES pages, a
+# 5% local rate, twice the densest stretch the TOW pass saw (5 skips over pages 1158-1357).
+# Unreadable replays are counted in replay_unreadable, never against either bound.
+MIN_SKIP_ALLOWANCE = 10
+PAGES_PER_ALLOWED_SKIP = 50
+SKIP_WINDOW_PAGES = 200
+
+
+def skip_allowance(page: int) -> int:
+    """Skips this run may have made by the time it reaches this results page."""
+    return max(MIN_SKIP_ALLOWANCE, int(page) // PAGES_PER_ALLOWED_SKIP)
+
+
+def recent_skips(skipped_pages: Any, page: int) -> int:
+    """How many already-recorded skips sit within ``SKIP_WINDOW_PAGES`` of this page.
+
+    Page numbers only, read from what the cursor already carries, so nothing new is stored and
+    the cursor's shape is unchanged. An entry at or ahead of this page counts too, though the
+    collector's own checkpoints never hold one: a skip reaches the cursor on the checkpoint of
+    a later committed page, or at the end of a complete run, which is never resumed - so a
+    resumed run's entries all sit below the page it fetches from. Counting them anyway keeps
+    the bound on the conservative side for a legacy or hand-edited cursor. Entries without a
+    usable page number are ignored, as everywhere else that reads this list.
+    """
+    if not isinstance(skipped_pages, list):
+        return 0
+    count = 0
+    for entry in skipped_pages:
+        if not isinstance(entry, dict):
+            continue
+        number = entry.get("page")
+        # bool is an int in Python; a page number that is True is not a page number.
+        if not isinstance(number, int) or isinstance(number, bool):
+            continue
+        if page - number < SKIP_WINDOW_PAGES:
+            count += 1
+    return count
 
 
 class TransientSourceFault(ParseError):
@@ -876,13 +938,38 @@ def import_cpd(
                 except RequestFailed as recheck_failure:
                     if not recheck_failure.all_server_error_500:
                         raise
-                    if len(skipped_pages) >= MAX_SKIPPED_PAGES:
-                        # (d) One page the source cannot serve is the known fault; ten is a
-                        # different problem, and carrying on would quietly publish a
-                        # collection full of holes nobody decided to accept.
+                    allowance = skip_allowance(page)
+                    within_window = recent_skips(skipped_pages, page)
+                    if len(skipped_pages) >= allowance or within_window >= MIN_SKIP_ALLOWANCE:
+                        # (d) Each skip above stands on its own evidence, so what is left for
+                        # these checks is a source failing broadly - which shows as a *rate*,
+                        # not a total, and a rate has two readings. The allowance grows with
+                        # depth (see PAGES_PER_ALLOWED_SKIP), because the observed rate is one
+                        # unrenderable record per 180-260 pages and a flat ten was used up by
+                        # page 1357 on the TOW pass; the window then holds the local rate down,
+                        # so the allowance a deep run has not spent cannot go all at once.
+                        # Whichever bound is reached, the run stops here rather than skipping.
+                        if len(skipped_pages) >= allowance:
+                            hit = (
+                                "{} results pages have already been skipped as unreadable in "
+                                "this run, the allowance at page {} is {} (one per {} pages, "
+                                "at least {})".format(
+                                    len(skipped_pages),
+                                    page,
+                                    allowance,
+                                    PAGES_PER_ALLOWED_SKIP,
+                                    MIN_SKIP_ALLOWANCE,
+                                )
+                            )
+                        else:
+                            hit = (
+                                "{} results pages were skipped as unreadable within the last "
+                                "{} pages (at page {})".format(
+                                    within_window, SKIP_WINDOW_PAGES, page
+                                )
+                            )
                         raise TransientSourceFault(
-                            "{} results pages have already been skipped as unreadable in this "
-                            "run; stopping instead of skipping more".format(len(skipped_pages))
+                            "{}; stopping instead of skipping more".format(hit)
                         )
                     skipped_pages = skipped_pages + [
                         {

@@ -30,12 +30,16 @@ from ingestion import CPD_SOURCE_ID
 from ingestion.cpd import (
     EXPECTED_HEADERS,
     FIELD_NAMES,
-    MAX_SKIPPED_PAGES,
+    MIN_SKIP_ALLOWANCE,
     NO_RESULTS_MARKER,
+    PAGES_PER_ALLOWED_SKIP,
+    SKIP_WINDOW_PAGES,
     UNREADABLE_RECHECK_SECONDS,
     TransientSourceFault,
     import_cpd,
     parse_skipped_pages,
+    recent_skips,
+    skip_allowance,
 )
 from ingestion.db import connect
 from ingestion.http_client import RequestFailed, Response
@@ -138,6 +142,20 @@ def flaky(*statuses):
     )
 
 
+def skip_entries(pages):
+    """Cursor entries for the given page numbers, in the shape the collector records."""
+    return [
+        {"page": number, "after_date": "2026-08-03", "at": "2026-09-24T10:00:00Z"}
+        for number in pages
+    ]
+
+
+# Where the TOW DESC pass (run 61e59c40, 2,883 pages) actually skipped on 2026-09-24. Page
+# numbers only - no rows, and nothing here came from the source. The densest 200 pages of it,
+# 1158-1357, held five of the ten.
+TOW_PASS_SKIP_PAGES = (461, 611, 874, 1058, 1118, 1180, 1284, 1309, 1323, 1357)
+
+
 class StubSource:
     """Answers by page number, so the out-of-order neighbour probe is answered as itself.
 
@@ -237,6 +255,63 @@ class SkippedPageParsingTests(unittest.TestCase):
             parse_skipped_pages([{"page": 386, "after_date": 20260803}]),
             [{"page": 386, "after_date": None, "at": None}],
         )
+
+
+class SkipWindowTests(unittest.TestCase):
+    """The local rate, read from the page numbers the cursor already carries.
+
+    The whole-run allowance is an average since page 1, so a run deep in the listing carries
+    allowance it has not spent. This is what stops a burst spending it all at once: at most
+    MIN_SKIP_ALLOWANCE skips in any SKIP_WINDOW_PAGES consecutive pages.
+    """
+
+    def test_only_the_skips_inside_the_window_are_counted(self):
+        entries = skip_entries([100, 900, 950, 1000])
+        self.assertEqual(recent_skips(entries, 1001), 3)
+        self.assertEqual(recent_skips(entries, 5000), 0)
+        self.assertEqual(recent_skips([], 1001), 0)
+
+    def test_the_edge_of_the_window_is_the_window_itself(self):
+        one = skip_entries([1000])
+        self.assertEqual(recent_skips(one, 1000 + SKIP_WINDOW_PAGES - 1), 1)
+        self.assertEqual(recent_skips(one, 1000 + SKIP_WINDOW_PAGES), 0)
+        self.assertEqual(recent_skips(one, 1000), 1)
+
+    def test_the_window_is_two_hundred_pages(self):
+        # The constant itself, in the literal numbers the comment, the docs and the fault
+        # message all promise. The edge test above moves with SKIP_WINDOW_PAGES, so it holds
+        # for 199 or 211 as well; this pins the width a changed window has to be changed past.
+        self.assertEqual(SKIP_WINDOW_PAGES, 200)
+        one = skip_entries([1000])
+        self.assertEqual(recent_skips(one, 1199), 1)
+        self.assertEqual(recent_skips(one, 1200), 0)
+
+    def test_a_skip_recorded_at_or_beyond_the_page_counts_too(self):
+        # The collector's own checkpoints never hold such an entry: a skip is written on the
+        # checkpoint of a later committed page, or at the end of a complete run, which is never
+        # resumed. Counted anyway, so a legacy or hand-edited cursor cannot walk the bound.
+        self.assertEqual(recent_skips(skip_entries([1400]), 1000), 1)
+
+    def test_an_entry_without_a_page_number_is_ignored(self):
+        junk = [{"at": "2026-09-24T10:00:00Z"}, {"page": "1000"}, {"page": True}, 7, None]
+        self.assertEqual(recent_skips(junk, 1001), 0)
+        self.assertEqual(recent_skips(None, 1001), 0)
+        self.assertEqual(recent_skips(junk + skip_entries([1000]), 1001), 1)
+        # bool is an int in Python, so the True page is read from a page the window reaches -
+        # True is page 1, which is 99 pages back from page 100 and inside the window. Read at
+        # page 1001 it is out of range anyway, and the exclusion would not be under test.
+        self.assertEqual(recent_skips(junk, 100), 0)
+
+    def test_the_tow_passes_own_skips_sit_inside_both_bounds(self):
+        # Stepping through the ten pages run 61e59c40 actually skipped: at each one, what it
+        # had already skipped is inside the window and inside the allowance, so neither bound
+        # would have stopped the pass that produced this evidence.
+        for index, page_number in enumerate(TOW_PASS_SKIP_PAGES):
+            already = skip_entries(TOW_PASS_SKIP_PAGES[:index])
+            self.assertLess(recent_skips(already, page_number), MIN_SKIP_ALLOWANCE)
+            self.assertLess(len(already), skip_allowance(page_number))
+        # Its densest 200 pages, 1158-1357, held five of the ten - half the window's budget.
+        self.assertEqual(recent_skips(skip_entries(TOW_PASS_SKIP_PAGES), 1357), 5)
 
 
 class ReplayToleranceTests(UnreadablePageTestCase):
@@ -496,7 +571,8 @@ class ForwardSkipTests(UnreadablePageTestCase):
 
 
 class SkipBookkeepingTests(UnreadablePageTestCase):
-    """C2(c) carried forward, C2(d) bounded, C2(e) unchanged where nothing was skipped."""
+    """C2(c) carried forward, C2(d) bounded by both the depth-scaled allowance and the
+    200-page window, C2(e) unchanged where nothing was skipped."""
 
     def skip_page_two(self, max_pages=8):
         source = StubSource(
@@ -583,24 +659,42 @@ class SkipBookkeepingTests(UnreadablePageTestCase):
         # The replay is never counted, so counting starts at the first forward page either way.
         self.assertEqual(cursor["counted_from_page"], 2)
 
-    def test_the_bound_stops_the_run_rather_than_skipping_an_eleventh_page(self):
-        run_id = self.collect(
-            StubSource({1: [page([source_row(1), source_row(2)], with_next=True, total=8)]}),
-            max_pages=1,
-        )["run_id"]
-        already = [
-            {"page": number, "after_date": "2026-08-03", "at": "2026-09-24T10:00:00Z"}
-            for number in range(100, 100 + MAX_SKIPPED_PAGES)
-        ]
+    def seed_skips(self, run_id, count, first_page=100, step=1):
+        """Puts `count` prior skips into the run's cursor, as a resumed run would carry them."""
+        return self.seed_skip_pages(
+            run_id, range(first_page, first_page + count * step, step)
+        )
+
+    def seed_skip_pages(self, run_id, pages):
+        """The same, from an explicit list of page numbers - the shape of a real run's skips."""
         cursor = json.loads(
             self.conn.execute(
                 "SELECT cursor FROM import_runs WHERE id = ?", (run_id,)
             ).fetchone()["cursor"]
         )
-        cursor["skipped_pages"] = already
+        cursor["skipped_pages"] = skip_entries(pages)
+        return cursor
+
+    def store_cursor(self, run_id, cursor):
         self.conn.execute(
             "UPDATE import_runs SET cursor = ? WHERE id = ?", (json.dumps(cursor), run_id)
         )
+
+    def test_the_allowance_is_ten_until_depth_earns_more(self):
+        # One per PAGES_PER_ALLOWED_SKIP pages, never fewer than MIN_SKIP_ALLOWANCE. At the
+        # ~8,000-page depth the blank ascending pass is heading for, that is dozens, not ten.
+        self.assertEqual(skip_allowance(1), MIN_SKIP_ALLOWANCE)
+        self.assertEqual(skip_allowance(549), 10)
+        self.assertEqual(skip_allowance(550), 11)
+        self.assertEqual(skip_allowance(4436), 88)
+        self.assertEqual(skip_allowance(PAGES_PER_ALLOWED_SKIP * 30), 30)
+
+    def test_at_shallow_depth_the_eleventh_page_stops_the_run(self):
+        run_id = self.collect(
+            StubSource({1: [page([source_row(1), source_row(2)], with_next=True, total=8)]}),
+            max_pages=1,
+        )["run_id"]
+        self.store_cursor(run_id, self.seed_skips(run_id, MIN_SKIP_ALLOWANCE))
 
         source = StubSource(
             {
@@ -616,8 +710,154 @@ class SkipBookkeepingTests(UnreadablePageTestCase):
         self.assertEqual((run["status"], run["reason"]), ("failed", "source_fault"))
         stored = json.loads(run["cursor"])["skipped_pages"]
         # The eleventh page was not skipped, and the checkpoint did not move past it.
-        self.assertEqual(len(stored), MAX_SKIPPED_PAGES)
+        self.assertEqual(len(stored), MIN_SKIP_ALLOWANCE)
         self.assertEqual(json.loads(run["cursor"])["committed_page"], 1)
+
+    def resumed_at(self, committed_page, skip_pages):
+        """A run resumed at `committed_page`, carrying skips at exactly `skip_pages`."""
+        run_id = self.collect(
+            StubSource({1: [page([source_row(1), source_row(2)], with_next=True, total=8)]}),
+            max_pages=1,
+        )["run_id"]
+        cursor = self.seed_skip_pages(run_id, skip_pages)
+        cursor["committed_page"] = committed_page
+        self.store_cursor(run_id, cursor)
+        return run_id
+
+    def deep_run(self, prior_skips):
+        """A run resumed at page 1000, carrying `prior_skips` skips - allowance there is 20.
+
+        The skips are spread one per 50 pages below the checkpoint, which is the shape a run
+        that reached page 1000 at the observed rate would have. Seeding them at consecutive
+        pages 1000-1019 would be a run no source could produce, and one the window refuses
+        outright, so it would exercise the window rather than the allowance these tests are for.
+        """
+        return self.resumed_at(1000, range(25, 25 + prior_skips * 50, 50))
+
+    def deep_source(self, committed=1000):
+        # Replay `committed` reads; the next page is unreadable with the one behind it reading;
+        # that one commits; then the same shape again two pages on.
+        deep = 100000
+        return StubSource(
+            {
+                committed: [page([source_row(1), source_row(2)], with_next=True, total=deep,
+                                 page_number=committed)],
+                committed + 1: [unreadable()],
+                committed + 2: [page([source_row(5), source_row(6)], with_next=True, total=deep,
+                                     page_number=committed + 2)],
+                committed + 3: [unreadable()],
+                committed + 4: [page([source_row(7), source_row(8)], with_next=True, total=deep,
+                                     page_number=committed + 4)],
+            }
+        )
+
+    def test_depth_buys_more_than_ten_skips(self):
+        # Nineteen already skipped, and page 1001's allowance is 20, so the twentieth is taken
+        # and the run goes on - where a flat ten would have ended it, as the TOW pass used one
+        # up by page 1357 on 2026-09-24 and then stalled at five more points.
+        self.deep_run(19)
+        self.assertEqual(skip_allowance(1001), 20)
+        result = self.collect(self.deep_source(), max_pages=2)
+
+        self.assertEqual(result["status"], "partial")
+        cursor = self.cursor()
+        self.assertEqual(len(cursor["skipped_pages"]), 20)
+        self.assertEqual(cursor["skipped_pages"][-1]["page"], 1001)
+        self.assertEqual(cursor["committed_page"], 1002)
+
+    def test_the_page_past_the_deeper_allowance_still_stops_the_run(self):
+        # Twenty skips already, so page 1001 is one too many even at this depth.
+        self.deep_run(20)
+        with self.assertRaises(TransientSourceFault) as caught:
+            self.collect(self.deep_source())
+
+        # The message names the count, the page and the allowance the operator is up against.
+        message = str(caught.exception)
+        self.assertIn("20 results pages", message)
+        self.assertIn("page 1001", message)
+        self.assertIn("allowance", message)
+
+        run = self.latest_run()
+        self.assertEqual((run["status"], run["reason"]), ("failed", "source_fault"))
+        cursor = json.loads(run["cursor"])
+        self.assertEqual(len(cursor["skipped_pages"]), 20)
+        self.assertEqual([entry["page"] for entry in cursor["skipped_pages"]][-1], 975)
+        self.assertEqual(cursor["committed_page"], 1000)
+
+    def test_ten_skips_in_one_window_stop_a_run_whose_allowance_is_ample(self):
+        # Depth has bought this run 100 skips and it has made ten, so the allowance is nowhere
+        # near spent - but all ten are inside the last 200 pages. That is the burst the
+        # allowance cannot see: unchecked it could cost about 88 pages where the ascending
+        # pass sits. The window stops it at a 5% local rate instead.
+        recent = list(range(4810, 5010, 20))
+        run_id = self.resumed_at(5000, recent)
+        self.assertEqual(skip_allowance(5001), 100)
+        self.assertEqual(recent_skips(skip_entries(recent), 5001), MIN_SKIP_ALLOWANCE)
+
+        with self.assertRaises(TransientSourceFault) as caught:
+            self.collect(self.deep_source(committed=5000))
+
+        # The message names the window and its numbers, not the allowance it is nowhere near.
+        message = str(caught.exception)
+        self.assertIn("within the last {} pages".format(SKIP_WINDOW_PAGES), message)
+        self.assertIn("at page 5001", message)
+        self.assertIn("10 results pages", message)
+        self.assertNotIn("allowance", message)
+
+        run = self.latest_run()
+        self.assertEqual(run["id"], run_id)
+        self.assertEqual((run["status"], run["reason"]), ("failed", "source_fault"))
+        cursor = json.loads(run["cursor"])
+        # Nothing was skipped, the record of what was is intact, and the checkpoint stands.
+        self.assertEqual([entry["page"] for entry in cursor["skipped_pages"]], recent)
+        self.assertEqual(cursor["committed_page"], 5000)
+
+    def test_the_same_run_takes_the_skip_when_only_nine_are_recent(self):
+        # One of the ten sits 211 pages back, outside the window, so nine are recent and page
+        # 5001 is inside both bounds. The run skips it and carries on, as the TOW pass's own
+        # spacing would have (its densest 200 pages held five).
+        spread = [4790] + list(range(4830, 5010, 20))
+        self.resumed_at(5000, spread)
+        self.assertEqual(recent_skips(skip_entries(spread), 5001), MIN_SKIP_ALLOWANCE - 1)
+
+        result = self.collect(self.deep_source(committed=5000), max_pages=2)
+
+        self.assertEqual(result["status"], "partial")
+        cursor = self.cursor()
+        self.assertEqual(len(cursor["skipped_pages"]), len(spread) + 1)
+        self.assertEqual(cursor["skipped_pages"][-1]["page"], 5001)
+        self.assertEqual(cursor["committed_page"], 5002)
+
+    def test_an_unreadable_replay_is_not_spent_against_the_allowance(self):
+        # An unreadable replay is a loss of its own - the rows it was committed with are held,
+        # but whatever shifted onto the page since is not - and it is counted in
+        # replay_unreadable. What it must never do is buy down the forward allowance, so this
+        # puts the run one skip below its allowance and then makes it spend both on one page:
+        # the replay of 1000, and a forward skip of 1001 that only fits if the replay was not
+        # counted. Review, 2026-09-24: page 1001 must be unreadable for that - let it read and
+        # no forward page reaches the allowance check, so counting the replay there would pass.
+        run_id = self.deep_run(19)
+        deep = 100000
+        source = StubSource(
+            {
+                1000: [unreadable()],
+                1001: [unreadable()],
+                1002: [page([source_row(1), source_row(2)], with_next=True, total=deep,
+                            page_number=1002)],
+            }
+        )
+        result = self.collect(source, max_pages=1)
+
+        self.assertEqual(result["run_id"], run_id)
+        self.assertEqual(result["status"], "partial")
+        cursor = self.cursor()
+        self.assertEqual(cursor["replay_unreadable"], 1)
+        # Twenty, not nineteen-plus-a-replay: page 1001's allowance is 20 and the replay took
+        # none of it, so the forward skip still fit and the run carried on to commit 1002.
+        self.assertEqual(skip_allowance(1001), 20)
+        self.assertEqual(len(cursor["skipped_pages"]), 20)
+        self.assertEqual(cursor["skipped_pages"][-1]["page"], 1001)
+        self.assertEqual(cursor["committed_page"], 1002)
 
 
 class EndOfRunRecordTests(UnreadablePageTestCase):
@@ -737,8 +977,19 @@ class TraverseReportingTests(unittest.TestCase):
 
     def test_the_progress_line_reports_both_counts_when_there_are_any(self):
         line = progress_line(7, 0, self.state(skipped_pages=2, replay_unreadable=1), 3.5, 9.0)
-        self.assertIn("skipped_pages=2", line)
+        # Against the allowance at the next page this chunk will fetch, so the operator can
+        # see the headroom rather than guess at it. Replays are not counted against it.
+        self.assertIn("skipped_pages=2/{}".format(skip_allowance(401)), line)
         self.assertIn("replay_unreadable=1", line)
+
+    def test_the_allowance_in_the_line_grows_with_the_page_reached(self):
+        deep = self.state(committed_page=4435, skipped_pages=14)
+        self.assertIn("skipped_pages=14/88", progress_line(7, 0, deep, 3.5, 9.0))
+
+    def test_a_run_with_no_known_page_reports_the_bare_count(self):
+        # A legacy cursor holds no committed_page, so there is no depth to scale by.
+        unknown = self.state(committed_page=None, skipped_pages=2)
+        self.assertIn("skipped_pages=2 ", progress_line(7, 0, unknown, 3.5, 9.0))
 
     def test_an_untroubled_chunk_keeps_the_line_it_always_had(self):
         line = progress_line(7, 0, self.state(), 3.5, 9.0)

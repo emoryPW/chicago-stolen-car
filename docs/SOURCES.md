@@ -440,9 +440,17 @@ evidence:
   raised exactly as before and the existing retry policy handles what is then an outage. Only
   if the neighbour reads normally does the collector wait 60 s and try the page once more, and
   only if it is still all-500 is the page recorded as skipped and the traversal continued.
-- **Bounded.** At most 10 skipped pages per run. Reaching that bound means something larger is
-  wrong than one unrenderable record, so the run stops `failed`/`source_fault` rather than
-  skipping its way through an outage.
+- **Allowed by depth, capped within a window.** Two bounds, both checked before a page is
+  skipped, either one ending the run `failed`/`source_fault` rather than skipping its way
+  through an outage. *Across the run:* one skip per 50 pages reached, never fewer than 10 —
+  `skip_allowance(page) = max(10, page // 50)`. *Locally:* at most 10 skips in any 200
+  consecutive pages — `recent_skips` counts the skips already recorded within 200 pages of the
+  page in hand, from the page numbers the cursor already carries — so a burst cannot spend at
+  once the allowance a deep run has not used. The evidence above is what rules one skip in;
+  these bounds only catch a source failing *broadly*, which is a rate, and a rate has two
+  readings: the average since page 1 and the recent one. The fault message says which bound
+  was reached and with what numbers. Unreadable replays are counted separately and never
+  against either.
 - **Disclosed.** Each skip is recorded in the private cursor with the frontier date it sat
   near (no date when the last committed page was all undated: past the dated range the
   frontier stays on the last dated day, which the skipped records are not near), and an
@@ -459,14 +467,62 @@ A skipped page never advances the frontier date, so the front still means what i
 loss is real and bounded: up to 20 records per unreadable page, minus whatever the live offset
 pagination happens to serve again at another position.
 
-Two limits remain, recorded rather than engineered away:
+### 2026-09-24, evening: these records are common enough that a flat cap of ten runs out
+
+The TOW DESC pass (run `61e59c40`, 2,883 pages, ~57.7k rows) spent a flat allowance of ten by
+page 1357 — at pages 461, 611, 874, 1058, 1118, 1180, 1284, 1309, 1323 and 1357, each on its
+own neighbour read and 60 s recheck — and then stalled at five further points (tow dates
+2025-10-16, 2025-10-06, 2025-08-12, 2025-05-13, 2025-01-02), one of them reaching 11 of the
+supervisor's 12 strikes. Two of those five it got past by drift: the unrenderable record
+shifted *onto* the page being replayed, which the replay rule passes, and the run's
+`replay_unreadable` counter rose to 3 (the first of the three was the morning's wall at page
+386, before the cap was spent). The other three eventually read, for a reason the logs do not
+show: `traverse` records a failed chunk's exit code, not its error text, so it is not known
+that those stalls were all-500 pages at all. A fresh read-only probe confirmed two of the
+skipped points are records the source will not render rather than intermittent errors:
+
+| Pass | Failing page | Tow date | Requests | Neighbours checked |
+| --- | ---: | --- | --- | --- |
+| TOW, `sortdir=DESC` | 458 | 2026-07-18 | 500 on 5 of 5 | 455–457, 459–462 all read |
+| TOW, `sortdir=DESC` | 1,354 | 2025-11-23 | 500 | 1,353, 1,355–1,359 all read |
+
+The probe drift also matches the record: page 458 and page 1,354 are the pages skipped at 461
+and 1,357, the record having moved back three pages as tows were released. So the pass met
+**between 11 and 16 such records in 2,883 pages — one per 180 to 260**: eleven are evidenced
+(the ten skips and the morning's page-386 wall), and the five stalls may or may not have been
+five more. The blank ascending pass is at page ~4,440 of 12,000+ with every record type still
+ahead, so a flat ten runs out partway through and leaves the rest of that pass relying on
+drift or luck to stay under twelve strikes. Hence the depth-scaled allowance: one per 50 pages
+is several times the observed rate, while past page 500 a run more than 2% of whose pages are
+unreadable still stops visibly (below that the floor of ten applies, so a 200-page run can skip
+ten and finish). Its densest 200-page stretch, pages 1158–1357, held five skips; the 10-in-200 window is set
+at twice that. The supervisor's progress line prints
+`skipped_pages=<skipped>/<allowance>`, which is headroom against the whole-run allowance only —
+the window is not shown there, and the fault message is where that bound shows up.
+
+Three limits remain, recorded rather than engineered away:
 
 - **The last page is still a wall.** The skip needs a readable next page as evidence, so an
   unrenderable record on the final page of a traversal fails the run as before. The TOW record
   sits hundreds of pages from either end.
 - **The evidence is strong, not proof.** A skip needs six consecutive 500s on one page across
-  about a minute, bracketing a clean read of the next page. The collection logs do not record
-  which error ended earlier failed chunks, so there is no observed rate of intermittent 500s to
-  set against that; stalls seen so far were slow responses, which never qualify. If a period of
-  heavy intermittent 500s ever produced false skips, the per-run bound of 10 and the public
-  warning cap what it can cost and say so.
+  about a minute, bracketing a clean read of the next page. Stalls that meet it do happen: the
+  morning's page-386 stall was three 500s per chunk, and two of the evening's five stalls were
+  passed as unreadable replays, which only happens when every attempt on the page answers 500.
+  The other three stalls read in the end, and the collection logs do not record which error
+  they gave — `traverse` keeps a failed chunk's exit code, not its error text — so they may
+  have been intermittent 500s too. An intermittent 500 that passes the evidence rule therefore
+  cannot be ruled out. If a period of heavy intermittent 500s ever produced false skips, the
+  two bounds and the public warning bound what it can cost and say so — subject to the limit
+  below.
+- **False skips are bounded by rate, not by a small total.** Neither bound stops an episode at
+  the first sign of one, and the window is a cap on density, not on the total. *A tight burst*
+  runs into the window: up to 10 pages — up to 200 records — lost in any 200 consecutive pages,
+  and the next skip ends the run. *A steady episode at or below that local rate* never trips
+  the window at all; the whole-run allowance is what stops it, and only once the skips catch up
+  with it. Simulated on the real `skip_allowance` and `recent_skips`: a run at page 4,437
+  carrying 14 skips and then skipping one page in 20 keeps 9 inside the window throughout, and
+  runs to page ~6,900 and ~123 further skipped pages before the allowance stops it (that
+  allowance is about 88 at page 4,436 and grows by one per 50 pages deeper). Each of those
+  skips still needs its own neighbour read and 60 s recheck, and each is recorded in the cursor
+  and disclosed in the public warning, so the loss stays evidenced and visible.

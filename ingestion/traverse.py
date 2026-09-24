@@ -33,6 +33,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional
 
 from . import CPD_SOURCE_ID
+from .cpd import skip_allowance
 from .db import DEFAULT_DB_PATH, signature_scope
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -458,7 +459,19 @@ def progress_line(
     # Only when there is something to report: an untroubled traversal's line stays as it was,
     # and a line that grows is a line an operator reads.
     if state.get("skipped_pages"):
-        parts.append("skipped_pages={}".format(state["skipped_pages"]))
+        # Against the whole-run allowance the collector would apply at the next page it
+        # fetches, so the count reads as headroom rather than as a bare moving target. That
+        # allowance only: the 10-in-200 window can end a run whose count here looks far from
+        # its allowance, and the fault message is where that bound shows up.
+        committed = state.get("committed_page")
+        if isinstance(committed, int):
+            parts.append(
+                "skipped_pages={}/{}".format(
+                    state["skipped_pages"], skip_allowance(committed + 1)
+                )
+            )
+        else:
+            parts.append("skipped_pages={}".format(state["skipped_pages"]))
     if state.get("replay_unreadable"):
         parts.append("replay_unreadable={}".format(state["replay_unreadable"]))
     parts.append("elapsed={:.1f}h awake / {:.1f}h wall".format(awake, wall))
