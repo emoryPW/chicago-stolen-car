@@ -1377,6 +1377,24 @@ consequences:
 - **Battery.** It was at 23% at 08:20Z and 14% at 08:50Z, both discharging.
 - **The machine needs mains power, the lid open and a stable network.**
 
+### Deploy status (2026-09-25 15:02Z): waiting on the operator
+
+- **Progress.** The crawl ran on from page 5,987 at 08:21Z to page 8,352 at 14:58Z, frontier
+  2025-09-23. The machine was on mains power by then.
+- **Stop, then refusal.** At 15:00:15Z traverse 24885, in backoff with no collector, got one
+  TERM and stopped cleanly. The fast-forward of the main checkout was then refused by Claude
+  Code's auto-mode permission check as a production deploy.
+- **Resumed unchanged.** At 15:01Z the traversal resumed on unchanged code (`67de40b`), with no
+  `--refresh` and no recheck run in the database. Run `979e18b8` kept its ID and was at page
+  8,358 by 15:01:55Z. The processes are traverse 70353, caffeinate 70355 and collector 70356;
+  the collector's PID changes each chunk.
+- **Blocker.** The deploy needs the operator's approval, or the operator runs it.
+- **Candidate set now.** A read-only `--auto --dry-run` against the live database at 08:5xZ
+  gave 112 dates (2022-11-15 → 2025-02-24), 16,203 held rows, at least 866 pages and 1,426
+  requests. That is about 5.9 h awake at the seed pace, and it has grown with the frontier.
+- **Cleanup.** The scratch database copies under /tmp (`m3check/`, `d1_recheck_backup.sqlite`,
+  `recheck_acceptance.sqlite`) were deleted.
+
 ### Deploy and restart commands
 
 ```bash
