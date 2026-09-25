@@ -1522,3 +1522,74 @@ Next task: fix the dormant-gap persistence on branch `feat/d1-recheck`, and depl
 operator-approved stop. It does not justify a stop on its own. When the dated range completes,
 run `recheck --auto` again; it will pick up these 18 dates and any new candidates. The
 undated-tail decision is still the operator's.
+
+### Fix: a resume stores its dormant gap at once (2026-09-25, not deployed)
+
+What changed:
+
+- **`ingestion/db.py`, `resume_or_start_run`.** A new gap is written into the cursor by the
+  same `UPDATE` that overwrites the heartbeat it was measured from. `connect()` runs in
+  autocommit, so the gap is durable before the chunk can fail. When no gap is added, the
+  stored cursor is not rewritten, so an uninterrupted traversal's checkpoint stays byte for
+  byte as it was. `cpd.py` now only carries the list through its checkpoints.
+- **`Run.dormant_since`, `written_by_this_run` and `recheck.load_run`.** This came from a
+  review finding.
+  - The problem: every recorded gap is closed by a resume, so the stretch a *stopped* coverage
+    run is dormant in right now is recorded nowhere. `coverage_first_seen` then credited the
+    paused traversal with rows a later pass wrote.
+  - Why it matters: a date the traversal skipped over entirely, then written by a later pass,
+    widened the previous date's span across a rebuild band. That made the previous date a
+    spurious candidate. This was reproduced in a synthetic test.
+  - The fix: `load_run` sets `dormant_since` to the run's heartbeat unless it is `running`,
+    because the `--dry-run` path reads without the source lock.
+  - Where it applies: only in recheck candidate selection. The collector's own census never
+    sets it, and it is never stored.
+- **Crimes collector.** It also resumes through this function, and its checkpoints drop the
+  key again. Nothing there reads it, so this is harmless and is noted in the `Run` comment.
+
+Verification:
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q` ran **501 tests, OK**, up from
+  496. Five tests are new, all with synthetic fixtures:
+  - 2 in `test_cpd_cursor.py`. One reproduces the live case through the real import path: a
+    resume whose replay gets the "No Results Found" page ends `failed` / `source_fault`, and
+    the stored cursor must already hold the full gap.
+  - 3 in `test_recheck.py`.
+- Two adversarial reviewers each reverted the code changes and confirmed that every behavioural
+  test fails without its fix. The untouched-cursor test is a regression guard and passes
+  either way.
+- Round 1 raised one real finding, the open stretch above, which was fixed. Round 2 approved
+  with nits; the comment scope and a test name were fixed.
+
+**Not deployed.** The running traversal's gap handling does not affect it now: frontier
+2025-10-05, and every row written in the lost window is dated 2025-06-15 or earlier. It ships
+with the next operator-approved stop, before the next recheck.
+
+- **The lost gap on run `979e18b8`** (`2026-09-25T15:17:11Z → 21:57:27Z`) is not rebuilt by
+  this fix.
+- **Its effect is nil in practice.** Those rows are behind the frontier. Every date the
+  recheck wrote rows for already had earlier rows from the traversal, and
+  `coverage_first_seen` keeps each date's earliest.
+- **It can be written back while the traversal is stopped,** as part of the same approved
+  stop. Only do it while no collector holds the lock:
+  `UPDATE import_runs SET cursor = json_set(cursor, '$.dormant_gaps', json(<existing gaps
+  plus the lost one, in order>)) WHERE id = '979e18b8-64a7-4f4a-b156-f40c79263da9'`.
+
+Deploy at the next stop:
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+pgrep -fl "ingestion (traverse|cpd)"      # TERM traverse once, then the collector once, by PID
+git fetch origin && git merge --ff-only origin/feat/d1-recheck
+python3 -B -s -m ingestion recheck --auto --dry-run
+nohup sh -c 'caffeinate -is python3 -u -B -s -m ingestion recheck --auto >> data/research/recheck.log 2>&1;
+  echo "=== recheck exit $? $(date -u +%FT%TZ); resuming traverse" >> data/research/recheck.log;
+  caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC >> data/research/crawl.log 2>&1' \
+  < /dev/null > /dev/null 2>&1 &
+```
+
+The server needs no restart for this change: no `server/` or `src/` file changed.
+
+Crawl at 22:21:58Z: run `979e18b8` was `running` at page 8,565, about 4 pages a minute since
+the resume. Battery 71%, discharging, about 13 h left. The dated range still needs mains power,
+the lid open and a stable network.

@@ -672,7 +672,11 @@ and its own timestamps. A date's span runs from the moment that run first wrote 
 date to the moment it first wrote a row of the next date it reached, which is the stretch in
 which the date's pages were being read; a date whose span contains a rebuild instant is a
 candidate. Rows written while the run lay dormant belong to whatever pass was collecting then,
-so the dormant gaps recorded in its cursor decide, not a bare timestamp comparison. Only dates
+so the dormant gaps recorded in its cursor decide, not a bare timestamp comparison. So does
+the stretch a stopped run is dormant in now: it begins at the run's last heartbeat and no
+resume has closed it yet, so no cursor holds it, and without it a recheck would credit the
+paused traversal with rows another pass wrote since. A run still marked `running` gets no
+such stretch, because a collector may be advancing it as the dry run reads. Only dates
 behind the recorded frontier are offered (the frontier date itself may be half read), and a
 date an earlier recheck verified is not offered again, which is what makes re-invocation the
 way to continue. `--dates` reads an explicit list instead, always. The count grows as the
@@ -743,7 +747,10 @@ to a reserved name no record type can spell, so the blank traversal goes on resu
 cursor, `traverse` still reports that run as its state, and the public API never reports a
 recheck as a coverage or latest run. When the traversal resumes afterwards it records the
 recheck's stretch as a dormant gap, so the rows the recheck wrote count as already held rather
-than as re-serves. `--dry-run` prints the dates and the estimate from a read-only connection: no
+than as re-serves. The gap is stored by the same statement that resumes the run, so a chunk
+that fails before its first commit keeps it. Until 2026-09-25 it reached the cursor only with
+the first committed page, and the resume after the first full recheck lost one that way (see
+PROGRESS.md). `--dry-run` prints the dates and the estimate from a read-only connection: no
 lock, no HTTP client, nothing written. A WAL database needs its `-shm` sidecar for that
 read-only open and a read-only connection may not create one, so a bare `sqlite3` backup copy —
 which has no sidecar — cannot be dry-run against until something opens it read-write once. The

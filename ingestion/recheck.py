@@ -280,7 +280,15 @@ def parse_date_results(value: Any) -> Dict[str, Dict[str, Any]]:
 
 
 def load_run(row) -> Run:
-    """A stored run row as the ``Run`` the census and the gap rules already understand."""
+    """A stored run row as the ``Run`` the census and the gap rules already understand.
+
+    A run that is not ``running`` is dormant right now, in a stretch that begins at its last
+    heartbeat and that no resume has closed, so no cursor holds it. It is carried as
+    ``dormant_since`` rather than as a gap for exactly that reason: it has no end yet. A run
+    still marked ``running`` is left without one, because a collector may be advancing it as
+    this reads - the plan path derives dates without the source lock - and its rows really
+    are its own.
+    """
     cursor = _json_object(row["cursor"]) or {}
     return Run(
         id=row["id"],
@@ -292,6 +300,7 @@ def load_run(row) -> Run:
         rows_written=int(row["rows_written"] or 0),
         started_at=row["started_at"],
         dormant_gaps=parse_dormant_gaps(cursor.get("dormant_gaps")),
+        dormant_since=None if row["status"] == "running" else row["heartbeat_at"],
     )
 
 
@@ -331,7 +340,9 @@ def coverage_first_seen(conn, run: Run) -> List[Tuple[str, str]]:
     Ascending by date, which is the order an ascending traversal met them in. Rows written
     while the run lay dormant belong to whatever pass was collecting then - a typed pass, or
     an earlier recheck - so ``written_by_this_run`` and not a bare timestamp comparison
-    decides, exactly as the page census decides it.
+    decides, exactly as the page census decides it. That includes the stretch a stopped run
+    is dormant in at this moment, which ``load_run`` carries as ``dormant_since``: a recheck
+    reading a paused traversal is itself running in that stretch.
     """
     if not run.started_at:
         # Only a run row written before that column existed can land here, and nothing can be

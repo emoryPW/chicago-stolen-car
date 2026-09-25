@@ -1328,6 +1328,70 @@ class DormantGapTests(TraversalTestCase):
         self.assertNotIn("2023-01-03", dates)
 
 
+class DormantNowTests(TraversalTestCase):
+    """The stretch a stopped traversal is dormant in *now*, which no resume has closed.
+
+    Every recorded gap ends at a resume, so a traversal that has not resumed since another
+    pass wrote has nothing on record for that stretch. A recheck reads the traversal exactly
+    there - it runs because the traversal is stopped - so this is the common case and not an
+    edge of one.
+    """
+
+    def test_rows_a_pass_wrote_while_the_traversal_is_still_stopped_are_not_its_own(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        blank = self.traverse_pages(FakeSource(rows), max_pages=1)
+        self.iso.tick()
+        # An earlier recheck reads a date the traversal has not reached, and the traversal
+        # never resumes afterwards: nothing closes the stretch, so no cursor records it.
+        self.run_recheck(FakeSource(rows, self.clock), ["2023-01-03"])
+        self.iso.tick()
+
+        run = coverage_run(self.conn)
+        self.assertEqual(run.id, blank["run_id"])
+        self.assertEqual(run.dormant_gaps, [])
+        self.assertEqual(run.dormant_since, "2026-09-24T00:00:00Z")
+        dates = dict(coverage_first_seen(self.conn, run))
+        self.assertEqual(list(dates), ["2023-01-01"])
+
+    def test_a_run_still_marked_running_is_given_no_open_dormant_stretch(self):
+        # The plan path derives dates without the source lock, so the traversal it reads may
+        # be live. A run still marked running is writing its own rows and gets no open
+        # stretch; only that keeps a plan honest beside a working collector.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4))
+        blank = self.traverse_pages(FakeSource(rows), max_pages=1)
+        self.assertEqual(coverage_run(self.conn).dormant_since, "2026-09-24T00:00:00Z")
+        self.conn.execute(
+            "UPDATE import_runs SET status = 'running' WHERE id = ?", (blank["run_id"],)
+        )
+        self.assertIsNone(coverage_run(self.conn).dormant_since)
+
+    def test_a_date_the_traversal_hopped_is_not_offered_through_the_date_before_it(self):
+        # The loss this tool exists for: a rebuild hid the second date's group, so the
+        # traversal wrote the first date and the third and never the second.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        without_second = [row for row in rows if row["tow_date"] != tow_date("2023-01-02")]
+        self.iso.tick(5)
+        blank = self.traverse_pages(FakeSource(without_second), max_pages=1)
+        self.iso.tick(5)
+        self.traverse_pages(FakeSource(without_second), max_pages=2)
+        # The two chunks sit inside one clear stretch, so no rebuild ran while the first
+        # date's pages were served and there is nothing here to repair.
+        self.assertEqual(resolve_dates(self.conn)[0], [])
+
+        # Half an hour later - across a rebuild - a typed pass writes the hopped date.
+        self.iso.tick(30)
+        second = [row for row in rows if row["tow_date"] == tow_date("2023-01-02")]
+        self.traverse_pages(FakeSource(second), record_type="TOW", sortdir="DESC")
+
+        run = coverage_run(self.conn)
+        self.assertEqual(run.id, blank["run_id"])
+        self.assertNotIn("2023-01-02", dict(coverage_first_seen(self.conn, run)))
+        # Counted as the traversal's own, that row would become the first date's successor
+        # and stretch its span from five minutes to thirty-five, across a rebuild band, so a
+        # date read wholly inside one clear stretch would be offered for re-reading.
+        self.assertEqual(resolve_dates(self.conn)[0], [])
+
+
 class PrivacyTests(RecheckTestCase):
     """Dates, pages and counts leave this tool. Nothing else does."""
 

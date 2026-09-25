@@ -196,8 +196,17 @@ class Run:
     started_at: Optional[str] = None
     # The stretches between this run's invocations in which another run of the same source was
     # writing. Carried so "first seen after this run started" does not mean "this run wrote
-    # it"; see ``written_by_this_run``.
+    # it"; see ``written_by_this_run``. The resume writes a new stretch into the cursor before
+    # handing the run back, and the CPD collector's checkpoints carry it through, so there it
+    # is always what the stored cursor holds. The crimes collector builds each checkpoint
+    # afresh and drops it again; nothing there reads it.
     dormant_gaps: List[List[str]] = field(default_factory=list)
+    # This run's last sign of life, when it is not the one writing now: the open end of the
+    # stretch it is dormant in at this moment. A recorded gap always has an end, because a
+    # resume is what closes it; a run that has not resumed yet is dormant in a stretch with
+    # no end, and nothing it did not already write can be its own. Left None for the run a
+    # collector is itself advancing, whose rows are being written right now.
+    dormant_since: Optional[str] = None
 
 
 def recover_abandoned_runs(conn: sqlite3.Connection, source_id: str) -> int:
@@ -428,6 +437,9 @@ def record_dormant_gap(
     time, so every row written in between was written by some other run. The gap is only
     recorded when another run of this source actually overlaps it, which keeps the cursor of
     an uninterrupted traversal exactly as small as it was.
+
+    Returns the list to store; the caller writes it, and ``resume_or_start_run`` does so in
+    the statement that overwrites the heartbeat this gap was measured from.
     """
     kept = [[start, end] for start, end in gaps]
     if not since or not until or since >= until:
@@ -453,6 +465,13 @@ def written_by_this_run(run: Run, first_seen_at: Optional[str]) -> bool:
     not reached yet; counted as re-serves, tens of thousands of them would swamp the ~2% skid
     the counter exists to measure. Those rows were all written while this run was dormant
     between invocations, and the dormant gaps recorded on resume are exactly where they sit.
+    Each one is written into the run's cursor by the resume that measured it, so a chunk that
+    ends before committing a page still leaves the stretch it was dormant on the record.
+
+    A run read from the table while it is stopped is dormant in one more stretch, the one it
+    is in now, which no resume has closed and so no cursor holds: ``dormant_since`` is its
+    open start. Without it a reader of a paused or failed traversal counts every row another
+    pass has written since as the traversal's own.
 
     Both boundaries are exclusive, so a row written in the same second as this run's last
     heartbeat or its resume counts as this run's own. That second is where its own last and
@@ -460,6 +479,8 @@ def written_by_this_run(run: Run, first_seen_at: Optional[str]) -> bool:
     the source lock makes rare.
     """
     if not first_seen_at or not run.started_at or first_seen_at < run.started_at:
+        return False
+    if run.dormant_since and first_seen_at > run.dormant_since:
         return False
     return not any(start < first_seen_at < end for start, end in run.dormant_gaps)
 
@@ -497,19 +518,45 @@ def resume_or_start_run(
             resumed_at = utcnow()
             # Recorded before the heartbeat is overwritten: afterwards there is no trace of
             # how long this run was dormant, or of who wrote while it was.
+            held = parse_dormant_gaps(cursor.get("dormant_gaps"))
             gaps = record_dormant_gap(
                 conn,
                 source_id,
                 existing["id"],
-                parse_dormant_gaps(cursor.get("dormant_gaps")),
+                held,
                 existing["heartbeat_at"],
                 resumed_at,
             )
-            conn.execute(
-                "UPDATE import_runs SET status = 'running', heartbeat_at = ?, finished_at = NULL, "
-                "reason = NULL, page_budget = ? WHERE id = ?",
-                (resumed_at, page_budget, existing["id"]),
-            )
+            if gaps == held:
+                # Nothing new to keep, so the stored cursor is left byte for byte as it was:
+                # an uninterrupted traversal's checkpoint stays exactly as small as it was.
+                conn.execute(
+                    "UPDATE import_runs SET status = 'running', heartbeat_at = ?, "
+                    "finished_at = NULL, reason = NULL, page_budget = ? WHERE id = ?",
+                    (resumed_at, page_budget, existing["id"]),
+                )
+            else:
+                # A new gap is stored by the same statement that overwrites the heartbeat it
+                # was measured from, because that heartbeat is the only record of where the
+                # stretch began. Waiting for the next page checkpoint to carry it loses the
+                # gap outright whenever the chunk ends before its first commit - the replay
+                # of the last committed page met the source's "No Results Found" page and the
+                # run failed source_fault (live, 2026-09-25), and equally an interrupt, a
+                # parse failure or an access refusal there. The next resume would then
+                # measure only from this resume, and the rows another pass wrote in the lost
+                # stretch would count as this run's own re-serves.
+                cursor = dict(cursor, dormant_gaps=gaps)
+                conn.execute(
+                    "UPDATE import_runs SET status = 'running', heartbeat_at = ?, "
+                    "finished_at = NULL, reason = NULL, page_budget = ?, cursor = ? "
+                    "WHERE id = ?",
+                    (
+                        resumed_at,
+                        page_budget,
+                        json.dumps(cursor, sort_keys=True),
+                        existing["id"],
+                    ),
+                )
             return Run(
                 id=existing["id"],
                 source_id=source_id,

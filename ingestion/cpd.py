@@ -882,9 +882,10 @@ def import_cpd(
     # 2026-09-24). A legacy cursor has no count; its frontier is unset anyway.
     last_dated = run.cursor.get("last_page_dated_rows")
     # Established by the resume itself: the stretches in which another scope's pass, and not
-    # this run, was the collector writing. Carried through every checkpoint this run stores,
-    # and left out while there are none, so an uninterrupted traversal's cursor keeps exactly
-    # the shape it has always had.
+    # this run, was the collector writing. The resume has already stored them, so a chunk that
+    # ends before its first commit keeps them; every checkpoint below carries the same list
+    # through unchanged. Left out while there are none, so an uninterrupted traversal's cursor
+    # keeps exactly the shape it has always had.
     dormant_gaps = run.dormant_gaps
     # Pages the source would not serve at all (see UNREADABLE_RECHECK_SECONDS). Both are
     # carried through every checkpoint, like dormant_gaps, and left out of the checkpoint

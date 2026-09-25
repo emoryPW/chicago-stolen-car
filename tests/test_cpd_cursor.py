@@ -20,6 +20,8 @@ from ingestion import CPD_SOURCE_ID
 from ingestion.cpd import (
     EXPECTED_HEADERS,
     FIELD_NAMES,
+    NO_RESULTS_MARKER,
+    TransientSourceFault,
     advance_frontier,
     dated_row_count,
     import_cpd,
@@ -69,6 +71,10 @@ CELL_CLASSES = {
 # Both far past the Chicago date the collector compares against, so the normalizer rejects
 # them as future exactly as it does the real source's 2091/2093 rows.
 FUTURE_DATE = "Dec 31, 2093"
+
+# What the source serves instead of a results page when its listing is being rebuilt: results
+# chrome, no table, and its own error text. The collector reads it as a transient fault.
+ERROR_PAGE = "<html><body><h2>Error: {}</h2></body></html>".format(NO_RESULTS_MARKER)
 
 
 def source_row(index, record_type="TOW", tow_date="Jan 5, 2024"):
@@ -410,6 +416,75 @@ class InterleavedScopeCounterTests(CursorTestCase):
         self.assertEqual(len(gaps), 1)
         # The stretch runs from this run's last sign of life to the moment it was resumed.
         self.assertEqual(gaps[0], ["2026-09-24T00:01:00Z", "2026-09-24T00:03:00Z"])
+
+    def raw_cursor(self, run_id):
+        """The stored cursor as text, so "unchanged" can mean byte for byte."""
+        return self.conn.execute(
+            "SELECT cursor FROM import_runs WHERE id = ?", (run_id,)
+        ).fetchone()["cursor"]
+
+    def status_of(self, run_id):
+        row = self.conn.execute(
+            "SELECT status, reason FROM import_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        return row["status"], row["reason"]
+
+    def test_the_gap_is_stored_by_the_resume_that_fails_before_committing_a_page(self):
+        # The live loss of 2026-09-25: the chunk that resumed replayed its last committed
+        # page, met the source's own "No Results Found" error page, and ended source_fault
+        # without ever committing. The heartbeat the gap was measured from had already been
+        # overwritten, so a gap that only reached the cursor on the next page checkpoint was
+        # gone for good, and the pass that wrote in it became this run's own re-serves.
+        blank = self.blank_chunk_one()
+        self.clock.tick()
+        self.collect(
+            [page([source_row(9)], with_next=False, total=1)],
+            record_type="TOW",
+            sortdir="DESC",
+        )
+        self.clock.tick()
+        with self.assertRaises(TransientSourceFault):
+            self.collect([ERROR_PAGE])
+
+        self.assertEqual(self.status_of(blank["run_id"]), ("failed", "source_fault"))
+        # Already durable, with nothing committed since the gap was measured.
+        cursor = self.cursor(blank["run_id"])
+        self.assertEqual(cursor["committed_page"], 2)
+        self.assertIn(
+            "dormant_gaps",
+            cursor,
+            "the resume overwrote the heartbeat without storing the gap it measured from it",
+        )
+        self.assertEqual(
+            cursor["dormant_gaps"], [["2026-09-24T00:00:00Z", "2026-09-24T00:02:00Z"]]
+        )
+
+        # The next resume measures only from the failed chunk, in which nothing else ran, so
+        # the stretch it would otherwise have lost has to be the one still on the record.
+        self.clock.tick()
+        replayed = page([source_row(3), source_row(4)], with_next=True, total=6, page_number=2)
+        forward = page([source_row(9), source_row(7)], with_next=False, total=6, page_number=3)
+        resumed = self.collect([replayed, forward])
+        self.assertEqual(resumed["run_id"], blank["run_id"])
+        cursor = self.cursor(blank["run_id"])
+        self.assertEqual(
+            cursor["dormant_gaps"], [["2026-09-24T00:00:00Z", "2026-09-24T00:02:00Z"]]
+        )
+        # Row 9 was the typed pass's, written inside that stretch: already held, never a
+        # re-serve of this run's own.
+        self.assertEqual(cursor["already_held"], 1)
+        self.assertEqual(cursor["repeats"], 0)
+
+    def test_a_resume_with_nothing_in_between_leaves_the_stored_cursor_untouched(self):
+        blank = self.blank_chunk_one()
+        before = self.raw_cursor(blank["run_id"])
+        self.clock.tick()
+        # The same failure, with no other pass in the stretch: there is no gap to record, so
+        # the resume must not rewrite the checkpoint at all.
+        with self.assertRaises(TransientSourceFault):
+            self.collect([ERROR_PAGE])
+        self.assertEqual(self.raw_cursor(blank["run_id"]), before)
+        self.assertNotIn("dormant_gaps", self.cursor(blank["run_id"]))
 
     def test_a_gap_recorded_earlier_still_classifies_rows_many_chunks_later(self):
         # The blank traversal meets the typed pass's rows thousands of pages after the pass
