@@ -139,7 +139,7 @@ The crime aggregate check, skipped by the first run's abort, succeeded in place 
 
 ## Outstanding limits
 
-Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and that too is now measured rather than feared: over pages 1–3,397 about 2% of read positions re-served rows already held, implying a similar number of skips. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
+Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and the cause is now known rather than feared: the source rebuilds its listing about every 30 minutes and reorders rows that share a tow date, so a date whose pages are read across a rebuild loses some of its rows (see *2026-09-25: the re-serves come from a 30-minute rebuild* below). A live re-read of five such dates found 158 rows the traversal had missed; 97 dates in pages 1–5,252 were read across a rebuild and still need the same re-read. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
 
 ## 2026-09-21 — depth probe and the decision to traverse ascending
 
@@ -359,9 +359,9 @@ The site's 447,609 STLVEH rows are the official Chicago Crimes dataset, 2001-01-
 
 ### Offset pagination re-serves rows, and therefore skips them
 
-`TOW_DATE` carries no time part, and in 2022–2024 roughly 84–174 PVTTOW rows share each day, so a date-only sort leaves same-date rows in an order the source does not hold stable across requests. Over pages 1–3,397 the traversal read **67,940** positions and obtained **66,634** distinct new rows: **1,306** positions re-served a row already held, which implies roughly the same number never served at all, mostly 2023 PVTTOW. About 2%. Pre-2022 pages, where few rows share a date, show none of it.
+`TOW_DATE` carries no time part, and in 2022–2024 roughly 84–174 PVTTOW rows share each day, so a date-only sort leaves same-date rows in an order the source does not hold stable across requests. Over pages 1–3,397 the traversal read **67,940** positions and obtained **66,634** distinct new rows: **1,306** positions re-served a row already held, which implies roughly the same number never served at all, mostly 2023 PVTTOW. About 2%. Pre-2022 pages, where few rows share a date, show none of it. **Corrected 2026-09-25, below:** the inference holds only in part. Some re-served positions are the source listing one record twice, which loses nothing; the ones that do cost rows are dates read across the source's 30-minute rebuild, and those rows can be read back.
 
-This is separate from the deliberate replay of the last committed page on resume. The collector now counts the effect instead of leaving it inferred: each committed page records in its private cursor how many of its rows this run wrote itself and was served again at a later offset (`repeats`) and how many were written by something else (`already_held`), and logs both per page. "Something else" is an earlier sample **or another scope's pass that ran between two chunks of this run** — the documented TOW workflow. A row counts as re-served only if it was first seen while this run, and not another, held the source; without that distinction a TOW pass writing tens of thousands of rows ahead of the blank front would be counted as re-serves and swamp the ~2% the measurement exists to take. A recovery pass — first probing whether the source offers a second sort key or any event-date filter — is future work.
+This is separate from the deliberate replay of the last committed page on resume. The collector now counts the effect instead of leaving it inferred: each committed page records in its private cursor how many of its rows this run wrote itself and was served again at a later offset (`repeats`) and how many were written by something else (`already_held`), and logs both per page. "Something else" is an earlier sample **or another scope's pass that ran between two chunks of this run** — the documented TOW workflow. A row counts as re-served only if it was first seen while this run, and not another, held the source; without that distinction a TOW pass writing tens of thousands of rows ahead of the blank front would be counted as re-serves and swamp the ~2% the measurement exists to take. The probe for a second sort key or an event-date filter found neither; the recovery route it found instead is below.
 
 ### Defects found, and what changed
 
@@ -526,3 +526,132 @@ Three limits remain, recorded rather than engineered away:
   allowance is about 88 at page 4,436 and grows by one per 50 pages deeper). Each of those
   skips still needs its own neighbour read and 60 s recheck, and each is recorded in the cursor
   and disclosed in the public warning, so the loss stays evidenced and visible.
+
+## 2026-09-25: the re-serves come from a 30-minute rebuild, and the lost rows can be read back
+
+Task F asked whether the D1 loss (offset paging over a date-only sort) could be recovered. The
+crawl was paused for this work (03:35–04:10Z) so the source saw one client. All work was
+read-only: the scripts `data/research/d1_refresh.py`, `d1_probe.py` and `d1_collide.py`
+(ignored) open the database `mode=ro` and print dates, counts, positions and column names only.
+
+### No second sort key, no date filter
+
+The results page offers one sort column at a time: `TOW_DATE`, `HDVEHICLE_TYPE_CODE_CD`,
+`INVENTORY_NO`, `RD_NO`, `LDVIN`, `LDLIC`, `LDLIS`, `LDVYR`, `LDVMA`. The search filters are VIN,
+plate, plate state, model year, make, RD number, record type and the two colours. There is no
+date filter and no page-size parameter. `INVENTORY_NO`, the one column that might order rows
+uniquely, was blank on every sampled row. Crafted or compound sort values were not tried, since
+that goes beyond the site's ordinary controls. So the route the plan named is closed.
+
+### The source rebuilds its listing about every 30 minutes
+
+The collection logs hold 151 chunks that failed with exit 5, which means the source faulted.
+Seventy of them failed in four clock minutes:
+
+| Clock minute | :27 | :28 | :57 | :58 | each other minute |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Failed chunks | 20 | 11 | 25 | 14 | 1–5 |
+
+The re-served rows follow the same clock. Taking each rebuild instant that fell while the
+traversal was inside one tow date's pages:
+
+- In 18 of 21 such instants, the date most re-served afterwards was that same date.
+- About 82% of the re-serves attributed to one instant fell on a single date.
+- The two passes cross-check each other. The TOW-only pass found 5 TOW rows on dates the
+  ascending pass had already read. Three of the five lay on dates an ascending rebuild had
+  straddled. Those straddled dates hold 1.15% of the TOW rows on passed dates, so the chance
+  of three or more landing there is about 1.5 × 10⁻⁵.
+
+The model this supports:
+
+- At each rebuild, the source reorders rows that share a tow date.
+- Between rebuilds, the order is stable.
+- A date whose pages are all read within one period loses nothing.
+- A date whose pages straddle a rebuild is served partly twice, and partly never.
+- With a pure reshuffle, the rows never served equal the rows served twice. When the chunk
+  that met the rebuild failed and restarted, the collector replayed its last committed page
+  first, so the loss is one page (20 rows) fewer than the re-serves.
+
+### A live re-read confirms it (predictions pre-registered)
+
+`d1_probe.py` located each date's first page, then read all of its pages within one period. It
+waited out the :26:30–:31:30 and :56:30–:01:30 bands, then re-read the first page to check the
+order had held. The predictions were written down before the probe ran: band dates would show
+rows not held, and short-only dates and controls would show about none.
+
+The column groups are:
+
+- **Kind, Date, Re-served in the crawl:** which date was probed, and how many rows the crawl was
+  served twice there.
+- **Served, Distinct, Repeats in one read:** what the probe's single read returned.
+- **Held, Served but not held, Held but not served:** that read compared with the database.
+
+| Kind | Date | Re-served in the crawl | Served | Distinct | Repeats in one read | Held | Served but not held | Held but not served |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| band | 2023-05-13 | 67 | 189 | 187 | 2 | 142 | **45** | 0 |
+| band | 2023-09-02 | 67 | 193 | 186 | 7 | 138 | **48** | 0 |
+| band | 2023-06-10 | 48 | 183 | 181 | 2 | 153 | **28** | 0 |
+| band | 2023-05-25 | 39 | 139 | 136 | 3 | 117 | **19** | 0 |
+| band | 2024-04-19 | 38 | 162 | 162 | 0 | 144 | **18** | 0 |
+| short only | 2023-08-22 | 3 | 107 | 99 | 8 | 99 | 0 | 0 |
+| short only | 2023-09-01 | 2 | 165 | 159 | 6 | 159 | 0 | 0 |
+| short only | 2023-08-25 | 2 | 134 | 128 | 6 | 128 | 0 | 0 |
+| control | 2023-01-07 | 0 | 194 | 192 | 2 | 192 | 0 | 0 |
+| control | 2023-02-11 | 0 | 189 | 186 | 3 | 186 | 0 | 0 |
+| control | 2023-02-18 | 0 | 204 | 203 | 1 | 203 | 0 | 0 |
+
+Every read stayed inside one period, and in every read the first page came back in the same
+order.
+
+- **Band dates held a lot of missed rows.** The five band dates had 158 rows the traversal had
+  never been served, 19% of their 852 records. On each date the missing count is 19–22 below
+  its re-serve count, which is the one replayed page.
+- **The other six dates missed nothing.** The short-only dates and the controls showed no
+  missing rows.
+- **Nothing was dropped.** No held row was absent from its date, so the source had not removed
+  or altered any of these records.
+- **Rows are not being back-filled.** Nothing new was added to these 2023 dates, which is why
+  the controls read 0 and not a small positive number.
+
+One prediction failed: that a stable read would repeat nothing. Ten of the eleven reads did
+repeat rows, 40 in 1,859 positions. The next check explains it.
+
+### Some records are listed more than once, and that loses nothing
+
+`d1_collide.py` read 2023-08-22 and 2023-09-01 twice, back to back, within one period. For each
+row identity served more than once, it compared all 13 columns of the copies. Both reads
+returned the same order.
+
+- All 11 repeated identities were identical in every column.
+- Each sat at the same positions in both reads.
+- Most were adjacent. Some were 10–88 positions apart. One record appeared five times.
+- Ten of the eleven carry only a plate, with no VIN and no RD number. The other carries only a
+  VIN.
+
+The source's listing simply contains these records more than once. The collector's identity
+counts each such record once, which is correct.
+
+This also explains the short-gap re-serves: a duplicate pair split across a page boundary shows
+up as a re-serve on the next page. Such re-serves are not skips. The page census cannot see a
+pair inside one page, because it checks before the page is written.
+
+### What it costs, and how to get the rows back
+
+The earlier reading, that 1,306 re-served positions implied about as many skipped rows, is
+superseded:
+
+- **Duplicates cost nothing.** Duplicate listings account for some of those re-serves.
+- **Replays offset part of it.** Each rebuild-time restart's replayed page makes up 20.
+- **All the real loss is on dates read across a rebuild.** Up to page 5,252, run `979e18b8`
+  read 97 dates whose span overlaps a rebuild band. A date's span runs from its first row
+  first seen to the first row of the next date. All five band dates are among the 97; the
+  controls and two of the three short-only dates are not.
+- **Re-reading them is cheap.** Re-reading all 97 costs about 820 pages plus a few locating
+  reads per date, roughly three hours at the probe's pace. The five worst yielded 158
+  rows. The total across the 97 is measured by re-reading them, not estimated here.
+- **The rest of the traversal will lose rows the same way.** 2025–26 dates are denser than 2023:
+  TOW alone runs 60–144 a day there. So each rebuild met there will cost rows until the same
+  re-read runs over those dates.
+
+Rows read back this way are ordinary Find My Car rows, with the same identity and provenance.
+They are the source's own records, missed only by how offset paging met its rebuild.

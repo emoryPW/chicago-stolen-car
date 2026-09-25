@@ -1224,3 +1224,79 @@ Next task: **F, D1 recovery probe.** Check whether Find My Car accepts a second 
 any event-date filter. Run it only while no collector is running, so the source sees a single
 client. If it does, re-query the dense 2022-11 → 2024 days one day at a time. If not, keep the
 documented ~2% loss. The undated-tail decision is still the operator's.
+
+## Task F: the D1 loss is a 30-minute source rebuild, and the rows can be read back (2026-09-25)
+
+Branch `feat/d1-recheck`. Planning, analysis and probes ran on Opus 5.5, and all of it was
+read-only. The live database was opened `mode=ro` and nothing in `ingestion/` changed. The full
+write-up is in `docs/SOURCES.md` under *2026-09-25: the re-serves come from a 30-minute
+rebuild*.
+
+### Result
+
+- **No second sort key and no date filter.** The sort links take one column at a time, and
+  `INVENTORY_NO` is blank on every sampled row. The route the plan named is closed.
+- **The loss comes from the source's rebuild.** The source rebuilds its listing about every
+  30 minutes and reorders rows that share a tow date. Of the 151 failed chunks, 70 fell in
+  clock minutes :27, :28, :57 and :58.
+- **One rebuild spoils one date.** Only a date whose pages are read across a rebuild loses
+  rows; the order holds between rebuilds.
+- **The pre-registered live probe confirmed it** (11 dates):
+  - The five band dates held **158** rows the traversal had never been served.
+  - On each date the missing count was 19–22 below its re-serve count, which is the one page
+    replayed on restart.
+  - The three controls and three short-only dates missed nothing, and no held row had gone.
+- **Repeats inside one stable read are duplicates in the source.** 40 were found in 1,859
+  positions. `d1_collide.py` showed every one is identical in all 13 columns and sits at a
+  fixed position, and one record is listed five times. The collector counting each once is
+  correct, and they lose nothing.
+- **The earlier "1,306 re-served ⇒ ~1,306 skipped" is superseded.** Up to page 5,252, run
+  `979e18b8` read **97 dates** across a rebuild band. Re-reading them is about 820 pages plus
+  locating reads, roughly three hours, and it will measure the total.
+
+### Operations
+
+- 03:34:56Z: one TERM to traverse 59334. 03:34:58Z: one TERM to collector 8067. Chunk 11
+  exited 0 at page 5252, and the run was left `partial/interrupted`, frontier 2024-11-27.
+- Probes ran 03:35:31–03:54:06Z (`d1_probe.py`) and 04:01–04:10Z (`d1_collide.py`). Each made
+  sequential requests with a 2 s delay, as the only client.
+- 04:10:43Z: resumed with no `--refresh`. The run kept ID `979e18b8` and was at page 5257,
+  frontier 2024-11-28, by 04:12:47Z. The processes are traverse 24885 and caffeinate 24888;
+  the collector's PID changes with each chunk.
+- The ignored research files are in `data/research/`: `d1_refresh.py`, `d1_probe.py`,
+  `d1_probe_predictions.txt`, `d1_probe.out`, `d1_collide.py` and `d1_collide.out`. They hold
+  counts, positions and column names only.
+
+### Blockers: power, sleep and network
+
+- The source faulted at page 5121 from 22:57 to 23:04Z on 09-24.
+- The lid was then closed from 23:01:41Z on 09-24 to 03:13:46Z on 09-25. The driver read
+  2.8 h awake against 6.8 h wall at 03:27Z.
+- At 03:37Z the machine was on battery at 51%, discharging, and on an iPhone hotspot.
+- **The machine needs mains power, the lid open and a stable network.**
+
+### Restart commands
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+pgrep -fl "ingestion (traverse|cpd)"   # stop: TERM traverse once, then the collector once
+# Resume the blank traversal (run 979e18b8). Never pass --refresh.
+nohup caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC \
+  >> data/research/crawl.log 2>&1 < /dev/null &
+```
+
+Next task: **M3, targeted recheck.** Add `python -m ingestion recheck`.
+
+- **What it does.** It re-reads whole tow-date groups of the blank ascending listing inside
+  one source period, and upserts what the traversal missed.
+- **Which dates.** It derives them from the coverage run: dates whose read span overlaps a
+  rebuild band. It can also take an explicit list.
+- **How it reads.** It waits out the bands and verifies the first page's order after each
+  read.
+- **How it stays separate.** It takes the source lock, and its runs carry their own scope.
+  The blank-run resume, traverse's state read and the server's coverage run must all ignore
+  it.
+- **When it runs.** It runs only while no collector runs: at a pause now for the 97 dates
+  already passed, and again after the dated range completes.
+
+The undated-tail decision is still the operator's.
