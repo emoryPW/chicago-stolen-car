@@ -1421,3 +1421,30 @@ Next task: **deploy M3 and run the recheck** as above. Then confirm:
 
 Rerun `recheck --auto` after the dated range completes. The undated-tail decision is still the
 operator's.
+
+### Deployed (2026-09-25T15:17Z, operator-approved) and the first live recheck
+
+- **Crawl stopped.** 15:17:07Z: one TERM to traverse 70353. 15:17:09Z: one TERM to collector
+  70356. The chunk exited 0, and run `979e18b8` is `partial/interrupted` at page 8,468,
+  frontier 2025-10-05.
+- **Main checkout fast-forwarded** to `969298f` and pushed. No `src/` file changed, so the
+  built UI was left as it was.
+- **Server restarted.** It was PID 80218 and is now PID 76148 on port 3001. `/api/meta` shows
+  Find My Car `partial`, `backfill.inProgress` true, frontier 2025-10-05.
+- **First live batch, `recheck --auto --limit 3`,** run `d8eb1958`. 15:18:24–15:21:25Z,
+  exit 0, `complete`.
+  - All three dates verified on the first attempt.
+  - 2022-11-15: 111 distinct, 0 new. 2022-11-16: 111 distinct, **2 new**. 2022-12-25: 42
+    distinct, 0 new.
+  - 30 requests in about 3 minutes, about 6 s each.
+  - `/api/meta` does not mention the recheck run. `latestRun` is still the TOW pass.
+- **The rest, started 15:22:04Z.** 139 dates (2022-12-26 → 2025-09-24), at least 1,228 pages
+  and 1,923 requests. The seed-pace estimate is about 8 h; at the measured ~6 s a request it
+  is nearer 3–4 h awake.
+- **How it runs.** It is chained so the blank traversal resumes by itself when the recheck
+  exits, whatever the exit code. The processes are wrapper `sh` 77909 and recheck 77911. The
+  output goes to `data/research/recheck.log`.
+
+To stop both the recheck and the traversal that would follow it, TERM the wrapper `sh` first, so
+nothing is started after it. Then send one TERM to the recheck's Python PID. To stop only the
+recheck and let the traversal resume, send one TERM to the recheck alone.
