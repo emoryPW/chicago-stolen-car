@@ -250,13 +250,29 @@ def retired_through(conn: sqlite3.Connection, source_id: str) -> Optional[int]:
         )
 
 
+# A targeted recheck (ingestion/recheck.py) re-reads single tow dates of the blank ascending
+# listing, so its query signature is the blank ascending one and would otherwise be read as
+# that traversal's own - which would hand a multi-day crawl's cursor to a tool that never
+# resumes, and publish a recheck run as the source's coverage. The signature carries this mode
+# instead, and it scopes to a name no record type can spell: ``cpd.safe_record_type``
+# uppercases, so a lowercase scope can never equal a record type, nor the blank scope.
+RECHECK_MODE = "recheck"
+RECHECK_SCOPE = "recheck"
+
+
 def signature_scope(signature: Dict[str, Any]) -> str:
     """The record-type scope a run covers.
 
     A run that filters on one record type ("TOW") and a broad run that filters on none ("")
     traverse different result sets, so they are different scopes and each keeps its own
     resumable cursor. Signatures without the key at all - the crime imports - are broad.
+
+    A recheck run is none of those. It reads whole date groups rather than a page range, and
+    resuming one would mean resuming a half-read group, so it takes a reserved scope of its
+    own: nothing resumes it, and nothing hunting for a traversal finds it.
     """
+    if signature.get("mode") == RECHECK_MODE:
+        return RECHECK_SCOPE
     value = signature.get("record_type")
     return str(value) if value else ""
 

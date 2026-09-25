@@ -14,8 +14,15 @@ nothing, so it can run at any time. It reports the same exit codes without recor
 `traverse` supervises a multi-day historical collection: it runs `cpd` in bounded chunks as
 subprocesses, so the lock, the checkpoint and these exit codes stay with the collector itself.
 
-Exit codes: 0 ok, 2 resume/schema problem, 3 parse failure, 4 access denied, 5 request
-failure, 6 another collector holds the lock, 130 interrupted.
+`recheck` re-reads whole Find My Car tow dates the traversal read across one of the source's
+30-minute rebuilds, which is where offset pagination over a date-only sort loses rows. It runs
+only while no collector runs - stop the traverse driver first - and its `--dry-run` opens the
+database read-only, takes no lock and makes no request at all.
+
+Exit codes: 0 ok, 1 a recheck that did not come back complete - either it was stopped
+(partial / interrupted) or it read every date and could not verify all of them (partial /
+dates_unverified), 2 resume/schema problem or no usable coverage run, 3 parse failure, 4
+access denied, 5 request failure, 6 another collector holds the lock, 130 interrupted.
 """
 
 from __future__ import annotations
@@ -24,11 +31,14 @@ import argparse
 import json
 import os
 import signal
+import sqlite3
 import sys
+from urllib.parse import quote
 from typing import Any, Dict, List, Optional
 
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from . import audit as source_audit
+from . import recheck as cpd_recheck
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
 from .cpd import (
     DEFAULT_SORTDIR,
@@ -63,6 +73,10 @@ MAX_DELAY = 3600.0
 MIN_TIMEOUT = 0.1
 MAX_TIMEOUT = 600.0
 MAX_RETRIES = 10
+# A recheck re-reads one date group per attempt, and a group that will not verify in a few
+# tries is not going to: something other than a rebuild is moving its rows.
+MAX_RECHECK_ATTEMPTS = 5
+MAX_RECHECK_DATES = 100000
 
 _stop_requested = False
 
@@ -272,6 +286,118 @@ def cmd_traverse(args: argparse.Namespace) -> int:
     return traverse(options, should_stop=_should_stop)
 
 
+def _read_only_connection(path: str):
+    """The database as a reader: it is never created, never upgraded and never locked.
+
+    `--dry-run` answers from what is already stored, and the live traversal owns every write
+    to this file, so opening it any other way would risk touching a running collector's
+    checkpoint to print an estimate.
+    """
+    absolute = os.path.abspath(path)
+    if not os.path.exists(absolute):
+        raise SystemExit("no database at {}; there is nothing to recheck".format(absolute))
+    try:
+        # Percent-encoded, because this is a URI and not a path: an unescaped '#' or '?' in
+        # the operator's path would end it early and open a different file read-only, or
+        # drop the mode and open this one writable.
+        conn = sqlite3.connect("file:{}?mode=ro".format(quote(absolute)), uri=True)
+        # SQLite sets up the WAL index at the first read rather than at the open, so the
+        # sidecar failure below surfaces on a statement and not on connect().
+        conn.execute("SELECT 1").fetchone()
+    except sqlite3.OperationalError as error:
+        # A database in WAL mode needs its -shm sidecar to be opened read-only, and a
+        # read-only connection is not allowed to create one. The file is there and intact;
+        # SQLite still reports only "unable to open database file", which reads like a
+        # missing or corrupt database to whoever followed the operating rule and stopped the
+        # collector first. Say what it actually is, and never quietly reopen this writable to
+        # print an estimate - the live traversal owns every write to it.
+        raise SystemExit(
+            "cannot open {} read-only: {}. A WAL database needs its -shm sidecar for a "
+            "read-only connection, and --dry-run will not create one. Open it once "
+            "read-write to restore the sidecar - `python3 -B -s -m ingestion status --db "
+            "{}` is enough - and run this again.".format(absolute, error, absolute)
+        )
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _recheck_dates(args: argparse.Namespace) -> Optional[List[str]]:
+    """The explicit date list, or None for --auto. Exactly one of the two is required."""
+    if bool(args.dates) == bool(args.auto):
+        raise SystemExit("recheck needs exactly one of --dates and --auto")
+    if not args.dates:
+        return None
+    # Same validation every other date argument gets, and duplicates collapse so a repeated
+    # date is not read twice.
+    seen: List[str] = []
+    for value in args.dates:
+        date = _parse_date_arg(value, "dates")
+        if date not in seen:
+            seen.append(date)
+    return sorted(seen)
+
+
+def cmd_recheck(args: argparse.Namespace) -> int:
+    """Re-reads whole Find My Car tow dates that a source rebuild tore in half.
+
+    Takes the same source lock as a collection run, so it can never overlap one; the traverse
+    driver and its collector have to be stopped first. `--dry-run` takes no lock, opens the
+    database read-only, builds no HTTP client and writes nothing at all.
+    """
+    _validate_http(args)
+    _bounded_int(args.max_attempts, "max-attempts", 1, MAX_RECHECK_ATTEMPTS)
+    # `is not None`, so --limit 0 is refused rather than read as "no limit at all".
+    limit = None
+    if args.limit is not None:
+        limit = _bounded_int(args.limit, "limit", 1, MAX_RECHECK_DATES)
+    dates = _recheck_dates(args)
+
+    if args.dry_run:
+        conn = _read_only_connection(args.db)
+        try:
+            planned, coverage = cpd_recheck.resolve_dates(conn, dates, args.run, limit)
+            report = cpd_recheck.plan(conn, planned)
+            report["coverage_run"] = coverage
+            _print_summary(report)
+            return 0
+        finally:
+            conn.close()
+
+    try:
+        lock = source_lock(args.db, CPD_SOURCE_ID).acquire()
+    except LockUnavailable:
+        print(
+            "[recheck] another Find My Car collector is running on this database. A recheck "
+            "re-reads dates the traversal has already passed, so it must not run beside it: "
+            "stop the traverse driver and then its collector, and run this again.",
+            file=sys.stderr,
+        )
+        return 6
+    try:
+        conn = connect(args.db)
+        try:
+            recover_abandoned_runs(conn, CPD_SOURCE_ID)
+            summary = cpd_recheck.recheck(
+                conn,
+                lambda: _client(args),
+                dates=dates,
+                run_id=args.run,
+                limit=limit,
+                max_attempts=args.max_attempts,
+                should_stop=_should_stop,
+            )
+            _print_summary(summary)
+            # Exit 1 is "not every requested date was shown to be complete", whether the run
+            # was stopped part way (interrupted) or read them all and could not verify some
+            # (dates_unverified). The rows are stored either way, and a supervisor must not
+            # read a partial verification as a clean pass; the summary says which it was.
+            return 0 if summary["status"] == "complete" else 1
+        finally:
+            conn.close()
+    finally:
+        lock.release()
+
+
 def cmd_repair_future_dates(args: argparse.Namespace) -> int:
     """Corrects already-imported Find My Car rows whose reported tow date is in the future.
 
@@ -345,14 +471,23 @@ def cmd_status(args: argparse.Namespace) -> int:
                 (source["id"],),
             ).fetchone()
             # The latest run of any scope, as the API's latestRun means it: a typed pass that
-            # finished after the broad traversal is genuinely the latest attempt. Columns are
-            # listed rather than selected with *, because the run row also carries the private
-            # cursor and query signature, which this report must never print.
-            run = conn.execute(
-                "SELECT id, status, reason, started_at, finished_at, pages_committed, rows_written "
-                "FROM import_runs WHERE source_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            # finished after the broad traversal is genuinely the latest attempt. A recheck
+            # run is not an attempt at coverage at all - it re-reads single dates of a pass
+            # that is still running - so it is passed over here exactly as the API passes it
+            # over, and this report goes on naming the collection's real latest run.
+            run = None
+            for row in conn.execute(
+                "SELECT id, status, reason, started_at, finished_at, pages_committed, "
+                "rows_written, query_signature FROM import_runs WHERE source_id = ? "
+                "ORDER BY started_at DESC, rowid DESC",
                 (source["id"],),
-            ).fetchone()
+            ):
+                if cpd_recheck.is_recheck_run(row):
+                    continue
+                # The signature is read to identify the run and then dropped: it is private
+                # replay detail, like the cursor, and this report must never print it.
+                run = {key: row[key] for key in row.keys() if key != "query_signature"}
+                break
             report["sources"].append(
                 {
                     "id": source["id"],
@@ -360,7 +495,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "undated": int(counts["undated"] or 0),
                     "mapped": int(counts["mapped"] or 0),
                     "loaded_date_range": {"from": counts["lo"], "to": counts["hi"]},
-                    "latest_run": dict(run) if run else None,
+                    "latest_run": run,
                 }
             )
         _print_summary(report)
@@ -524,6 +659,66 @@ def build_parser() -> argparse.ArgumentParser:
     )
     traverse_parser.set_defaults(func=cmd_traverse, stop_message=TRAVERSE_STOP_MESSAGE)
 
+    recheck_parser = sub.add_parser(
+        "recheck",
+        help="re-read Find My Car tow dates the traversal read across a source rebuild",
+        description="Re-reads whole tow-date groups of the blank ascending Find My Car "
+        "listing, each inside one of the source's stable 30-minute periods, and stores what "
+        "the traversal was never served. Offset pagination over a date-only sort loses rows "
+        "whenever the source rebuilds its listing mid-date (docs/SOURCES.md, 2026-09-25); "
+        "this reads those dates back. It waits out the rebuild bands, then verifies each "
+        "group by re-reading its edges and checking that the row order held and that no "
+        "rebuild fell inside the read - a date that does not verify keeps its rows and is "
+        "reported unverified, never counted as complete. It takes the source lock, so the "
+        "traverse driver and its collector must be stopped first, and its runs carry a "
+        "reserved scope so the traversal's own cursor and the public coverage report are "
+        "left exactly as they were. Only dates, page numbers and counts are printed.",
+    )
+    _add_common(recheck_parser)
+    _add_http(
+        recheck_parser, timeout_default=TRAVERSE_TIMEOUT, retries_default=TRAVERSE_RETRIES
+    )
+    recheck_parser.add_argument(
+        "--dates",
+        nargs="+",
+        metavar="YYYY-MM-DD",
+        help="tow dates to re-read. Always read, even where an earlier recheck verified them.",
+    )
+    recheck_parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="derive the dates from the coverage run: every passed date whose pages were read "
+        "across a rebuild band, minus those an earlier recheck verified. Exactly one of "
+        "--dates and --auto is required.",
+    )
+    recheck_parser.add_argument(
+        "--run",
+        help="the coverage run to derive --auto dates from (default: the latest blank "
+        "ascending Find My Car run). A typed pass or an earlier recheck is refused.",
+    )
+    recheck_parser.add_argument(
+        "--limit",
+        type=int,
+        help="read at most this many dates in this invocation, 1-{}. Re-run to continue: a "
+        "verified date is not offered again.".format(MAX_RECHECK_DATES),
+    )
+    recheck_parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=cpd_recheck.DEFAULT_MAX_ATTEMPTS,
+        help="reads of one date group, the first included, before it is reported "
+        "unverified, 1-{} (default {})".format(
+            MAX_RECHECK_ATTEMPTS, cpd_recheck.DEFAULT_MAX_ATTEMPTS
+        ),
+    )
+    recheck_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the dates and what reading them would cost, then stop. Opens the database "
+        "read-only, takes no lock, makes no request and writes nothing.",
+    )
+    recheck_parser.set_defaults(func=cmd_recheck)
+
     repair = sub.add_parser(
         "repair-future-dates",
         help="clear event dates on already-imported Find My Car rows whose reported tow date is "
@@ -598,6 +793,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return int(args.func(args))
     except ResumeMismatch as error:
         print("[ingest] cannot resume: {}".format(error), file=sys.stderr)
+        return 2
+    except cpd_recheck.NoCoverageRun as error:
+        # Shares exit 2 with a refused resume: both mean the stored runs cannot support what
+        # was asked for, and both need an operator decision rather than another attempt.
+        print("[recheck] no coverage run to work from: {}".format(error), file=sys.stderr)
         return 2
     except SchemaMismatch as error:
         print("[ingest] schema problem: {}".format(error), file=sys.stderr)

@@ -1300,3 +1300,106 @@ Next task: **M3, targeted recheck.** Add `python -m ingestion recheck`.
   already passed, and again after the dated range completes.
 
 The undated-tail decision is still the operator's.
+
+## M3: targeted recheck of dates read across a rebuild (2026-09-25)
+
+Branch `feat/d1-recheck`. Planned and reviewed on Opus 5.5. The code was written by
+`claude-opus-5` agents at high effort and reviewed adversarially by separate `claude-opus-5`
+agents. The design and operating rules are in `docs/SOURCES.md`, *Targeted recheck*.
+
+### What changed
+
+- **`python3 -B -s -m ingestion recheck`** (`ingestion/recheck.py`, new). It re-reads whole
+  tow-date groups of the blank ascending listing, one date per clear 30-minute period, and
+  upserts what the traversal missed through the collector's own record path.
+  - `--dates` reads an explicit list.
+  - `--auto` derives the dates from the coverage run: dates before its frontier whose read
+    span overlapped a rebuild band, minus dates an earlier recheck verified.
+  - `--dry-run` opens the database read-only, takes no lock and makes no request.
+- **How a date is read.** Locate the date's first page, wait for a clear window wide enough,
+  then read forward to the end of the date. Verification re-reads the group's edge pages,
+  checks the group still starts where the read did, and checks that no rebuild fell inside
+  the read. A failed verification retries, up to `--max-attempts` (default 3, bounded 1–5).
+- **Per-date status.** Each date ends `verified`, `unverified`, `unlocated`, `too_large`,
+  `unreadable` or `failed`, and the status is kept in the run's cursor. Counts only; no row
+  identity is stored.
+- **Kept apart.** Each recheck is always a new run with a reserved scope (`mode: "recheck"`).
+  The blank traversal's resume and `traverse`'s state read ignore it, and the server leaves
+  it out of the run ledger (`server/meta.ts`), so it is never published.
+- **Exit codes.**
+  - 0: every date verified.
+  - 1: stopped (`partial/interrupted`) or dates left unverified (`partial/dates_unverified`).
+  - 2: no coverage run. 3: schema change. 4: access denied.
+  - 5: request failure, or "No Results Found" with a failed neighbour, which ends the whole
+    invocation.
+  - 6: another collector holds the lock. 130: interrupted.
+- **Last fixes.** A stop during the clear-window wait on the last date now ends
+  `partial/interrupted`, not `dates_unverified`. The docs now state the exit codes and the
+  deploy-order precondition, and the candidate counts are tied to their frontier.
+
+### Verification
+
+- Python: **496 tests pass** (baseline 405).
+- `npm test`: **252 pass**, 13 of them in `tests/server/recheck.test.ts`. `npm run build` is
+  clean.
+- The new test for the last-date stop fails with the fix reverted (`'dates_unverified' !=
+  'interrupted'`) and passes with it.
+- Dry run on a copy of the live database at frontier 2025-02-09:
+  - **108 dates** (2022-11-15 → 2025-02-01), 15,401 held rows.
+  - At least 825 pages and 1,365 requests; about 5.7 h awake at the 15 s seed pace.
+  - The page and request counts are a lower bound: they come from held rows, and a band
+    date's missing rows are the point.
+  - It includes all five probe band dates and 2023-09-01. It excludes the three controls and
+    2023-08-22 and 2023-08-25.
+- Nothing has been run against the live source yet.
+
+### Deploy-order hazard
+
+Before the first real (non-`--dry-run`) recheck, the main checkout must be fast-forwarded and
+**both** the traverse driver with its collector **and** the API server (then PID 80218)
+restarted on M3 code. Pre-M3 code maps a recheck signature to the blank scope, with these
+consequences:
+
+- **After a complete recheck,** the old collector starts the blank traversal over at page 1.
+- **After a partial recheck,** it raises `ResumeMismatch` (exit 2, fatal to the driver).
+- **The old server** takes the recheck as the coverage run, so a complete recheck would report
+  Find My Car as ready.
+
+### Crawl while M3 was built
+
+- Run `979e18b8` was still `running` at 08:21Z: committed page 5,987, frontier 2025-02-16.
+- Chunks exited 5 at 04:27Z (page 5,316) and 04:57Z (page 5,563), both in rebuild minutes.
+
+### Blockers: power, sleep and network
+
+- **Lid closed, about 05:00–07:13Z, on battery.** The crawl stalled. The M3 coder agent was cut
+  off at each ~15-minute DarkWake and restarted five times.
+- **Battery.** It was at 23% at 08:20Z and 14% at 08:50Z, both discharging.
+- **The machine needs mains power, the lid open and a stable network.**
+
+### Deploy and restart commands
+
+```bash
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+pgrep -fl "ingestion (traverse|cpd)"      # TERM traverse once, then the collector once, by PID
+git fetch origin && git merge --ff-only origin/feat/d1-recheck
+kill <pid from: lsof -tiTCP:3001 -sTCP:LISTEN>; nohup npm start >> data/server.log 2>&1 < /dev/null &
+python3 -B -s -m ingestion recheck --auto --dry-run          # current candidate count
+python3 -B -s -m ingestion recheck --auto --limit 3          # first live batch; check statuses
+# Then the rest, and resume the blank traversal (run 979e18b8) with no --refresh:
+nohup sh -c 'caffeinate -is python3 -B -s -m ingestion recheck --auto >> data/research/recheck.log 2>&1;
+  caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC >> data/research/crawl.log 2>&1' \
+  < /dev/null > /dev/null 2>&1 &
+```
+
+Stop a recheck with one TERM to its Python PID. It exits 1 (`partial/interrupted`), and
+re-invoking `--auto` continues, because verified dates are not offered again.
+
+Next task: **deploy M3 and run the recheck** as above. Then confirm:
+
+- Run `979e18b8` resumes with its ID and page, and records a dormant gap covering the
+  recheck.
+- `/api/meta` shows no recheck run.
+
+Rerun `recheck --auto` after the dated range completes. The undated-tail decision is still the
+operator's.

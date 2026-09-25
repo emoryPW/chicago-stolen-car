@@ -655,6 +655,23 @@ def to_record(row: Dict[str, Optional[str]], today: Optional[date] = None) -> Ev
     )
 
 
+# Find My Car publishes no coordinates of its own, so a locally derived block centroid is
+# never overwritten by an import of it. Named here rather than repeated at each call site,
+# because every writer of this source's rows - the collector and the targeted recheck - has to
+# pass the same flag or the two would disagree about a record's geography.
+AUTHORITATIVE_LOCATION = False
+
+
+def commit_records(conn, run: Run, records: Sequence[EventRecord], salt: str, cursor) -> int:
+    """Writes one page of Find My Car records and its checkpoint in a single transaction.
+
+    The one place this source's rows reach the database, so the collector and the targeted
+    recheck build identical rows, identical public ids and identical seen timestamps out of
+    the same parsed page.
+    """
+    return commit_page(conn, run, records, salt, AUTHORITATIVE_LOCATION, cursor, public_id)
+
+
 def repair_future_dates(conn, today: Optional[date] = None) -> int:
     """Applies the future-date policy to Find My Car rows already stored by an earlier import.
 
@@ -1049,7 +1066,7 @@ def import_cpd(
                     checkpoint["replay_unreadable"] = unreadable_replays
                 return checkpoint
 
-            commit_page(conn, run, records, salt, False, page_cursor, public_id)
+            commit_records(conn, run, records, salt, page_cursor)
             pages += 1
             written = run.cursor  # the checkpoint commit_page actually stored
             if replayed:

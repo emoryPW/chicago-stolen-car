@@ -42,6 +42,8 @@ When present, `latestRun` is a sanitized object with `id`, `status` (`running|pa
 ### Coverage run and `backfill`
 A run's **scope** is the `record_type` of its private query signature (`""` when the key is absent, as in every crimes run). The **coverage run** is the source's latest broad-scope run — the one with scope `""` — because only that traversal describes the source as a whole; a source with no broad-scope run falls back to its latest run. `status` and `backfill` both come from the coverage run, after the same stale-heartbeat conversion `latestRun` applies. A signature that cannot be parsed counts as broad scope and never fails the request.
 
+**Recheck runs are never reported.** A targeted recheck (`ingestion recheck`, see SOURCES.md) re-reads a few dates the blank traversal lost to the source's listing rebuild, so its signature is the blank ascending one plus `"mode":"recheck"`. It covers dates, not the source, and it finishes while the historical traversal is still years behind — so it is excluded from the run ledger altogether: never the coverage run and so never `status` or `backfill`, never `latestRun`, never a covered type, never counted in the unreadable-pages warning, and never `lastCompletedAt`. Only a signature that parses and carries exactly the string `"recheck"` there is excluded; anything else keeps reading as a run of the source, as an unparseable signature always has.
+
 `backfill` is always present:
 
 - `inProgress` — true only when `order` is `oldest_first` and the coverage run's effective status is `running`, `partial` or `failed`. A complete or unavailable run, a descending sample and every crimes run give false.

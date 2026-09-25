@@ -1,0 +1,1741 @@
+"""Targeted re-read of tow dates the blank traversal lost to a source rebuild.
+
+Nothing here touches the network, and nothing waits: the source is a fabricated listing served
+page by page through the same HTML the parser is tested against, and both clocks - the wall
+clock the rebuild bands are read from and the ISO clock ``db.utcnow`` writes - are injected.
+
+Every identifier below is invented (`SYNTHVIN0000000001`, `ZZ0000`, blocks on EXAMPLE AVE) and
+`PAGE_SIZE` is patched so a four-row fixture is a full page.
+
+The fake source reorders the rows inside each tow date at the real rebuild instants, which is
+the one behaviour of the live source this tool exists to survive: a group read across one of
+those instants is served partly twice and partly never.
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import tempfile
+import unittest
+from datetime import date as date_type
+from unittest import mock
+from urllib.parse import parse_qs, urlparse
+
+from ingestion import CPD_SOURCE_ID, cli, cpd, recheck as recheck_module, traverse
+from ingestion.cpd import EXPECTED_HEADERS, FIELD_NAMES, import_cpd
+from ingestion.cpd import query_signature as cpd_signature
+from ingestion.db import (
+    RECHECK_SCOPE,
+    connect,
+    ensure_salt,
+    find_resumable_run,
+    latest_run,
+    signature_scope,
+    stored_signature,
+    upsert_event,
+)
+from ingestion.http_client import AccessDenied, RequestFailed, Response
+from ingestion.locks import source_lock
+from ingestion.normalize import ParseError, public_id
+from ingestion.recheck import (
+    BAND_START_SECOND,
+    MAX_READ_SECONDS,
+    REBUILD_PERIOD_SECONDS,
+    STATUS_FAILED,
+    STATUS_TOO_LARGE,
+    STATUS_UNLOCATED,
+    STATUS_UNREADABLE,
+    STATUS_UNVERIFIED,
+    STATUS_VERIFIED,
+    band_in_span,
+    candidate_dates,
+    coverage_first_seen,
+    coverage_run,
+    epoch_seconds,
+    in_band,
+    read_estimate,
+    recheck,
+    recheck_signature,
+    resolve_dates,
+    seconds_until_clear,
+    verified_dates,
+)
+
+FIXTURE_PAGE_SIZE = 4
+
+# Chicago date every fixture row is classified against; all fixture tow dates precede it, so
+# nothing here exercises the future-date policy.
+TODAY = date_type(2026, 9, 25)
+
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+# Strings that must never reach a log line, a stored cursor or stdout. Every identifier the
+# source carries is represented, so a leak of an RD or inventory number - which no stored
+# record keeps, and which a log line could still reach through the parsed row - is caught here
+# and not only a leak of the VIN, plate or address.
+PRIVATE_STRINGS = (
+    "SYNTHVIN", "ZZ0000", "EXAMPLE AVE", "FICTIONAL POUND", "SYNTHRD", "SYNTHINV",
+)
+
+HEADERS = "".join('<th scope="col">{}</th>'.format(header) for header in EXPECTED_HEADERS)
+
+CELL_CLASSES = {
+    "record_type": "recordtype",
+    "rd_number": "rdnumber",
+    "inventory_number": "inventorynumber",
+    "vin": "vin",
+    "license_plate_state": "licenseplatestate",
+    "vehicle_year": "vehicleyear",
+    "vehicle_make": "vehiclemake",
+    "tow_date": "towdate",
+    "tow_occurrence": "towoccurence",
+}
+
+
+def tow_date(iso):
+    """An ISO date in the source's own 'Sep 20, 2026' spelling."""
+    year, month, day = (int(part) for part in iso.split("-"))
+    return "{} {}, {}".format(MONTHS[month - 1], day, year)
+
+
+def source_row(index, iso):
+    """One fabricated source row in the shape the parser hands to ``to_record``."""
+    return {
+        "record_type": "TOW",
+        "rd_number": "SYNTHRD{:06d}".format(index),
+        "inventory_number": "SYNTHINV{:06d}".format(index),
+        "vin": "SYNTHVIN{:010d}".format(index),
+        "license_plate": "ZZ{:04d}".format(index),
+        "license_plate_state": "IL",
+        "vehicle_year": "2019",
+        "vehicle_make": "TSTM",
+        "top_color": "GRAY",
+        "bottom_color": "",
+        "tow_date": tow_date(iso),
+        "tow_occurrence": "{}05 N EXAMPLE AVE".format(2200 + index),
+        "pound_location": "",
+    }
+
+
+def listing(*groups):
+    """An ordered listing: (iso date, row count) per tow date, oldest first.
+
+    Row numbers run across the whole listing, so every row has its own identity.
+    """
+    rows = []
+    for iso, count in groups:
+        for _ in range(count):
+            rows.append(source_row(len(rows) + 1, iso))
+    return rows
+
+
+def html_row(fields):
+    cells = "".join(
+        '<td class="{}">{}</td>'.format(CELL_CLASSES[name], fields[name])
+        if name in CELL_CLASSES
+        else "<td>{}</td>".format(fields[name])
+        for name in FIELD_NAMES
+    )
+    return "<tr>{}</tr>".format(cells)
+
+
+def render(rows, page_number, total, with_next):
+    items = ['<li class="active"><a href="?page={0}">{0}</a></li>'.format(page_number)]
+    if with_next:
+        items.append('<li class="next"><a href="?page={}">Next</a></li>'.format(page_number + 1))
+    return (
+        '<html><body><p>Total Count <span class="badge">{total}</span></p>'
+        "<table><thead><tr>{headers}</tr></thead><tbody>{rows}</tbody></table>"
+        '<ul class="pagination">{items}</ul></body></html>'
+    ).format(
+        total=total,
+        headers=HEADERS,
+        rows="".join(html_row(fields) for fields in rows),
+        items="".join(items),
+    )
+
+
+class ShiftingListing:
+    """Releases the leading date's rows at chosen points in a read.
+
+    A release ahead of a tow date moves its group onto an earlier page, which is the one
+    thing that makes ``group_start`` step back and ``locate`` chase. ``when`` picks the
+    requests it happens on, counted from the first request of the read, so a test can move
+    the listing during a locating search, during a step-back search, or between the two.
+    """
+
+    def __init__(self, when, rows_per_release=FIXTURE_PAGE_SIZE):
+        self.when = when
+        self.rows_per_release = rows_per_release
+        self.requests = 0
+
+    def __call__(self, source, page):
+        self.requests += 1
+        if not self.when(self.requests) or not source.rows:
+            return
+        leading = source.rows[0]["tow_date"]
+        released = 0
+        while (
+            source.rows
+            and source.rows[0]["tow_date"] == leading
+            and released < self.rows_per_release
+        ):
+            source.rows.pop(0)
+            released += 1
+
+
+def unreadable(attempts=3):
+    """What ``HttpClient`` raises for a page the source answers HTTP 500 for every time."""
+    return RequestFailed(
+        "request failed after {} attempts (HTTPError)".format(attempts), statuses=(500,) * attempts
+    )
+
+
+def flaky(*statuses):
+    """A bounded failure that was not one page: a timeout (None), a 502, a 429."""
+    return RequestFailed(
+        "request failed after {} attempts".format(len(statuses) or 1), statuses=statuses
+    )
+
+
+class WallClock:
+    """The wall clock the rebuild bands are read from. It moves only when something waits.
+
+    Started at :01:30, the instant a clear window opens, so a test that does not move it has
+    the whole 25-minute window ahead of it.
+    """
+
+    def __init__(self, start=float(BAND_START_SECOND + 300)):
+        self.value = start
+        self.slept = []
+
+    def now(self):
+        return self.value
+
+    def tick(self, seconds):
+        self.value += seconds
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.value += max(0.0, seconds)
+
+    def window_position(self):
+        """Seconds into the current clear window, 0 at :01:30 and 1500 at the next rebuild."""
+        return (int(self.value) - BAND_START_SECOND - 300) % REBUILD_PERIOD_SECONDS
+
+
+class IsoClock:
+    """A controllable stand-in for ``db.utcnow()``, at the one-second resolution it stores."""
+
+    def __init__(self):
+        self.minutes = 0
+
+    def __call__(self):
+        return "2026-09-24T{:02d}:{:02d}:00Z".format(self.minutes // 60, self.minutes % 60)
+
+    def tick(self, minutes=1):
+        self.minutes += minutes
+
+
+class FakeSource:
+    """The source's whole ordered listing, served in pages the way it serves them.
+
+    Sorted by tow date with no tie-breaker and no date filter, exactly like the live source.
+    At each rebuild instant it reverses the rows inside every tow date, which is the reshuffle
+    the 2026-09-25 probe measured; between instants the order holds.
+    """
+
+    def __init__(self, rows, clock=None, seconds_per_request=1.0, rebuilds=False):
+        self.rows = list(rows)
+        self.clock = clock
+        self.seconds_per_request = seconds_per_request
+        self.rebuilds = rebuilds
+        self.rebuild_every_request = False
+        # Run just before each page is answered, with this source and the page number. It is
+        # how a test moves the listing at an exact point in a read, which is the one thing the
+        # live source does that this tool exists to survive.
+        self.on_request = None
+        self.requested = []
+        # Page number -> outcomes to raise instead of answering; the last one repeats.
+        self.faults = {}
+        # Pages served with a renamed column, which is what a changed source layout looks
+        # like to the parser, and pages that answer with a different page number, which only
+        # the collector's page check catches.
+        self.renamed_column = set()
+        self.misreported_page = set()
+        self.rebuilds_applied = 0
+        self._rebuilds_seen = self._rebuild_count()
+
+    def _rebuild_count(self):
+        if self.clock is None:
+            return 0
+        return int((self.clock.now() - BAND_START_SECOND) // REBUILD_PERIOD_SECONDS)
+
+    def rebuild(self):
+        """Moves each tow date's rows round by one, leaving the date order untouched.
+
+        A rotation rather than a reversal: reversing twice puts the listing back, and a
+        source that rebuilt twice between two reads would then look as if it never had.
+        """
+        reordered = []
+        index = 0
+        while index < len(self.rows):
+            end = index
+            while end < len(self.rows) and self.rows[end]["tow_date"] == self.rows[index]["tow_date"]:
+                end += 1
+            group = self.rows[index:end]
+            reordered.extend(group[1:] + group[:1])
+            index = end
+        self.rows = reordered
+        self.rebuilds_applied += 1
+
+    def get(self, url):
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        self.requested.append(page)
+        if self.clock is not None:
+            self.clock.tick(self.seconds_per_request)
+        if self.rebuild_every_request:
+            self.rebuild()
+        elif self.rebuilds and self.clock is not None:
+            passed = self._rebuild_count()
+            while self._rebuilds_seen < passed:
+                self._rebuilds_seen += 1
+                self.rebuild()
+        if self.on_request is not None:
+            self.on_request(self, page)
+        queue = self.faults.get(page)
+        if queue:
+            # The last outcome in a queue repeats, which is how "this page always answers
+            # 500" is written; None in a queue means this attempt is answered normally.
+            outcome = queue.pop(0) if len(queue) > 1 else queue[0]
+            if outcome is not None:
+                raise outcome
+        offset = (page - 1) * FIXTURE_PAGE_SIZE
+        rows = self.rows[offset : offset + FIXTURE_PAGE_SIZE]
+        active = page + 1 if page in self.misreported_page else page
+        body = render(rows, active, len(self.rows), offset + len(rows) < len(self.rows))
+        if page in self.renamed_column:
+            body = body.replace(EXPECTED_HEADERS[0], "Type Of Record")
+        return Response(200, body, url)
+
+
+class RecheckTestCase(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch("ingestion.cpd.PAGE_SIZE", FIXTURE_PAGE_SIZE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        today = mock.patch("ingestion.recheck.chicago_today", lambda: TODAY)
+        today.start()
+        self.addCleanup(today.stop)
+        self.directory = tempfile.mkdtemp(prefix="cva-test-")
+        self.db = os.path.join(self.directory, "vehicles.sqlite")
+        self.conn = connect(self.db)
+        self.clock = WallClock()
+        self.logged = []
+
+    def tearDown(self):
+        self.conn.close()
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def hold(self, rows):
+        """Puts rows in the table as an earlier pass left them, without recording a run."""
+        salt = ensure_salt(self.conn)
+        for fields in rows:
+            record = cpd.to_record(fields, TODAY)
+            upsert_event(
+                self.conn,
+                record,
+                public_id(salt, record.source_id, record.source_row_key),
+                False,
+            )
+
+    def run_recheck(self, source, dates, **kwargs):
+        options = {
+            "log": self.logged.append,
+            "now": self.clock.now,
+            "sleep": self.clock.sleep,
+        }
+        options.update(kwargs)
+        factory = source if callable(source) else (lambda: source)
+        return recheck(self.conn, factory, dates=dates, **options)
+
+    def held(self, iso):
+        return self.conn.execute(
+            "SELECT COUNT(*) AS held FROM events WHERE source_id = ? AND occurred_date = ?",
+            (CPD_SOURCE_ID, iso),
+        ).fetchone()["held"]
+
+    def run_row(self, run_id):
+        return self.conn.execute(
+            "SELECT * FROM import_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+
+    def cursor(self, run_id):
+        return json.loads(self.run_row(run_id)["cursor"] or "{}")
+
+    def logs(self):
+        return " | ".join(self.logged)
+
+
+class BandArithmeticTests(unittest.TestCase):
+    """The rebuild band, read straight off the clock. No database, no source."""
+
+    def instant(self, hour, minute, second=0):
+        return epoch_seconds("2026-09-24T{:02d}:{:02d}:{:02d}Z".format(hour, minute, second))
+
+    def test_the_band_is_the_five_minutes_around_each_rebuild(self):
+        self.assertTrue(in_band(self.instant(10, 26, 30)))
+        self.assertTrue(in_band(self.instant(10, 28)))
+        self.assertTrue(in_band(self.instant(10, 31, 29)))
+        self.assertFalse(in_band(self.instant(10, 31, 30)))
+        self.assertFalse(in_band(self.instant(10, 26, 29)))
+        self.assertTrue(in_band(self.instant(10, 58)))
+        self.assertTrue(in_band(self.instant(11, 1, 29)))
+        self.assertFalse(in_band(self.instant(11, 1, 30)))
+
+    def test_a_span_inside_one_clear_stretch_meets_no_rebuild(self):
+        self.assertFalse(band_in_span(self.instant(10, 35), self.instant(10, 50)))
+        self.assertFalse(band_in_span(self.instant(11, 2), self.instant(11, 20)))
+
+    def test_a_span_across_the_hour_boundary_meets_the_wrapped_band(self):
+        # :56:30-:01:30 spans two clock hours; a span that steps over it has to be caught.
+        self.assertTrue(band_in_span(self.instant(10, 55), self.instant(11, 3)))
+        self.assertTrue(band_in_span(self.instant(10, 56, 29), self.instant(10, 56, 31)))
+
+    def test_a_span_longer_than_one_cycle_always_meets_one(self):
+        self.assertTrue(band_in_span(self.instant(10, 0), self.instant(12, 0)))
+
+    def test_an_inverted_span_is_no_span_at_all(self):
+        self.assertFalse(band_in_span(self.instant(11, 0), self.instant(10, 0)))
+
+    def test_the_wait_is_zero_while_the_read_still_fits_in_this_window(self):
+        self.assertEqual(seconds_until_clear(self.instant(10, 35), 60), 0.0)
+        # :31:30 opens the window, so a 1500 s read fits only at the very start of one.
+        self.assertEqual(seconds_until_clear(self.instant(10, 31, 30), 1499), 0.0)
+
+    def test_a_read_that_would_run_into_the_band_waits_for_the_next_window(self):
+        # 10:50:00 leaves 6.5 minutes of clear window, then five minutes of band; a
+        # ten-minute read has to wait both out.
+        wait = seconds_until_clear(self.instant(10, 50), 600)
+        self.assertEqual(wait, 6.5 * 60 + 300)
+        started = self.instant(10, 50) + wait
+        self.assertFalse(band_in_span(started, started + 600))
+
+    def test_the_longest_read_that_can_ever_be_scheduled_is_the_clear_window(self):
+        self.assertEqual(MAX_READ_SECONDS, 1500.0)
+
+
+class CandidateDerivationTests(unittest.TestCase):
+    """Which dates a rebuild could have torn, from the coverage run's own timestamps."""
+
+    def spans(self, *pairs):
+        return [(date, "2026-09-24T{}Z".format(clock)) for date, clock in pairs]
+
+    def test_a_date_read_across_a_rebuild_is_a_candidate(self):
+        first_seen = self.spans(
+            ("2023-01-01", "10:20:00"),  # read 10:20 - 10:24, no rebuild
+            ("2023-01-02", "10:24:00"),  # read 10:24 - 10:40, over the :26:30 band
+            ("2023-01-03", "10:40:00"),
+            ("2023-01-04", "10:45:00"),
+        )
+        self.assertEqual(candidate_dates(first_seen, "2024-01-01"), ["2023-01-02"])
+
+    def test_the_wrapped_band_is_caught_like_any_other(self):
+        first_seen = self.spans(
+            ("2023-02-01", "10:55:00"), ("2023-02-02", "11:03:00"), ("2023-02-03", "11:10:00")
+        )
+        self.assertEqual(candidate_dates(first_seen, "2024-01-01"), ["2023-02-01"])
+
+    def test_the_frontier_date_and_everything_past_it_is_left_alone(self):
+        # The frontier may be half read, so re-reading it now would only have to be redone.
+        first_seen = self.spans(
+            ("2023-03-01", "10:24:00"),
+            ("2023-03-02", "10:40:00"),
+            ("2023-03-03", "10:54:00"),
+            ("2023-03-04", "11:10:00"),
+        )
+        self.assertEqual(
+            candidate_dates(first_seen, "2023-03-03"), ["2023-03-01"]
+        )
+
+    def test_without_a_frontier_the_newest_date_is_dropped(self):
+        # It has no successor, so it has no closed span and nothing can be said about it.
+        first_seen = self.spans(("2023-04-01", "10:24:00"), ("2023-04-02", "10:40:00"))
+        self.assertEqual(candidate_dates(first_seen, None), ["2023-04-01"])
+        self.assertEqual(candidate_dates(first_seen[:1], None), [])
+
+    def test_a_date_an_earlier_recheck_verified_is_not_offered_again(self):
+        first_seen = self.spans(
+            ("2023-05-01", "10:24:00"), ("2023-05-02", "10:54:00"), ("2023-05-03", "11:10:00")
+        )
+        self.assertEqual(
+            candidate_dates(first_seen, "2024-01-01"), ["2023-05-01", "2023-05-02"]
+        )
+        self.assertEqual(
+            candidate_dates(first_seen, "2024-01-01", verified=["2023-05-01"]),
+            ["2023-05-02"],
+        )
+
+    def test_the_limit_is_applied_after_every_other_rule(self):
+        first_seen = self.spans(
+            ("2023-06-01", "10:24:00"),
+            ("2023-06-02", "10:54:00"),
+            ("2023-06-03", "11:24:00"),
+            ("2023-06-04", "11:40:00"),
+        )
+        self.assertEqual(
+            candidate_dates(first_seen, "2024-01-01", limit=1), ["2023-06-01"]
+        )
+        self.assertEqual(
+            candidate_dates(first_seen, "2024-01-01", verified=["2023-06-01"], limit=1),
+            ["2023-06-02"],
+        )
+
+    def test_a_date_whose_successor_was_written_earlier_has_no_span(self):
+        # The source can serve a later date's row first; an inverted span claims nothing.
+        first_seen = self.spans(
+            ("2023-07-01", "11:00:00"), ("2023-07-02", "10:00:00"), ("2023-07-03", "11:30:00")
+        )
+        self.assertNotIn("2023-07-01", candidate_dates(first_seen, "2024-01-01"))
+
+
+class TraversalTestCase(RecheckTestCase):
+    """A case that runs the collector itself, on a clock that only moves when told to.
+
+    Shared by every class below that needs a real traversal to compare a recheck against.
+    It carries no tests of its own, so inheriting it never runs another class's.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.iso = IsoClock()
+        patcher = mock.patch("ingestion.db.utcnow", self.iso)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def traverse_pages(self, source, **kwargs):
+        options = {"max_pages": 20, "log": lambda message: None, "sortdir": "ASC"}
+        options.update(kwargs)
+        return import_cpd(self.conn, source, **options)
+
+
+class CoverageRunDerivationTests(TraversalTestCase):
+    """The same derivation, read off a real run and a real events table."""
+
+    def test_rows_another_pass_wrote_while_the_run_lay_dormant_are_not_its_own(self):
+        blank = FakeSource(listing(("2023-01-01", 4), ("2023-01-02", 4)))
+        self.iso.tick()
+        first = self.traverse_pages(blank, max_pages=1)
+
+        # A typed pass runs between two chunks and writes the second date's rows - the same
+        # rows, the blank traversal has simply not reached them yet.
+        self.iso.tick()
+        typed = FakeSource(
+            [row for row in blank.rows if row["tow_date"] == tow_date("2023-01-02")]
+        )
+        self.traverse_pages(typed, record_type="TOW", sortdir="DESC")
+        self.iso.tick()
+        self.traverse_pages(FakeSource(blank.rows))
+
+        run = coverage_run(self.conn)
+        self.assertEqual(run.id, first["run_id"])
+        dates = dict(coverage_first_seen(self.conn, run))
+        # The traversal wrote the first date; the second was already there when it got to it.
+        self.assertIn("2023-01-01", dates)
+        self.assertNotIn("2023-01-02", dates)
+
+    def test_the_coverage_run_is_the_blank_ascending_one_and_never_a_recheck(self):
+        blank = FakeSource(listing(("2023-01-01", 4), ("2023-01-02", 2)))
+        first = self.traverse_pages(blank, max_pages=1)
+        self.iso.tick()
+        self.traverse_pages(FakeSource(listing(("2023-01-01", 2))), record_type="TOW")
+        self.iso.tick()
+        self.run_recheck(FakeSource(blank.rows, self.clock), ["2023-01-01"])
+        self.assertEqual(coverage_run(self.conn).id, first["run_id"])
+
+    def test_a_typed_pass_cannot_be_named_as_the_coverage_run(self):
+        typed = self.traverse_pages(FakeSource(listing(("2023-01-01", 2))), record_type="TOW")
+        with self.assertRaises(recheck_module.NoCoverageRun):
+            coverage_run(self.conn, typed["run_id"])
+
+    def test_an_unknown_run_id_is_refused_rather_than_guessed_at(self):
+        with self.assertRaises(recheck_module.NoCoverageRun):
+            coverage_run(self.conn, "no-such-run")
+
+    def test_a_database_with_no_blank_ascending_run_has_nothing_to_derive(self):
+        with self.assertRaises(recheck_module.NoCoverageRun):
+            coverage_run(self.conn)
+
+    def test_a_blank_descending_pass_is_neither_the_default_nor_an_allowed_run(self):
+        # Descending, the same listing is met in the opposite date order, so its first-seen
+        # timestamps describe spans an ascending traversal never read. Naming dates from
+        # them would offer dates nothing lost and leave the torn ones unrepaired.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4))
+        ascending = self.traverse_pages(FakeSource(rows))
+        self.iso.tick()
+        descending = self.traverse_pages(FakeSource(list(reversed(rows))), sortdir="DESC")
+        with self.assertRaises(recheck_module.NoCoverageRun):
+            coverage_run(self.conn, descending["run_id"])
+        # And it is passed over by the default search, though it is the newer run.
+        self.assertEqual(coverage_run(self.conn).id, ascending["run_id"])
+
+    def test_a_verified_date_is_read_back_from_an_earlier_recheck_run(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4))
+        self.hold(rows)
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-01"])
+        self.assertEqual(summary["dates"]["2023-01-01"]["status"], STATUS_VERIFIED)
+        self.assertEqual(verified_dates(self.conn), {"2023-01-01"})
+
+
+class AutoDerivationTests(TraversalTestCase):
+    """What --auto offers after a recheck has already run, read off the database itself."""
+
+    def torn_traversal(self):
+        """A traversal read a page at a time, with the clock saying when.
+
+        The first date's span crosses the :26:30 band and the third's crosses :56:30, so
+        both are candidates; the second was read inside one stable stretch and the fourth is
+        the frontier.
+        """
+        rows = listing(
+            ("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4), ("2023-01-04", 4)
+        )
+        self.iso.minutes = 10 * 60 + 24
+        self.traverse_pages(FakeSource(rows), max_pages=1)
+        # Two pages of budget per chunk from here: a resume replays its last committed page
+        # before it commits the next one, so one page of budget would never advance.
+        for minutes in (10 * 60 + 40, 10 * 60 + 44, 11 * 60):
+            self.iso.minutes = minutes
+            self.traverse_pages(FakeSource(rows), max_pages=2)
+        return rows
+
+    def test_the_derivation_names_the_dates_whose_pages_were_read_across_a_rebuild(self):
+        self.torn_traversal()
+        self.assertEqual(
+            resolve_dates(self.conn)[0], ["2023-01-01", "2023-01-03"]
+        )
+
+    def test_a_verified_date_is_dropped_and_an_unverified_one_is_offered_again(self):
+        rows = self.torn_traversal()
+        self.iso.tick()
+        first = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-01"])
+        self.assertEqual(first["dates"]["2023-01-01"]["status"], STATUS_VERIFIED)
+
+        self.iso.tick()
+        unsettled = FakeSource(rows, self.clock)
+        unsettled.rebuild_every_request = True
+        second = self.run_recheck(unsettled, ["2023-01-03"], max_attempts=1)
+        self.assertEqual(second["dates"]["2023-01-03"]["status"], STATUS_UNVERIFIED)
+
+        # Only the verified date is done with. The other was read, which is not the same as
+        # having been shown complete, so it stays on the list.
+        self.assertEqual(verified_dates(self.conn), {"2023-01-01"})
+        self.assertEqual(resolve_dates(self.conn)[0], ["2023-01-03"])
+        # An operator naming a date is asking for it now, verified before or not.
+        self.assertEqual(
+            resolve_dates(self.conn, ["2023-01-01"])[0], ["2023-01-01"]
+        )
+
+
+class LocateTests(RecheckTestCase):
+    """Finding a date's first page in a listing this database only partly holds."""
+
+    def read_one(self, rows, iso, held=None, **kwargs):
+        self.hold(rows if held is None else held)
+        source = FakeSource(rows, self.clock)
+        summary = self.run_recheck(source, [iso], **kwargs)
+        return source, summary["dates"][iso]
+
+    def test_a_date_deep_in_the_listing_is_located_from_the_rows_held_before_it(self):
+        rows = listing(
+            ("2023-01-01", 20), ("2023-01-02", 20), ("2023-01-03", 6), ("2023-01-04", 8)
+        )
+        source, entry = self.read_one(rows, "2023-01-03")
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 11)
+        # The hint was exact, so the search took one probe and did not walk the listing.
+        self.assertLessEqual(len(source.requested), 8)
+
+    def test_a_hint_that_lands_short_gallops_forward_to_the_group(self):
+        rows = listing(("2023-01-01", 20), ("2023-01-02", 12), ("2023-01-03", 8))
+        # The database is missing most of the first date, so the hint lands far too early.
+        held = [row for row in rows if row["tow_date"] != tow_date("2023-01-01")]
+        source, entry = self.read_one(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 6)
+        self.assertEqual(self.held("2023-01-02"), 12)
+
+    def test_a_hint_that_lands_beyond_the_group_steps_back_to_it(self):
+        rows = listing(("2023-01-01", 8), ("2023-01-02", 8), ("2023-01-03", 8))
+        # The database holds rows the source no longer lists before the date, so the hint
+        # points past the group.
+        held = list(rows) + [source_row(900 + index, "2023-01-01") for index in range(12)]
+        source, entry = self.read_one(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 3)
+
+    def test_a_group_that_begins_on_the_located_page_is_stepped_back_to_its_start(self):
+        # Page 3 holds the last row of the first date and the first three of the second, so
+        # the group begins mid-page and the read has to start there.
+        rows = listing(("2023-01-01", 9), ("2023-01-02", 7), ("2023-01-03", 4))
+        source, entry = self.read_one(rows, "2023-01-02")
+        self.assertEqual(entry["first_page"], 3)
+        self.assertEqual(entry["served"], 7)
+
+    def test_a_date_the_source_does_not_list_is_read_as_serving_nothing(self):
+        # The page before it ends earlier and the page found ends later, which is proof the
+        # source holds no such row - not a failure to find the group.
+        rows = listing(("2023-01-01", 8), ("2023-01-03", 8))
+        self.hold(rows)
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["served"], 0)
+        self.assertEqual(entry["new"], 0)
+
+    def test_a_search_that_runs_out_of_probes_reports_the_date_unlocated(self):
+        rows = listing(("2023-01-01", 20), ("2023-01-02", 12), ("2023-01-03", 8))
+        # Nothing of the first date is held, so the hint lands five pages short and the
+        # search needs more probes than it is allowed.
+        self.hold([row for row in rows if row["tow_date"] != tow_date("2023-01-01")])
+        source = FakeSource(rows, self.clock)
+        with mock.patch("ingestion.recheck.MAX_LOCATE_PROBES", 2):
+            summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNLOCATED)
+        self.assertEqual(len(source.requested), 2)
+        self.assertEqual(summary["status"], "partial")
+
+
+class GroupStartTests(RecheckTestCase):
+    """A group that moves between the locating search and the read of it.
+
+    Releases ahead of a tow date shift its whole group onto earlier pages. ``group_start``
+    steps back a bounded number of times, gives the search one more go, and then gives up on
+    the date rather than reading a group from somewhere in its middle.
+    """
+
+    def rows(self):
+        # Fifty pages of leading rows, so releasing a page of them at a time never runs the
+        # listing out from under the search.
+        return listing(("2023-01-01", 200), ("2023-01-02", 40), ("2023-01-03", 4))
+
+    def read(self, when, rows_per_release=FIXTURE_PAGE_SIZE, **kwargs):
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.on_request = ShiftingListing(when, rows_per_release)
+        summary = self.run_recheck(source, ["2023-01-02"], **kwargs)
+        return source, summary, summary["dates"]["2023-01-02"]
+
+    def test_a_group_that_moved_back_past_the_step_bound_is_located_again(self):
+        # Six pages of leading rows are released after the locating search settles on page
+        # 51 and before the read begins, so the group now starts on page 45. Stepping back
+        # cannot reach it; locating again can, and the read is whole from there.
+        source, summary, entry = self.read(lambda requests: requests == 3, 24)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 45)
+        self.assertEqual(entry["served"], 40)
+        self.assertEqual(summary["status"], "complete")
+        # Locating again is not a read of the group, so it spent no attempt.
+        self.assertEqual(entry["attempts"], 1)
+
+    def test_a_relocation_does_not_use_up_the_only_attempt_allowed(self):
+        # --max-attempts 1 is allowed, and a relocation that counted as the attempt would
+        # leave this date with no outcome at all.
+        source, summary, entry = self.read(
+            lambda requests: requests == 3, 24, max_attempts=1
+        )
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["attempts"], 1)
+        self.assertEqual(summary["totals"][STATUS_VERIFIED], summary["totals"]["dates"])
+
+    def test_a_group_that_keeps_moving_under_both_searches_is_reported_unlocated(self):
+        # A page of leading rows is released before each request of both step-back searches
+        # and of neither locating search, so the group is always one page further back than
+        # the page the read would begin on.
+        source, summary, entry = self.read(
+            lambda requests: 3 <= requests <= 7 or requests >= 15
+        )
+        self.assertEqual(entry["status"], STATUS_UNLOCATED)
+        self.assertIn("keeps beginning before every page read for it", self.logs())
+        self.assertEqual(summary["status"], "partial")
+
+    def test_a_group_the_second_search_cannot_bracket_either_is_reported_unlocated(self):
+        # Released on every request, the group outruns the locating probes as well.
+        source, summary, entry = self.read(lambda requests: requests >= 3)
+        self.assertEqual(entry["status"], STATUS_UNLOCATED)
+        self.assertIn("moved out of reach of the probe bound", self.logs())
+        self.assertEqual(len(source.requested), 2 + 5 + recheck_module.MAX_LOCATE_PROBES)
+
+
+class CompletenessTests(RecheckTestCase):
+    """Every row of the date, however the group sits against the page boundaries."""
+
+    def read(self, rows, iso, held=None):
+        self.hold(rows if held is None else held)
+        summary = self.run_recheck(FakeSource(rows, self.clock), [iso])
+        return summary["dates"][iso]
+
+    def expected(self, rows, iso):
+        return sum(1 for row in rows if row["tow_date"] == tow_date(iso))
+
+    def test_a_group_beginning_mid_page_is_read_from_the_page_it_begins_on(self):
+        rows = listing(("2023-01-01", 6), ("2023-01-02", 9), ("2023-01-03", 4))
+        entry = self.read(rows, "2023-01-02")
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 2)
+        self.assertEqual(entry["served"], 9)
+        self.assertEqual(self.held("2023-01-02"), 9)
+
+    def test_a_group_ending_exactly_on_a_page_boundary_is_read_whole(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 8), ("2023-01-03", 4))
+        entry = self.read(rows, "2023-01-02")
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 2)
+        self.assertEqual(entry["pages"], 3)  # pages 2 and 3, plus the page that proves the end
+        self.assertEqual(entry["served"], 8)
+
+    def test_a_group_ending_on_a_short_final_page_stops_there(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 6))
+        entry = self.read(rows, "2023-01-02")
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["served"], 6)
+        self.assertEqual(entry["pages"], 2)
+
+    def test_a_group_running_to_the_last_page_of_the_listing_stops_there(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 8))
+        entry = self.read(rows, "2023-01-02")
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["served"], 8)
+        self.assertEqual(self.held("2023-01-02"), 8)
+
+    def test_the_rows_the_traversal_never_saw_are_what_the_read_adds(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 10), ("2023-01-03", 4))
+        missing = [row for row in rows if row["tow_date"] == tow_date("2023-01-02")][:3]
+        held = [row for row in rows if row not in missing]
+        entry = self.read(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["held_before"], 7)
+        self.assertEqual(entry["held_after"], 10)
+        self.assertEqual(entry["new"], 3)
+        self.assertEqual(entry["already_held"], 7)
+        self.assertEqual(entry["distinct"], 10)
+        self.assertEqual(entry["repeats"], 0)
+
+    def test_a_read_too_long_for_one_window_is_skipped_rather_than_torn(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 8), ("2023-01-03", 4))
+        self.hold(rows)
+        # Requests this slow put the whole group past the 25 minutes between two rebuilds.
+        source = FakeSource(rows, self.clock, seconds_per_request=300.0)
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_TOO_LARGE)
+        self.assertIn("more than the 1500s between two rebuilds", self.logs())
+
+    def test_a_group_that_runs_past_the_page_bound_is_never_called_verified(self):
+        # The read stopped because it ran out of allowance, not because the date ended, so
+        # re-reading its edges could not show it complete whatever they said.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 16), ("2023-01-03", 4))
+        self.hold(rows)
+        with mock.patch("ingestion.recheck.MAX_GROUP_PAGES", 2):
+            summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_TOO_LARGE)
+        self.assertIn("runs past 2 pages", self.logs())
+
+    def test_the_estimate_covers_the_read_its_margin_and_the_verification(self):
+        # Two pages of rows, four pages of margin and the two verification reads.
+        self.assertEqual(read_estimate(8, [10.0]), 8 * 10.0 * 1.25)
+        self.assertEqual(read_estimate(0, [10.0]), 6 * 10.0 * 1.25)
+        # Only the last five measurements count, so the 15 s seed washes out.
+        self.assertEqual(read_estimate(0, [15.0, 2.0, 2.0, 2.0, 2.0, 2.0]), 6 * 2.0 * 1.25)
+
+
+class BandWaitTests(RecheckTestCase):
+    """Reads are scheduled between rebuilds, and the wait is interruptible."""
+
+    def test_a_read_that_would_meet_a_rebuild_waits_for_the_next_window(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        # Six minutes of the clear window are left, and each request takes a minute.
+        self.clock.tick(1500 - 360)
+        source = FakeSource(rows, self.clock, seconds_per_request=60.0)
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertTrue(self.clock.slept, "the reader should have waited out the band")
+        self.assertIn("waiting", self.logs())
+        # Nothing waited longer than one stop check at a time.
+        self.assertLessEqual(max(self.clock.slept), recheck_module.STOP_CHECK_SECONDS)
+
+    def test_no_wait_at_all_when_the_read_fits_in_what_is_left_of_the_window(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4))
+        self.hold(rows)
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertEqual(self.clock.slept, [])
+
+    def test_a_stop_during_the_wait_ends_the_invocation_without_a_half_read_date(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        self.clock.tick(1500 - 60)
+        stop = {"waits": 0}
+
+        def should_stop():
+            stop["waits"] += 1
+            return stop["waits"] > 3
+
+        source = FakeSource(rows, self.clock, seconds_per_request=30.0)
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        self.assertNotIn("2023-01-02", summary["dates"])
+
+    def test_a_stop_after_one_attempt_on_the_last_date_still_reads_as_interrupted(self):
+        # The stop lands in the wait before the second attempt, on the only date there is, so
+        # no later iteration is left to notice it. The date keeps the record of the attempt it
+        # did make, and the invocation is interrupted rather than merely unverified.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 12), ("2023-01-03", 4))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.rebuild_every_request = True
+        checks = {"count": 0}
+
+        def should_stop():
+            # The first check is the one the date loop makes before the date is read at all.
+            checks["count"] += 1
+            return checks["count"] > 2
+
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["attempts"], 1)
+        self.assertEqual(entry["status"], STATUS_UNVERIFIED)
+        # The one attempt's rows are the source's own and are kept, as on any unverified read.
+        self.assertEqual(self.held("2023-01-02"), 12)
+
+
+class VerificationTests(RecheckTestCase):
+    """A group is only complete if an immediate re-read agrees with it."""
+
+    def rows(self):
+        return listing(("2023-01-01", 4), ("2023-01-02", 12), ("2023-01-03", 4))
+
+    def test_a_rebuild_mid_read_fails_the_verification_and_the_group_is_read_again(self):
+        rows = self.rows()
+        # The database holds two of the date's twelve rows, so the estimate is built from a
+        # group far smaller than the one the source serves - the shape this tool is for - and
+        # the read overruns the window it was scheduled into.
+        self.hold(rows[:4] + rows[4:6] + rows[16:])
+        self.clock.tick(600)
+        source = FakeSource(rows, self.clock, seconds_per_request=100.0, rebuilds=True)
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertGreater(entry["attempts"], 1)
+        self.assertEqual(source.rebuilds_applied, 1)
+        self.assertEqual(summary["status"], "complete")
+        # Every row of the date is held whichever attempt served it.
+        self.assertEqual(self.held("2023-01-02"), 12)
+
+    def test_a_source_that_never_settles_leaves_the_date_unverified(self):
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.rebuild_every_request = True
+        summary = self.run_recheck(source, ["2023-01-02"], max_attempts=2)
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_UNVERIFIED)
+        self.assertEqual(entry["attempts"], 2)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_UNVERIFIED)
+        # The rows are genuine source rows and are kept; only the claim is withheld.
+        self.assertEqual(self.held("2023-01-02"), 12)
+
+    def test_a_listing_that_moved_before_the_read_began_is_not_called_verified(self):
+        # Where the group begins is settled by reads of its own, and the listing can move
+        # between that decision and the read: a release ahead of the date, together with a
+        # reshuffle, puts rows of the date on the page before - where nothing reads them,
+        # while every page that is read agrees with every re-read of it.
+        rows = listing(("2023-01-01", 5), ("2023-01-02", 9), ("2023-01-03", 4))
+        stranded = rows[7]
+        self.hold([row for row in rows if row is not stranded])
+        source = FakeSource(rows, self.clock)
+
+        def move(fake, page):
+            # The third request is the read's own fetch of the page the step-back search
+            # just settled on; the two before it are the locating probe and that search.
+            if len(fake.requested) != 3:
+                return
+            group = [
+                row
+                for row in fake.rows
+                if row["tow_date"] == tow_date("2023-01-02") and row is not stranded
+            ]
+            tail = [row for row in fake.rows if row["tow_date"] == tow_date("2023-01-03")]
+            fake.rows = fake.rows[2:5] + [stranded] + group + tail
+
+        source.on_request = move
+        summary = self.run_recheck(source, ["2023-01-02"], max_attempts=1)
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNVERIFIED)
+        self.assertIn("no longer begins on page 2", self.logs())
+
+    def test_a_read_that_crossed_a_rebuild_is_re_read_though_the_order_held(self):
+        # Nothing reorders here, so the two edge pages come back identical: only the band
+        # check can tell that the read ran through a rebuild instant, and a group can be
+        # reordered between the pages it compares.
+        rows = self.rows()
+        # Two of the date's twelve rows are held, so the estimate is built from a group far
+        # smaller than the one the source serves and fits in the 600 s of clear window left
+        # when the read is scheduled. The read itself takes 800 s and runs into the band.
+        self.hold(rows[:4] + rows[4:6] + rows[16:])
+        self.clock.tick(700)
+        source = FakeSource(rows, self.clock, seconds_per_request=100.0)
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["attempts"], 2)
+        self.assertEqual(source.rebuilds_applied, 0)
+
+    def test_the_first_page_wholly_inside_the_date_is_re_read_as_well_as_the_first(self):
+        # The group begins mid-page, so its first page is not the page that holds most of
+        # the date. A reshuffle that shows only on the latter has to fail the verification.
+        rows = listing(("2023-01-01", 6), ("2023-01-02", 12), ("2023-01-03", 4))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+
+        def swap(fake, page):
+            # Page 3 is the first page lying wholly inside the date; two of its rows change
+            # places once it has been read and before anything re-reads it.
+            if len(fake.requested) != 5:
+                return
+            fake.rows[8], fake.rows[9] = fake.rows[9], fake.rows[8]
+
+        source.on_request = swap
+        summary = self.run_recheck(source, ["2023-01-02"], max_attempts=1)
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNVERIFIED)
+        self.assertIn("page 3 came back in a different order", self.logs())
+
+    def test_a_group_of_one_page_is_verified_against_that_page(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 2), ("2023-01-03", 4))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+
+    def test_a_record_the_source_lists_twice_is_a_repeat_and_not_a_failure(self):
+        # docs/SOURCES.md, 2026-09-25: eleven repeated identities were identical in all
+        # thirteen columns and sat at the same positions in both reads. Counting each once is
+        # correct, and it loses nothing.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 6), ("2023-01-03", 4))
+        duplicate = dict(rows[5])
+        rows.insert(8, duplicate)
+        self.hold(rows)
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["served"], 7)
+        self.assertEqual(entry["distinct"], 6)
+        self.assertEqual(entry["repeats"], 1)
+        self.assertEqual(self.held("2023-01-02"), 6)
+
+
+class SourceFailureTests(RecheckTestCase):
+    """What the tool does when the source will not serve a page, or will not serve at all."""
+
+    def rows(self):
+        return listing(("2023-01-01", 4), ("2023-01-02", 8), ("2023-01-03", 8))
+
+    def test_a_page_the_source_will_not_render_gives_up_the_date_and_moves_on(self):
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        # Page 2 is the second date's first page, and no read of the third date touches it.
+        source.faults[2] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02", "2023-01-03"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNREADABLE)
+        self.assertEqual(summary["dates"]["2023-01-03"]["status"], STATUS_VERIFIED)
+        # The collector's own wait, and it was taken exactly once for that page.
+        self.assertIn(cpd.UNREADABLE_RECHECK_SECONDS, self.clock.slept)
+        self.assertEqual(summary["status"], "partial")
+
+    def test_a_page_that_reads_on_the_recheck_costs_the_date_nothing(self):
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        # One bad answer, then the page serves: a transient 500 must not cost a whole date.
+        source.faults[2] = [unreadable(), None]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertEqual(self.held("2023-01-02"), 8)
+        self.assertIn(cpd.UNREADABLE_RECHECK_SECONDS, self.clock.slept)
+
+    def test_a_request_failure_builds_a_fresh_client_and_the_date_is_reported_failed(self):
+        rows = self.rows()
+        self.hold(rows)
+        built = []
+
+        def factory():
+            source = FakeSource(rows, self.clock)
+            if not built:
+                # Only the first client stalls; the fresh one tells that apart from a bad page.
+                source.faults[2] = [flaky(None, 502)]
+            built.append(source)
+            return source
+
+        summary = self.run_recheck(factory, ["2023-01-02", "2023-01-03"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_FAILED)
+        self.assertEqual(summary["dates"]["2023-01-03"]["status"], STATUS_VERIFIED)
+        self.assertEqual(len(built), 2)
+        self.assertIn(recheck_module.FAILED_DATE_BACKOFF_SECONDS, self.clock.slept)
+
+    # A page per tow date, and the last date far enough down the listing that no read of an
+    # earlier one touches its pages. That is what lets one client serve one date and fail the
+    # next, which is the only way a fresh client is ever earned.
+    SPACED = (
+        ("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4), ("2023-02-01", 4),
+        ("2023-02-02", 4), ("2023-03-01", 4),
+    )
+
+    def spaced_clients(self, faulted_pages):
+        """A client factory whose Nth client fails on the pages ``faulted_pages[N]`` names.
+
+        A fresh client is built after a failed date and at no other time, so the client
+        index is the number of dates that have failed so far.
+        """
+        rows = listing(*self.SPACED)
+        self.hold(rows)
+        built = []
+
+        def factory():
+            source = FakeSource(rows, self.clock)
+            for page in faulted_pages.get(len(built), ()):
+                source.faults[page] = [flaky(None, None)]
+            built.append(source)
+            return source
+
+        return factory, built
+
+    def last_run(self):
+        return self.conn.execute(
+            "SELECT * FROM import_runs WHERE source_id = ? "
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (CPD_SOURCE_ID,),
+        ).fetchone()
+
+    def test_a_source_answering_five_hundred_everywhere_is_a_failure_not_unreadable_pages(self):
+        # One page the source cannot render and a source answering nothing look the same
+        # from a single request. Without the collector's neighbour read, every date of an
+        # outage would be filed as an unreadable page, the failure count would never rise,
+        # and the invocation would grind on through its whole list.
+        rows = listing(*self.SPACED)
+        self.hold(rows)
+
+        def factory():
+            source = FakeSource(rows, self.clock)
+            for page in range(1, 8):
+                source.faults[page] = [unreadable()]
+            return source
+
+        with self.assertRaises(RequestFailed):
+            self.run_recheck(factory, ["2023-01-01", "2023-01-02", "2023-01-03"])
+        run = self.last_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "request_failed")
+        totals = json.loads(run["cursor"])["totals"]
+        self.assertEqual(totals[STATUS_FAILED], 3)
+        self.assertEqual(totals[STATUS_UNREADABLE], 0)
+        self.assertNotIn("unreadable", self.logs())
+
+    def test_three_failed_dates_in_a_row_stop_the_invocation(self):
+        # Exactly three: the two dates behind them are never requested, so it is the limit
+        # that stops the invocation and not the list running out.
+        factory, built = self.spaced_clients({0: (1,), 1: (2,), 2: (3,)})
+        with self.assertRaises(RequestFailed):
+            self.run_recheck(
+                factory,
+                ["2023-01-01", "2023-01-02", "2023-01-03", "2023-02-01", "2023-02-02"],
+            )
+        run = self.last_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "request_failed")
+        stored = json.loads(run["cursor"])
+        self.assertEqual(sorted(stored["dates"]), ["2023-01-01", "2023-01-02", "2023-01-03"])
+        self.assertEqual(stored["totals"][STATUS_FAILED], 3)
+
+    def test_a_date_that_reads_clears_the_run_of_failures_behind_it(self):
+        # Fail, fail, read, fail: four dates, no three failures in a row, so the invocation
+        # finishes its list instead of giving up in the middle of it. The third client
+        # serves the third date and fails only on the pages of the last one.
+        factory, built = self.spaced_clients({0: (1,), 1: (2,), 2: (5, 6)})
+        dates = ["2023-01-01", "2023-01-02", "2023-01-03", "2023-03-01"]
+        summary = self.run_recheck(factory, dates)
+        self.assertEqual(
+            [summary["dates"][date]["status"] for date in dates],
+            [STATUS_FAILED, STATUS_FAILED, STATUS_VERIFIED, STATUS_FAILED],
+        )
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_UNVERIFIED)
+
+    def test_a_changed_results_layout_fails_the_run_visibly(self):
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        # The source renames a column between one page of the group and the next.
+        source.renamed_column.add(3)
+        with self.assertRaises(ParseError):
+            self.run_recheck(source, ["2023-01-02"])
+        run = self.last_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "schema_changed")
+
+    def test_a_page_that_answers_for_another_page_fails_the_run_visibly(self):
+        # Parsing alone cannot catch this: the page is well formed, it is simply not the
+        # page that was asked for, so its rows say nothing about the date being read.
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.misreported_page.add(3)
+        with self.assertRaises(ParseError):
+            self.run_recheck(source, ["2023-01-02"])
+        run = self.last_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "schema_changed")
+        # Nothing from a page that could not be trusted was committed.
+        self.assertEqual(self.held("2023-01-03"), 8)
+
+    def test_an_access_refusal_stops_at_once_and_marks_the_source_unavailable(self):
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.faults[1] = [AccessDenied("simulated 403")]
+        with self.assertRaises(AccessDenied):
+            self.run_recheck(source, ["2023-01-02"])
+        run = self.conn.execute(
+            "SELECT status, reason FROM import_runs WHERE source_id = ? "
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (CPD_SOURCE_ID,),
+        ).fetchone()
+        self.assertEqual(run["status"], "unavailable")
+        self.assertEqual(run["reason"], "access_denied")
+
+
+class ScopeIsolationTests(TraversalTestCase):
+    """The live traversal's cursor is what a recheck must never touch."""
+
+    def test_the_recheck_scope_is_one_no_record_type_can_spell(self):
+        self.assertEqual(signature_scope(recheck_signature()), RECHECK_SCOPE)
+        self.assertNotEqual(RECHECK_SCOPE, "")
+        self.assertEqual(RECHECK_SCOPE, RECHECK_SCOPE.lower())
+        self.assertNotEqual(signature_scope(cpd_signature("", "ASC")), RECHECK_SCOPE)
+        self.assertNotEqual(signature_scope(cpd_signature("TOW", "ASC")), RECHECK_SCOPE)
+        # The mode is the key the server excludes on, so it has to be exactly this.
+        self.assertEqual(recheck_signature()["mode"], "recheck")
+
+    def test_the_blank_traversal_resumes_its_own_run_after_a_complete_recheck(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        blank = self.traverse_pages(FakeSource(rows), max_pages=1)
+        self.assertEqual(self.cursor(blank["run_id"])["committed_page"], 1)
+
+        self.iso.tick()
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        self.assertEqual(summary["status"], "complete")
+        self.iso.tick()
+
+        # Nothing about the traversal's own run moved while the recheck ran.
+        self.assertEqual(self.cursor(blank["run_id"])["committed_page"], 1)
+        self.assertEqual(latest_run(self.conn, CPD_SOURCE_ID, "")["id"], blank["run_id"])
+        self.assertEqual(
+            find_resumable_run(self.conn, CPD_SOURCE_ID, "")["id"], blank["run_id"]
+        )
+
+        resumed = self.traverse_pages(FakeSource(rows))
+        self.assertEqual(resumed["run_id"], blank["run_id"])
+        self.assertEqual(self.cursor(blank["run_id"])["committed_page"], 3)
+
+    def test_the_traverse_driver_still_reports_the_traversal_and_not_the_recheck(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        blank = self.traverse_pages(FakeSource(rows), max_pages=1)
+        self.iso.tick()
+        self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        state = traverse.run_state(self.db, "", "ASC")
+        self.assertEqual(state["run_id"], blank["run_id"])
+        self.assertEqual(state["committed_page"], 1)
+
+    def test_a_recheck_run_is_never_resumed_even_by_another_recheck(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        # Left partial, which is the state the rule is about: a complete run is not
+        # resumable by anything, so it would get a new id however it was started. Resuming
+        # this one would inherit a half-read group's cursor and overwrite its per-date
+        # record.
+        unsettled = FakeSource(rows, self.clock)
+        unsettled.rebuild_every_request = True
+        first = self.run_recheck(unsettled, ["2023-01-02"], max_attempts=1)
+        self.assertEqual(first["status"], "partial")
+        stored = dict(self.run_row(first["run_id"]))
+
+        self.iso.tick()
+        second = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-03"])
+        self.assertNotEqual(first["run_id"], second["run_id"])
+        self.assertNotIn("2023-01-02", second["dates"])
+        # And the partial run is left exactly as it was, cursor and all.
+        self.assertEqual(dict(self.run_row(first["run_id"])), stored)
+
+    def test_the_stored_recheck_signature_still_reads_as_a_signature(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4))
+        self.hold(rows)
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-01"])
+        stored = stored_signature(self.run_row(summary["run_id"]))
+        self.assertEqual(stored["mode"], "recheck")
+        self.assertEqual(stored["record_type"], "")
+        self.assertEqual(stored["sortdir"], "ASC")
+
+
+class DormantGapTests(TraversalTestCase):
+    """A recheck writing between two chunks is another pass, and the census must say so."""
+
+    def test_rows_a_recheck_wrote_count_as_already_held_for_the_traversal(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        blank = self.traverse_pages(FakeSource(rows), max_pages=1)
+
+        self.iso.tick()
+        # The recheck reads the second date, whose rows sit on the page the traversal has yet
+        # to reach.
+        self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        self.iso.tick()
+
+        self.traverse_pages(FakeSource(rows), max_pages=2)
+        cursor = self.cursor(blank["run_id"])
+        self.assertEqual(len(cursor["dormant_gaps"]), 1)
+        # Page 1 is replayed and counted nowhere; page 2 is all rows the recheck wrote.
+        self.assertEqual(cursor["already_held"], 4)
+        self.assertEqual(cursor["repeats"], 0)
+
+    def test_a_later_derivation_does_not_read_recheck_rows_as_the_traversals_own(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        blank = self.traverse_pages(FakeSource(rows), max_pages=1)
+        self.iso.tick()
+        self.run_recheck(FakeSource(rows, self.clock), ["2023-01-03"])
+        self.iso.tick()
+        self.traverse_pages(FakeSource(rows), max_pages=2)
+
+        run = coverage_run(self.conn)
+        self.assertEqual(run.id, blank["run_id"])
+        dates = dict(coverage_first_seen(self.conn, run))
+        self.assertIn("2023-01-01", dates)
+        self.assertNotIn("2023-01-03", dates)
+
+
+class PrivacyTests(RecheckTestCase):
+    """Dates, pages and counts leave this tool. Nothing else does."""
+
+    def test_no_identifier_reaches_a_log_line_or_the_stored_cursor(self):
+        rows = listing(
+            ("2023-01-01", 4), ("2023-01-02", 9), ("2023-01-03", 4), ("2023-01-04", 4)
+        )
+        self.hold(rows[:8])
+        source = FakeSource(rows, self.clock)
+        # Page 5 carries the third date and will not render; page 6 does, which is what
+        # makes it one broken page rather than a source that is answering nothing.
+        source.faults[5] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02", "2023-01-03"])
+        self.assertEqual(summary["dates"]["2023-01-03"]["status"], STATUS_UNREADABLE)
+        blob = " ".join(
+            [self.logs(), json.dumps(summary, sort_keys=True), self.run_row(summary["run_id"])["cursor"]]
+        ).upper()
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, blob)
+        # Nor the private row identities the read was compared on.
+        for row in self.conn.execute(
+            "SELECT source_row_key, public_id FROM events WHERE source_id = ?", (CPD_SOURCE_ID,)
+        ):
+            self.assertNotIn(row["source_row_key"].upper(), blob)
+            self.assertNotIn(row["public_id"].upper(), blob)
+
+    def test_the_cursor_holds_the_per_date_record_and_the_totals(self):
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 6), ("2023-01-03", 4))
+        self.hold(rows)
+        summary = self.run_recheck(FakeSource(rows, self.clock), ["2023-01-02"])
+        cursor = self.cursor(summary["run_id"])
+        self.assertEqual(sorted(cursor), ["dates", "totals"])
+        self.assertEqual(
+            sorted(cursor["dates"]["2023-01-02"]),
+            [
+                "already_held", "attempts", "distinct", "first_page", "held_after",
+                "held_before", "new", "pages", "repeats", "served", "status",
+            ],
+        )
+        self.assertEqual(cursor["totals"][STATUS_VERIFIED], 1)
+        self.assertEqual(cursor["totals"]["dates"], 1)
+
+
+class CommandLineTests(unittest.TestCase):
+    """The subcommand's own rules: the lock, the dry run and the argument bounds."""
+
+    def setUp(self):
+        patcher = mock.patch("ingestion.cpd.PAGE_SIZE", FIXTURE_PAGE_SIZE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.directory = tempfile.mkdtemp(prefix="cva-test-")
+        self.db = os.path.join(self.directory, "vehicles.sqlite")
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        # cli.main installs a handler and sets a module flag; both are left as they were found.
+        self.addCleanup(setattr, cli, "_stop_requested", False)
+        for number in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+
+    def seed(self, **kwargs):
+        """A traversal that read the two dates in one stretch, over a rebuild band.
+
+        Its run id is kept as ``self.seeded``: a report naming the wrong run is the failure
+        these tests are for, and two runs can share a status and a reason.
+        """
+        iso = IsoClock()
+        options = {"max_pages": 20, "sortdir": "ASC", "log": lambda message: None}
+        options.update(kwargs)
+        with mock.patch("ingestion.db.utcnow", iso):
+            conn = connect(self.db)
+            try:
+                rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+                self.seeded = import_cpd(conn, FakeSource(rows), **options)["run_id"]
+            finally:
+                conn.close()
+        return rows
+
+    def main(self, argv):
+        """Runs the subcommand with its operator messages kept out of the test output."""
+        with contextlib.redirect_stderr(io.StringIO()) as messages:
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                code = cli.main(argv)
+        self.messages = messages.getvalue()
+        self.printed = printed.getvalue()
+        return code
+
+    def test_exactly_one_of_dates_and_auto_is_required(self):
+        for argv in (
+            ["recheck", "--db", self.db],
+            ["recheck", "--db", self.db, "--auto", "--dates", "2023-01-01"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.main(argv)
+
+    def test_a_malformed_date_is_refused_like_every_other_date_argument(self):
+        with self.assertRaises(SystemExit):
+            self.main(["recheck", "--db", self.db, "--dates", "2023-1-1"])
+
+    def test_the_bounds_on_attempts_and_limit_are_enforced(self):
+        for argv in (
+            ["recheck", "--db", self.db, "--auto", "--max-attempts", "0"],
+            ["recheck", "--db", self.db, "--auto", "--max-attempts", "6"],
+            ["recheck", "--db", self.db, "--auto", "--limit", "-1"],
+            # Not read as "no limit": a typo must not turn into every date at once.
+            ["recheck", "--db", self.db, "--auto", "--limit", "0"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.main(argv)
+
+    def test_a_held_lock_exits_six_and_says_what_to_stop(self):
+        self.seed()
+        with source_lock(self.db, CPD_SOURCE_ID):
+            with mock.patch("ingestion.cli.HttpClient", self.no_client):
+                code = self.main(["recheck", "--db", self.db, "--dates", "2023-01-02"])
+        self.assertEqual(code, 6)
+        self.assertIn("stop the traverse driver", self.messages)
+
+    @staticmethod
+    def no_client(*args, **kwargs):
+        raise AssertionError("no HTTP client may be built here")
+
+    def test_the_dry_run_writes_nothing_takes_no_lock_and_builds_no_client(self):
+        self.seed()
+        before = os.path.getmtime(self.db)
+        buffer = []
+        with mock.patch("ingestion.cli.HttpClient", self.no_client):
+            with mock.patch("ingestion.cli._print_summary", buffer.append):
+                with mock.patch("ingestion.cli.connect", self.no_client):
+                    code = self.main(["recheck", "--db", self.db, "--auto", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertEqual(os.path.getmtime(self.db), before)
+        report = buffer[0]
+        self.assertIn("totals", report)
+        self.assertEqual(report["totals"]["dates"], len(report["dates"]))
+        # The lock is never taken, so it leaves no file beside the database either.
+        self.assertFalse(
+            os.path.exists(os.path.join(self.directory, ".vehicles.sqlite.cpd-find-my-car.lock"))
+        )
+
+    def test_the_dry_run_of_an_explicit_date_reports_what_it_would_cost(self):
+        self.seed()
+        buffer = []
+        with mock.patch("ingestion.cli._print_summary", buffer.append):
+            code = self.main(
+                ["recheck", "--db", self.db, "--dates", "2023-01-02", "--dry-run"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(buffer[0]["dates"], [{"date": "2023-01-02", "held": 4, "pages": 2}])
+        self.assertGreater(buffer[0]["totals"]["estimated_seconds"], 0)
+
+    def test_a_dry_run_reads_a_database_whose_path_needs_escaping(self):
+        # 'file:{}?mode=ro' is a URI, so an unescaped '#' would end the path early and open
+        # a different file read-only.
+        directory = os.path.join(self.directory, "runs #2")
+        os.makedirs(directory)
+        awkward = os.path.join(directory, "vehicles.sqlite")
+        original, self.db = self.db, awkward
+        self.seed()
+        self.db = original
+        buffer = []
+        with mock.patch("ingestion.cli._print_summary", buffer.append):
+            code = self.main(["recheck", "--db", awkward, "--auto", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("totals", buffer[0])
+
+    def test_a_missing_database_is_named_rather_than_created(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.main(["recheck", "--db", os.path.join(self.directory, "absent.sqlite"),
+                       "--auto", "--dry-run"])
+        self.assertIn("nothing to recheck", str(raised.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.directory, "absent.sqlite")))
+
+    def test_a_wal_database_without_its_sidecar_says_what_is_wrong(self):
+        # SQLite will not open a WAL database read-only without its -shm file, and a
+        # read-only connection may not create one. It reports that as "unable to open
+        # database file", which reads like a missing database rather than a live one whose
+        # collector has just been stopped - the exact state the operating rule asks for.
+        self.seed()
+        copy = os.path.join(self.directory, "copy.sqlite")
+        conn = connect(self.db)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            destination = sqlite3.connect(copy)
+            conn.backup(destination)
+            destination.close()
+        finally:
+            conn.close()
+        self.assertFalse(os.path.exists(copy + "-shm"), "the copy must have no sidecar")
+        with self.assertRaises(SystemExit) as raised:
+            self.main(["recheck", "--db", copy, "--auto", "--dry-run"])
+        message = str(raised.exception)
+        self.assertIn("read-only", message)
+        self.assertIn("-shm", message)
+        # The remedy is a read-write open of that database, never this command doing one.
+        self.assertIn("ingestion status", message)
+
+    def test_an_unknown_run_id_exits_two(self):
+        self.seed()
+        code = self.main(
+            ["recheck", "--db", self.db, "--auto", "--dry-run", "--run", "no-such-run"]
+        )
+        self.assertEqual(code, 2)
+
+    def test_a_run_that_is_not_the_blank_ascending_traversal_exits_two(self):
+        # A descending pass over the same listing meets the dates in the opposite order, so
+        # its timestamps describe spans the ascending traversal never read.
+        rows = self.seed()
+        iso = IsoClock()
+        iso.tick(5)
+        with mock.patch("ingestion.db.utcnow", iso):
+            conn = connect(self.db)
+            try:
+                descending = import_cpd(
+                    conn, FakeSource(list(reversed(rows))), max_pages=20, sortdir="DESC",
+                    log=lambda message: None,
+                )["run_id"]
+            finally:
+                conn.close()
+        code = self.main(
+            ["recheck", "--db", self.db, "--auto", "--dry-run", "--run", descending]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("not the blank ascending traversal", self.messages)
+
+    @contextlib.contextmanager
+    def driven_by(self, factory):
+        """Runs the subcommand for real against a fabricated source.
+
+        cli.main builds its own client and reads the real clock, so the rebuild schedule is
+        stood down here: what these tests are about is the exit code and what the run row
+        records. The schedule and the band check are tested above, on an injected clock.
+        """
+        with contextlib.ExitStack() as stack:
+            for target, replacement in (
+                ("ingestion.cli.HttpClient", lambda *args, **kwargs: factory()),
+                ("ingestion.recheck.seconds_until_clear", lambda now, need: 0.0),
+                ("ingestion.recheck.band_in_span", lambda start, end: False),
+                ("ingestion.recheck.FAILED_DATE_BACKOFF_SECONDS", 0.0),
+                ("ingestion.cpd.UNREADABLE_RECHECK_SECONDS", 0.0),
+                ("ingestion.cli._print_summary", lambda report: None),
+            ):
+                stack.enter_context(mock.patch(target, replacement))
+            yield
+
+    def latest_run(self):
+        conn = connect(self.db)
+        try:
+            row = conn.execute(
+                "SELECT * FROM import_runs WHERE source_id = ? "
+                "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (CPD_SOURCE_ID,),
+            ).fetchone()
+            return dict(row)
+        finally:
+            conn.close()
+
+    def recheck_dates(self, factory, *dates, **kwargs):
+        argv = ["recheck", "--db", self.db, "--dates"] + list(dates)
+        for name, value in sorted(kwargs.items()):
+            argv += ["--" + name.replace("_", "-"), str(value)]
+        with self.driven_by(factory):
+            return self.main(argv)
+
+    def test_a_read_that_verifies_exits_zero(self):
+        rows = self.seed()
+        code = self.recheck_dates(lambda: FakeSource(rows), "2023-01-02")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.latest_run()["status"], "complete")
+
+    def test_a_date_that_does_not_verify_exits_one(self):
+        rows = self.seed()
+
+        def factory():
+            source = FakeSource(rows)
+            source.rebuild_every_request = True
+            return source
+
+        code = self.recheck_dates(factory, "2023-01-02", max_attempts=1)
+        self.assertEqual(code, 1)
+        run = self.latest_run()
+        self.assertEqual(run["status"], "partial")
+        self.assertEqual(run["reason"], "dates_unverified")
+
+    def test_a_changed_results_layout_exits_three(self):
+        rows = self.seed()
+
+        def factory():
+            source = FakeSource(rows)
+            source.renamed_column.add(2)
+            return source
+
+        code = self.recheck_dates(factory, "2023-01-02")
+        self.assertEqual(code, 3)
+        run = self.latest_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "schema_changed")
+        self.assertNoIdentifiers()
+
+    def test_a_refused_request_exits_four(self):
+        rows = self.seed()
+
+        def factory():
+            source = FakeSource(rows)
+            source.faults[1] = [AccessDenied("simulated 403")]
+            source.faults[2] = [AccessDenied("simulated 403")]
+            return source
+
+        code = self.recheck_dates(factory, "2023-01-02")
+        self.assertEqual(code, 4)
+        run = self.latest_run()
+        self.assertEqual(run["status"], "unavailable")
+        self.assertEqual(run["reason"], "access_denied")
+
+    def test_three_failed_dates_exit_five(self):
+        rows = self.seed()
+
+        def factory():
+            source = FakeSource(rows)
+            for page in range(1, 5):
+                source.faults[page] = [flaky(None, 502)]
+            return source
+
+        code = self.recheck_dates(factory, "2023-01-01", "2023-01-02", "2023-01-03")
+        self.assertEqual(code, 5)
+        run = self.latest_run()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["reason"], "request_failed")
+        self.assertEqual(json.loads(run["cursor"])["totals"][STATUS_FAILED], 3)
+
+    def test_an_interrupt_exits_one_hundred_and_thirty(self):
+        rows = self.seed()
+
+        def factory():
+            source = FakeSource(rows)
+            source.faults[2] = [KeyboardInterrupt()]
+            return source
+
+        code = self.recheck_dates(factory, "2023-01-02")
+        self.assertEqual(code, 130)
+        run = self.latest_run()
+        self.assertEqual(run["status"], "partial")
+        self.assertEqual(run["reason"], "interrupted")
+
+    def assertNoIdentifiers(self):
+        blob = (
+            self.messages + self.printed + json.dumps(self.latest_run()["cursor"])
+        ).upper()
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, blob)
+
+    def test_the_help_states_that_a_collector_must_be_stopped_first(self):
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            with contextlib.suppress(SystemExit):
+                cli.build_parser().parse_args(["recheck", "--help"])
+        text = " ".join(stream.getvalue().split())
+        self.assertIn("stopped first", text)
+        self.assertIn("read-only", text)
+
+    def test_a_run_whose_signature_cannot_be_read_is_still_the_latest_run(self):
+        # An unreadable signature counts as the broad scope everywhere else; reading it as a
+        # recheck here would drop a real run out of the report instead.
+        self.seed()
+        conn = connect(self.db)
+        try:
+            conn.execute(
+                "UPDATE import_runs SET query_signature = '{not json' WHERE source_id = ?",
+                (CPD_SOURCE_ID,),
+            )
+        finally:
+            conn.close()
+        buffer = []
+        with mock.patch("ingestion.cli._print_summary", buffer.append):
+            self.assertEqual(self.main(["status", "--db", self.db]), 0)
+        reported = [
+            source for source in buffer[0]["sources"] if source["id"] == CPD_SOURCE_ID
+        ]
+        self.assertIsNotNone(reported[0]["latest_run"])
+
+    def test_a_recheck_run_is_left_out_of_the_status_report(self):
+        rows = self.seed()
+        conn = connect(self.db)
+        try:
+            clock = WallClock()
+            recheck_id = recheck(
+                conn,
+                lambda: FakeSource(rows, clock),
+                dates=["2023-01-02"],
+                log=lambda message: None,
+                now=clock.now,
+                sleep=clock.sleep,
+            )["run_id"]
+        finally:
+            conn.close()
+        buffer = []
+        with mock.patch("ingestion.cli._print_summary", buffer.append):
+            self.assertEqual(self.main(["status", "--db", self.db]), 0)
+        for source in buffer[0]["sources"]:
+            if source["id"] == CPD_SOURCE_ID:
+                # By id, not by status: a fully verified recheck finishes complete with the
+                # same reason a finished traversal does, so a status alone cannot tell the
+                # report naming the traversal from the report naming the recheck.
+                self.assertEqual(source["latest_run"]["id"], self.seeded)
+                self.assertNotEqual(source["latest_run"]["id"], recheck_id)
+                self.assertEqual(source["latest_run"]["status"], "complete")
+                self.assertEqual(source["latest_run"]["reason"], "traversal_complete")
+                self.assertNotIn("query_signature", source["latest_run"])
+                self.assertNotIn("cursor", source["latest_run"])
+
+
+if __name__ == "__main__":
+    unittest.main()

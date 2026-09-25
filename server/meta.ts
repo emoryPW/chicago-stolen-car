@@ -217,7 +217,26 @@ function ledgerEntry(row: Row, config: Config, now: Date): LedgerEntry {
   };
 }
 
-/** Every run of a source, newest first, so the first entry of a scope is that scope's latest. */
+/**
+ * A targeted recheck (`ingestion recheck`) re-reads a handful of dates the blank traversal
+ * lost to the source's 30-minute listing rebuild. Its signature is deliberately the blank
+ * ascending one plus `mode: "recheck"`, because it reads the very same listing — which means
+ * that without this predicate it would read as a broad-scope run and, being the newest,
+ * become the coverage run. Six rechecked dates would then decide the source's status, its
+ * backfill order and its frontier date, and a complete recheck would report the years-long
+ * historical traversal as finished. A recheck covers dates, not the source, so it is left out
+ * of the ledger entirely: never the coverage run, never `latestRun`, never a covered type,
+ * never a standing loss, never `lastCompletedAt`.
+ *
+ * Read as defensively as everything else here: an unparseable signature is not a recheck, so
+ * it goes on reading as the broad scope, which understates coverage rather than overstating
+ * it.
+ */
+function isRecheck(signature: Record<string, unknown> | null): boolean {
+  return signature?.mode === 'recheck';
+}
+
+/** Every collection run of a source, newest first: the first entry of a scope is its latest. */
 function runLedger(db: DatabaseSync, sourceId: string, config: Config, now: Date): LedgerEntry[] {
   return all(
     db,
@@ -227,7 +246,27 @@ function runLedger(db: DatabaseSync, sourceId: string, config: Config, now: Date
       WHERE source_id = ?
       ORDER BY started_at DESC, rowid DESC`,
     [sourceId],
-  ).map((row) => ledgerEntry(row, config, now));
+  )
+    // Filtered in JS, not in SQL: json_extract raises on a malformed document, and a stored
+    // signature that will not parse must never take /api/meta down.
+    .filter((row) => !isRecheck(jsonObject(str(row.query_signature))))
+    .map((row) => ledgerEntry(row, config, now));
+}
+
+/**
+ * The newest finish among the runs that collected the source. Read off the ledger rather than
+ * from a `MAX(finished_at)` over `import_runs`, so that a recheck run is excluded here for the
+ * same reason it is excluded everywhere else, and so that only one query decides what a run is.
+ */
+function lastCompleted(entries: LedgerEntry[]): string | null {
+  return (
+    entries
+      .filter((entry) => entry.run.status === 'complete')
+      .map((entry) => entry.run.finishedAt)
+      .filter((value): value is string => value !== null)
+      .sort()
+      .pop() ?? null
+  );
 }
 
 export function latestRun(db: DatabaseSync, sourceId: string, config: Config, now: Date): PublicRun | null {
@@ -408,13 +447,6 @@ export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, 
   const lastUpdated = str(
     get(db, 'SELECT MAX(last_seen_at) AS v FROM events WHERE source_id = ?', [source.id])?.v,
   );
-  const lastCompletedAt = str(
-    get(
-      db,
-      "SELECT MAX(finished_at) AS v FROM import_runs WHERE source_id = ? AND status = 'complete'",
-      [source.id],
-    )?.v,
-  );
 
   let staleCount = 0;
   if (source.freshnessTtlSeconds !== null) {
@@ -442,7 +474,8 @@ export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, 
     count: rawTotals.total,
     analyticsCount,
     lastUpdated: utc(lastUpdated),
-    lastCompletedAt: utc(lastCompletedAt),
+    // Already in UTC form: the ledger applies `utc` to every timestamp it publishes.
+    lastCompletedAt: lastCompleted(entries),
     loadedDateRange: dateBounds(db, raw),
     undated: rawTotals.undated,
     mapped: rawTotals.mapped,

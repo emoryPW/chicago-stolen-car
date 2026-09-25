@@ -139,7 +139,7 @@ The crime aggregate check, skipped by the first run's abort, succeeded in place 
 
 ## Outstanding limits
 
-Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and the cause is now known rather than feared: the source rebuilds its listing about every 30 minutes and reorders rows that share a tow date, so a date whose pages are read across a rebuild loses some of its rows (see *2026-09-25: the re-serves come from a 30-minute rebuild* below). A live re-read of five such dates found 158 rows the traversal had missed; 97 dates in pages 1–5,252 were read across a rebuild and still need the same re-read. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
+Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and the cause is now known rather than feared: the source rebuilds its listing about every 30 minutes and reorders rows that share a tow date, so a date whose pages are read across a rebuild loses some of its rows (see *2026-09-25: the re-serves come from a 30-minute rebuild* below). A live re-read of five such dates found 158 rows the traversal had missed; 97 dates in pages 1–5,252 were read across a rebuild and still need the same re-read. That 97 is a measurement taken at that depth, not a total: the candidate set grows with every further date the traversal passes, so quote the current figure and its frontier from *Targeted recheck* below. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
 
 ## 2026-09-21 — depth probe and the decision to traverse ascending
 
@@ -646,12 +646,120 @@ superseded:
   read 97 dates whose span overlaps a rebuild band. A date's span runs from its first row
   first seen to the first row of the next date. All five band dates are among the 97; the
   controls and two of the three short-only dates are not.
-- **Re-reading them is cheap.** Re-reading all 97 costs about 820 pages plus a few locating
-  reads per date, roughly three hours at the probe's pace. The five worst yielded 158
-  rows. The total across the 97 is measured by re-reading them, not estimated here.
+- **Re-reading them is cheap.** Re-reading those 97 costs about 820 pages plus a few locating
+  reads per date, roughly three hours of awake time at the probe's pace. The five worst
+  yielded 158 rows. The total across the 97 is measured by re-reading them, not estimated
+  here. The 97 belongs to page 5,252, and the candidate set grows as the frontier advances, so
+  take the current date count with its frontier from *Targeted recheck* below. The 820 is a
+  rough pre-tool estimate arrived at a different way, and it is not that subsection's page
+  count: the tool costs a date at `held // 20 + 1` pages and puts all 108 candidate dates at
+  frontier 2025-02-09 at 825, so any 97 of those dates come to less than 825, not more. Plan
+  from the tool's page counts and read this 820 only as the first order of magnitude.
 - **The rest of the traversal will lose rows the same way.** 2025–26 dates are denser than 2023:
   TOW alone runs 60–144 a day there. So each rebuild met there will cost rows until the same
   re-read runs over those dates.
 
 Rows read back this way are ordinary Find My Car rows, with the same identity and provenance.
 They are the source's own records, missed only by how offset paging met its rebuild.
+
+### Targeted recheck: `python3 -B -s -m ingestion recheck`
+
+The tool that reads those dates back. It re-reads whole tow-date groups of the blank ascending
+listing, each inside one stable period, and stores what the traversal was never served.
+
+**Which dates.** `--auto` derives them from the coverage run — the latest blank ascending run —
+and its own timestamps. A date's span runs from the moment that run first wrote a row of the
+date to the moment it first wrote a row of the next date it reached, which is the stretch in
+which the date's pages were being read; a date whose span contains a rebuild instant is a
+candidate. Rows written while the run lay dormant belong to whatever pass was collecting then,
+so the dormant gaps recorded in its cursor decide, not a bare timestamp comparison. Only dates
+behind the recorded frontier are offered (the frontier date itself may be half read), and a
+date an earlier recheck verified is not offered again, which is what makes re-invocation the
+way to continue. `--dates` reads an explicit list instead, always. The count grows as the
+traversal advances, because every further date it passes is one more date a rebuild could have
+torn: on the live database the derivation yielded 99 dates, 13,747 held rows and about 737
+pages at frontier 2024-12-03; 103 dates, 14,462 held rows and about 775 pages at frontier
+2024-12-30; and, in the latest dry run, **108 dates (2022-11-15 to 2025-02-01), 15,401 held
+rows, about 825 pages and 1,365 requests at frontier 2025-02-09**, an estimated 5.7 hours at
+the pessimistic 15 s seed pace. Those page and request counts are a lower bound: they are
+derived from the rows this database already holds, and the rows a band date is missing are
+exactly the point. The hours are awake time, so a machine that sleeps takes longer by however
+long it slept. Quote any of these with the frontier it was taken at, never on its own.
+
+**Band constants.** `s = int(epoch_seconds) % 1800`; in band when `s >= 1590 or s < 90`, that
+is :26:30–:31:30 and :56:30–:01:30 every hour. Chicago's offset from UTC is a whole number of
+hours, so the clock minutes agree in either zone. The evidence is above: 70 of the 151 failed
+chunks fall in minutes :27, :28, :57 and :58 against one to five in every other minute, and the
+live probe of eleven dates found 158 of 852 rows missing on the five band dates and none on the
+three short and three control dates, with every read's first page coming back in the same
+order. A read is estimated at `(held rows // 20 + 4 + 2) × the mean of the last five request
+durations × 1.25`, seeded at 15 s, and scheduled into a clear window wide enough for it; a date
+whose estimate exceeds the 25 minutes between two rebuilds is skipped rather than torn.
+
+**Verification is the real guard.** The band only schedules the read. Immediately after a group
+is read, its first page and the first page lying wholly inside the date are re-read: the row
+identities must come back in the same order, and no rebuild instant may have fallen between the
+read's first request and that last response. The group also has to still begin where the read
+began, which is confirmed inside that same window — a release ahead of the date between the
+step-back search and the read would leave some of the date's rows on a page nothing reads, and
+every page that *was* read would agree with every re-read of it. Repeats inside one read do not
+fail it: the source lists some records more than once, identically in all thirteen columns. A
+failed verification waits for the next clear window and reads the group again — up to three
+reads in all by default, the first included. So if the rebuild ever drifts, the tool waits in
+the wrong place and re-reads; it never claims a date it did not read cleanly.
+
+**Statuses**, recorded per date in the run's private cursor with page and row counts only:
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | read whole inside one period, and the re-read agreed |
+| `unverified` | read, but not shown to be complete after `--max-attempts`. The rows are kept — they are genuine source rows — and only the completeness claim is withheld |
+| `unlocated` | the group's first page was not found within 16 probes |
+| `too_large` | the estimated read does not fit between two rebuilds |
+| `unreadable` | a page inside the group could not be rendered twice, 60 s apart — every attempt HTTP 500, or the source's own "No Results Found" page — while the page after it read normally. A page is never skipped inside a date: that would lose the rows the read exists to recover |
+| `failed` | requests failed after the client's bounded retries, or a page answered HTTP 500 on every attempt and so did its neighbour, which is a source that is down rather than one broken page. A fresh client is built (the source throttles sustained clients) and, after three such dates in a row, the run stops |
+
+**One fault ends the whole invocation rather than one date.** A page inside a group that
+answers the source's own "No Results Found" document while the page after it will not read
+either is not one page the source cannot render: it is the source serving nothing. That
+failure is re-raised as it came, the run finishes `failed` / `source_fault`, and the operator
+sees **exit 5** with every date read so far stored in the run's cursor. The same page failing
+HTTP 500 on every attempt, with the same failed neighbour, is a request failure instead and
+costs only its own date (`failed`); three such dates in a row also end the invocation, also at
+exit 5.
+
+**Exit codes.** 0 is a recheck in which every requested date verified. **1 covers both partial
+outcomes**: a run stopped by SIGINT or SIGTERM (`partial` / `interrupted`) and a run that read
+every date but could not verify all of them (`partial` / `dates_unverified`). The two are not
+distinguished by the exit code — read the printed summary's `reason`, and re-invoking `--auto`
+is the right response to either, since a verified date is not offered again. Then 2 for no
+usable coverage run, 3 for a changed page layout, 4 for an access refusal, 5 as above, and 6
+for the source lock.
+
+**Operating rule: only while no collector runs.** The recheck takes the same source lock as a
+collection run, so stop the traverse driver and then its collector first; with the lock held it
+exits 6 and says so. Its runs carry `"mode": "recheck"` in their query signature, which scopes
+to a reserved name no record type can spell, so the blank traversal goes on resuming its own
+cursor, `traverse` still reports that run as its state, and the public API never reports a
+recheck as a coverage or latest run. When the traversal resumes afterwards it records the
+recheck's stretch as a dormant gap, so the rows the recheck wrote count as already held rather
+than as re-serves. `--dry-run` prints the dates and the estimate from a read-only connection: no
+lock, no HTTP client, nothing written. A WAL database needs its `-shm` sidecar for that
+read-only open and a read-only connection may not create one, so a bare `sqlite3` backup copy —
+which has no sidecar — cannot be dry-run against until something opens it read-write once. The
+command says exactly that instead of reporting the file as unopenable.
+
+**Precondition: deploy this code before the first real recheck.** `--dry-run` is safe against
+any checkout, but before the first non-`--dry-run` run the recheck code must be merged, the
+main checkout fast-forwarded onto it, and *both* the traverse driver with its collector *and*
+the API server restarted on that code. The reserved scope and the ledger filter are what keep
+a recheck run apart, and neither exists in the code running before them: a recheck signature
+carries a blank `record_type` and `sortdir: "ASC"`, so the older `db.signature_scope` reads it
+as the blank scope and the recheck run becomes the blank ascending traversal's latest run. A
+`complete` recheck is then not resumable, so the next collector chunk starts the blank
+traversal again at page 1; a `partial`, `failed` or `unavailable` one is resumable, but its
+stored signature carries the extra `mode` key and so does not match the one the collector asks
+to resume, which raises `ResumeMismatch` and exits 2 — fatal to the driver. On the API side
+the older `runLedger` keeps the run, so `coverageEntry` takes the recheck as the blank-scope
+coverage run and `latestRun` publishes it: a complete recheck would report Find My Car as
+`ready`.
