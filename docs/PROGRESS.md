@@ -1593,3 +1593,42 @@ The server needs no restart for this change: no `server/` or `src/` file changed
 Crawl at 22:21:58Z: run `979e18b8` was `running` at page 8,565, about 4 pages a minute since
 the resume. Battery 71%, discharging, about 13 h left. The dated range still needs mains power,
 the lid open and a stable network.
+
+### Crawl watch: the blank pass skips where the TOW pass stalled (2026-09-25, 22:33Z)
+
+Four of the TOW pass's five stall dates (2025-10-16, 10-06, 08-12, 05-13) are dates the blank
+ascending pass has now skipped as unreadable, a day later and in the opposite sort order. So
+the two stalls recorded above as "eventually read; cause not logged" (2025-08-12/13 and
+2025-05-13) were most likely unrenderable TOW records too, passed by drift rather than read.
+2025-01-02 still has no explanation. This is a date-level inference; no probe was run while
+the collector is going. `docs/SOURCES.md` has the table and the reasoning.
+
+The blank pass's other eight skips land on dates where the TOW pass logged no failed chunk.
+They are either other record types or records that became unrenderable later.
+
+Window headroom:
+
+- Run `979e18b8` at 22:32:37Z: page 8,608, frontier 2025-10-20, 13 skips (allowance 172).
+- 4 skips in the last 200 pages (8,478, 8,505, 8,564, 8,566), against the bound of 10.
+- If the window trips, the run fails visibly and the driver strikes out. The operator then
+  decides; nothing is lost silently.
+
+Rate and ETA, recomputed:
+
+- 140 pages from 21:58:27Z to 22:32:37Z, which is 4.1 pages a minute including one rebuild
+  pause.
+- The pass covers about 9 pages per tow day here. 2025-10-20 → 2026-09-23 is 338 days, which
+  is about 3,100 pages if 2026 is no denser. The dated range should therefore end near page
+  11,700.
+- That is **about 12.5 h awake**, more as pages get deeper. At the measured 22.5% duty cycle
+  it would be about 2.3 days of wall clock.
+- The battery reads 71% with 12:44 remaining. It cannot be counted on to finish: the dated
+  range needs mains power, the lid open and a stable network.
+
+Next, unchanged:
+
+1. Keep watching the crawl.
+2. At the next operator-approved stop, deploy `3d29d06` and optionally write back the lost
+   gap.
+3. After the dated range completes, run `recheck --auto` (18 dates to redo, plus new
+   candidates).

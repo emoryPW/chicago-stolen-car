@@ -490,8 +490,9 @@ The probe drift also matches the record: page 458 and page 1,354 are the pages s
 and 1,357, the record having moved back three pages as tows were released. So the pass met
 **between 11 and 16 such records in 2,883 pages — one per 180 to 260**: eleven are evidenced
 (the ten skips and the morning's page-386 wall), and the five stalls may or may not have been
-five more. The blank ascending pass is at page ~4,440 of 12,000+ with every record type still
-ahead, so a flat ten runs out partway through and leaves the rest of that pass relying on
+five more (a second pass a day later says four of them probably were; see below). The blank
+ascending pass is at page ~4,440 of 12,000+ with every record type still ahead, so a flat ten
+runs out partway through and leaves the rest of that pass relying on
 drift or luck to stay under twelve strikes. Hence the depth-scaled allowance: one per 50 pages
 is several times the observed rate, while past page 500 a run more than 2% of whose pages are
 unreadable still stops visibly (below that the floor of ten applies, so a 200-page run can skip
@@ -526,6 +527,48 @@ Three limits remain, recorded rather than engineered away:
   allowance is about 88 at page 4,436 and grows by one per 50 pages deeper). Each of those
   skips still needs its own neighbour read and 60 s recheck, and each is recorded in the cursor
   and disclosed in the public warning, so the loss stays evidenced and visible.
+
+### 2026-09-25, evening: the blank pass skips on four of the five stall dates
+
+The blank ascending pass (run `979e18b8`, every record type) reached the same dates about a
+day after the TOW pass and recorded its own skips. Each skip carries `after_date`, the newest
+tow date committed before the unreadable page, so the page it skipped begins on that date or
+later. Four of the TOW pass's five stall dates reappear there:
+
+| TOW pass stall (DESC) | What the TOW pass did | Blank pass skip (ASC) |
+| --- | --- | --- |
+| pages 1495–1496, 2025-10-16 | unreadable replay (drift) | page 8566, after 2025-10-16 |
+| pages 1516–1517, 2025-10-06/07 | unreadable replay, 11 of 12 strikes | page 8478, after 2025-10-06 |
+| pages 1753–1754, 2025-08-12/13 | eventually read | pages 7901 and 7910, after 2025-08-12 and 2025-08-13 |
+| page 2171, 2025-05-13 | eventually read | page 6870, after 2025-05-13 |
+| page 2571, 2025-01-02 | eventually read | no skip; the blank pass read through |
+
+A blank-pass skip meets the full evidence rule: six consecutive 500s on one page across about
+a minute, bracketing a clean read of the next page. Two independent passes, a day apart, in
+opposite sort orders and with different page alignments, failing on the same tow date is
+hard to explain by intermittent errors. So the two "eventually read" stalls on 2025-08-12/13
+and 2025-05-13 were most likely unrenderable TOW records as well. The TOW pass got past them
+most likely because the record drifted onto a page already committed, not because it
+rendered. If so, the record itself was never collected. The fifth, 2025-01-02, is still
+unexplained. That puts the TOW pass near the top of its range: about 15 of the 16 candidate
+records.
+
+This is inference from dates, not a record-level match. Neither pass can see the unreadable
+record, and no probe was run, because probes need the collector stopped.
+
+The blank pass's other eight skips fall on dates where the TOW pass logged no failed chunk
+at all: 2025-05-10, 05-18, 06-08, 06-15, 08-09, 08-30, 10-09 and 10-15. With its allowance
+spent, the TOW pass would have stalled visibly on any unrenderable TOW record in its path. So
+those eight are either records of other types or records that became unrenderable after the
+TOW pass read those dates. The logs cannot say which.
+
+Density, for the window bound:
+
+- The blank pass has recorded 13 skips so far, the first at page 6,836 (2025-05-10).
+- 4 in pages 8,397–8,596, against the window's 10 in 200.
+- The pass covers about 9 pages per tow day here (pages 8,468 → 8,596 for 2025-10-05 → 10-19),
+  against about 2 for the TOW pass. So each TOW record the TOW pass met is spread over about
+  four times as many blank-pass pages.
 
 ## 2026-09-25: the re-serves come from a 30-minute rebuild, and the lost rows can be read back
 
