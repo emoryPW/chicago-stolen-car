@@ -1448,3 +1448,77 @@ operator's.
 To stop both the recheck and the traversal that would follow it, TERM the wrapper `sh` first, so
 nothing is started after it. Then send one TERM to the recheck's Python PID. To stop only the
 recheck and let the traversal resume, send one TERM to the recheck alone.
+
+### First full recheck: result (run `ca7a3ce9`, 2026-09-25 15:22–21:57Z)
+
+The run read 124 of its 139 dates before one source fault ended it. It finished as `failed` /
+`source_fault`, with **exit 5**, and every date read before the fault is stored in its cursor.
+
+| | `d8eb1958` (first batch) | `ca7a3ce9` (the rest) |
+| --- | ---: | ---: |
+| Dates read | 3 | 123, and a 124th stopped while being located |
+| `verified` | 3 | 121, every one on its first attempt |
+| `unreadable` | 0 | 2: 2025-05-10, 2025-06-14 |
+| `unverified`, `unlocated`, `too_large`, `failed` | 0 | 0 |
+| Pages | 17 | 1,102 |
+| Rows served / distinct | 267 / 264 | 19,633 / 19,461 |
+| New rows on the dates read | 2 | 745 |
+
+- **Recovered.** The database gained **796 rows** from the two runs, all PVTTOW, counted by
+  `first_seen_at` between the deploy stop and the fault. Of these, 747 are on the dates read,
+  and 49 sit on neighbouring dates that share the pages.
+- **Rate.** On the dates read, the new rows are 3.8% of distinct rows. 75 of the 121 dates
+  gained nothing. By year the new rows are: 2022: 2, 2023: 369, 2024: 271, 2025: 105. The
+  largest were 2024-09-28 (52), 2025-02-22 (48), 2023-09-02 (48) and 2023-05-13 (42).
+- **Task F's pre-registered predictions hold.** The prediction was "not_held clearly > 0, at
+  most about the re-served count".
+  - The five band dates recovered 48 of 67, 42 of 67, 28 of 48, 13 of 39 and 18 of 38, in the
+    order 2023-09-02, 2023-05-13, 2023-06-10, 2023-05-25, 2024-04-19.
+  - The one short date that was a candidate, 2023-09-01, recovered 0; the prediction was 0–3.
+- **The two unreadable dates are pages the blank run had already skipped.**
+  - 2025-05-10: page 6,836 failed. The blank run skipped the same page at 10:32Z, 11 hours
+    earlier.
+  - 2025-06-14: page 7,208 failed. The blank run skipped page 7,224 at 12:06Z, with its
+    frontier at 2025-06-15.
+  - Both times the page failed twice, 60 s apart, and the next page read normally. They are
+    unrenderable records (see SOURCES.md, 2026-09-24), not a rebuild effect. Up to 19 other
+    rows on each page stay unread in ascending order.
+- **The fault.** At 21:57:27Z, while locating 2025-06-15, a probe page served the source's own
+  "No Results Found" document. The next page would not read either. That is the source
+  serving nothing, so the run ended as designed. The time was second 1,647 of the 30-minute
+  cycle, inside the rebuild band. Locate probes are not band-gated; only the group reads are.
+  This is the only such fault in 6.6 h. The traversal's first chunk, started in the same
+  second, failed the same way, and its second chunk a minute later read normally.
+- **Still to do: 18 dates.** These are the 16 dates from 2025-06-15 to 2025-09-24 that were not
+  read, and the 2 unreadable dates. A later `--auto` offers them again, because none of them
+  verified.
+
+### The traversal resumed, and one resume defect
+
+- **Resumed.** The chained `traverse --sortdir ASC` started at 21:57:27Z.
+  - Chunk 1 exited 5 at once, on the same fault.
+  - After the driver's 60 s backoff, chunk 2 resumed run `979e18b8`. It kept the run ID and
+    was committing page 8,471 by 21:59Z.
+  - The processes are traverse 85836, caffeinate 85837 and a collector whose PID changes each
+    chunk; it was 86183 at 21:59Z.
+- **`/api/meta` still excludes the rechecks.** Find My Car shows `failed`, because the coverage
+  run briefly held `failed` / `source_fault`, with `backfill.inProgress` true and frontier
+  2025-10-05. `latestRun` is still the TOW pass.
+- **Defect: a resume that fails before its first commit drops its dormant gap.**
+  - How it happens: `resume_or_start_run` computes the gap and overwrites `heartbeat_at` at
+    once, but the gap reaches the cursor only in the next page checkpoint (`cpd.py`,
+    `checkpoint["dormant_gaps"]`).
+  - Here: chunk 1 failed on its replay, so the gap `2026-09-25T15:17:11Z → 21:57:27Z` was
+    never stored. Chunk 2 then measured from chunk 1's heartbeat, and recorded only
+    `21:57:27Z → 21:58:27Z`.
+  - Effect on this run: none. Every row written in the lost window is dated 2025-06-15 or
+    earlier, behind the frontier (2025-10-05), so this pass will not be served them again.
+  - Where it would matter: if a typed pass ran between two chunks and the next chunk's replay
+    failed, that pass's rows ahead of the frontier would be counted as this run's own
+    re-serves.
+  - Fix: store the gap in the same `UPDATE` that resumes the run. See the next section.
+
+Next task: fix the dormant-gap persistence on branch `feat/d1-recheck`, and deploy it at the next
+operator-approved stop. It does not justify a stop on its own. When the dated range completes,
+run `recheck --auto` again; it will pick up these 18 dates and any new candidates. The
+undated-tail decision is still the operator's.
