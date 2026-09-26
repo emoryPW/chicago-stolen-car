@@ -1632,3 +1632,41 @@ Next, unchanged:
    gap.
 3. After the dated range completes, run `recheck --auto` (18 dates to redo, plus new
    candidates).
+
+### Crawl watch: every TOW-pass skip so far recurs on its date (2026-09-26, 01:30Z)
+
+The TOW pass (`61e59c40`) recorded ten skips, each with an `after_date`. Four of those dates
+fall in the stretch the blank pass has now read, and it skipped on all four:
+
+| TOW pass skip | Blank pass skip |
+| --- | --- |
+| page 1357, 2025-11-23 (probe-confirmed record) | page 8951, after 2025-11-23 |
+| page 1323, 2025-12-01 | page 9031, after 2025-12-01 |
+| page 1309, 2025-12-04 | page 9066, after 2025-12-04 |
+| page 1284, 2025-12-11 | page 9129, after 2025-12-11 |
+
+With the four stall dates above, that makes eight of the TOW pass's eight unreadable points in
+this range recurring in the blank pass. The TOW pass's 2025-01-02 stall is the one exception,
+outside this range.
+
+**A prediction, recorded before it is checked.** The TOW pass's remaining skip dates are
+2026-01-03, 01-22, 02-08, 03-31, 06-15 and 07-18, and its morning wall at page 386 was dated
+2026-08-03. If these are persistent TOW records, the blank pass should skip on or just after
+each of those dates. A missing one would mean that record was released or started rendering.
+
+Not every blank-pass skip is a TOW-pass one. Four skips within ten pages (9236, 9241, 9243,
+9246) sit on 2025-12-21/22, where the TOW pass met nothing. Offset drift in an ascending read
+moves a record back onto pages already read, so these are four records, not one seen four
+times. They must be other record types, or TOW records that became unreadable since.
+
+State at 01:28:49Z:
+
+- Run `979e18b8`: page 9,357, frontier 2026-01-02, 22 skips (allowance 187), 4 in the last
+  200 pages.
+- 410 pages from 23:58Z to 01:29Z, which is 4.5 a minute. Each skip costs a neighbour read
+  and a 60 s recheck.
+- About 264 tow days remain at about 10 pages a day, which is about 2,600 pages or **about
+  9.5–10 h awake**.
+- **The battery reads 51% with 7:10 remaining, so it will not finish on battery.** Every page
+  commits with its cursor, so a flat battery loses nothing, but progress stops until the
+  machine is awake and online again.
