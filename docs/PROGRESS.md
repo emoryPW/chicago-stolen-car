@@ -1779,3 +1779,61 @@ Next:
    `/api/meta` lists no recheck run.
 4. Put the undated-tail decision (`--continue-undated`) to the operator: about 15,755 pages,
    63–105 awake hours, 6–11 wall days at this duty cycle, on mains power.
+
+### Deployed `62146b0`; recheck queued behind the dated boundary (2026-09-27, 06:51Z)
+
+The operator asked for the recheck fix to be deployed and the date recheck run.
+
+**Deploy (06:48Z).** In the main checkout:
+`git fetch origin && git merge --ff-only origin/feat/d1-recheck && git push origin build/initial-platform`.
+That moved `build/initial-platform` from `969298f` to `62146b0`. It brings in `3d29d06` (the
+dormant-gap fix) and the transient-failure reason line. The suite passes in the main checkout
+(525 OK). No server restart was needed: nothing under `server/` or `src/` changed.
+
+- It was merged while chunk 43's collector was 19 minutes into its run, so no collector was
+  importing modules mid-merge.
+- The running driver (PID 85836) keeps its in-memory `traverse.py`, so its lines still carry no
+  reason until it is next started. From the next chunk on, each collector runs the new `db.py`.
+  The `cpd.py` change is comment-only.
+
+**Dry run (read-only, no lock, no network) at 06:50Z.**
+`python3 -B -s -m ingestion recheck --auto --dry-run` offers **80 dates**: 922 pages, about
+1,322 requests and an estimated 5.5 h. The coverage run is `979e18b8`, frontier 2026-09-11. The
+80 are:
+
+- 3 dates the first full recheck (`ca7a3ce9`) did not finish: 2025-05-10 and 2025-06-14
+  (unreadable), and 2025-06-15 (being read when the source served its error page);
+- 21 dates it never reached, 2025-06-28 to 2025-10-20. That is its 15 unreached targets plus
+  dates the traverse passed after it started. The earlier "18 to redo" was that run's own
+  leftover list;
+- 56 dates the traverse has passed since, 2025-10-21 to 2026-09-07.
+
+**The lost gap does not matter.** The run was recomputed read-only with the lost
+`2026-09-25T15:17:11Z–21:57:27Z` gap added to `979e18b8`'s dormant gaps. That gives the same 80
+candidates and identical first-seen spans (2,421 dates), so no date was written only by that
+recheck. The write-back is skipped.
+
+**Why the recheck waits.** A real recheck takes the Find My Car source lock and refuses (exit
+6) beside a collector. Taking the lock in a driver sleep would instead fail the driver's next
+chunks. The traverse is about 12 tow days (about 160 pages) from the dated boundary, where it
+stops by itself, so the recheck is chained behind that stop rather than stopping the crawl
+early. Starting it at the boundary also puts the last dated days into the same candidate set.
+
+- `data/research/recheck-after-boundary.sh` (ignored; running detached as PID 61105) waits for
+  PIDs 85836, 85837 and 77909 to exit. It then checks that no collector remains and that
+  `crawl.log`'s last lines say `DATED BOUNDARY REACHED`.
+- Only then does it log a dry run and run
+  `caffeinate -is python3 -u -B -s -m ingestion recheck --auto >> data/research/recheck.log 2>&1`,
+  ending with `=== recheck exit N`.
+- Any other ending of the traverse logs `recheck NOT started` and leaves it to the operator.
+- It does not resume the traverse. Going on into the undated tail is the operator's decision.
+- To cancel it before the boundary: `kill 61105` (by PID). Once the recheck is running, stop it
+  with one TERM to the recheck's own python PID. It stores what it has read and exits `partial`.
+
+Next:
+
+1. Watch for `DATED BOUNDARY REACHED`, then for the recheck's start and exit in
+   `data/research/recheck.log`.
+2. When it exits, confirm that `/api/meta` lists no recheck run. Count verified, unreadable and
+   unverified dates, and re-run the dry run to see what is left.
+3. Put the undated-tail decision (`--continue-undated`) to the operator.
