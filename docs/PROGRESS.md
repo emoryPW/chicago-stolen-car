@@ -1670,3 +1670,112 @@ State at 01:28:49Z:
 - **The battery reads 51% with 7:10 remaining, so it will not finish on battery.** Every page
   commits with its cursor, so a flat battery loses nothing, but progress stops until the
   machine is awake and online again.
+
+### Reason line reviewed and corrected; crawl watch: all seven predicted skips recur (2026-09-27, 05:30Z)
+
+**The transient-failure reason line** (`failure_reason` in `ingestion/traverse.py`, written
+2026-09-26) is committed on `feat/d1-recheck`. It is **not deployed**: the running traverse
+(PID 85836, started 2026-09-25 22:00Z) still runs the old code, so its transient lines carry no
+reason yet.
+
+- An 8-agent adversarial review (parse, policy and privacy lenses, each finding put to
+  skeptics) found no behaviour defect. `decide()` matched the previous version on 5,760
+  generated inputs (previous page, state shapes including complete and dated-boundary, exit
+  codes 0–7, 130 and -9, strike counts, three option sets), apart from the transient message. Every real
+  collector `[cpd]` line goes to stdout, which the reason never reads.
+- It confirmed three low-severity doc and test issues. All three are now fixed:
+  1. The docs said stdout is "never logged". That is false: `output_tail` falls back to stdout
+     when stderr is empty, as for a SIGKILLed chunk. Reworded in the docstring, the test comment
+     and `docs/SOURCES.md`.
+  2. `docs/SOURCES.md` said the line never names an HTTP status. That is true only of an
+     exhausted retry budget; a never-retried status (404, 400, an unfollowed 308) is named alone.
+     Reworded exactly.
+  3. Test gaps. There are now tests for a halt line followed by trailing stderr noise, the cap
+     on the fallback line, and `ACTION_COMPLETE`/`ACTION_PAUSE` taking no reason. Two further
+     tests pin the privacy guards in `_crash_reason`: the regex's `(?::|$)` suffix and the
+     `break`.
+- Six mutants, one per new or changed test, each failed its test and passed on the real code.
+  Stripped of docstrings, the executable code is AST-identical to the reviewed version.
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`: **525 tests OK** (Python
+  3.9.6).
+- Models: the session ran on Opus 5.5. The fixes were delegated to one agent requested as
+  `claude-opus-5` at high effort, and its transcript records `claude-opus-5`. Alias resolution
+  beyond that is not verified.
+
+**Prediction checked: all seven recur.** The 01:30Z entry of 2026-09-26 predicted a blank-pass
+skip on or just after each remaining TOW-pass skip date. It was written before the pass reached
+them:
+
+| TOW pass skip (`61e59c40`) | Blank pass skip (`979e18b8`) |
+| --- | --- |
+| page 1180, 2026-01-03 | page 9358, after 2026-01-02 |
+| page 1118, 2026-01-22 | page 9530, after 2026-01-22 (and 9538, after 01-23) |
+| page 1058, 2026-02-08 | page 9675, after 2026-02-08 |
+| page 874, 2026-03-31 | page 10182, after 2026-03-31 |
+| page 611, 2026-06-15 | page 10908, after 2026-06-15 |
+| page 461, 2026-07-18 | page 11249, after 2026-07-18 |
+| morning wall at page 386, 2026-08-03 | page 11430, after 2026-08-02 |
+
+"After 01-02" and "after 08-02" are the ascending pass's way of saying the unreadable page
+opens that date. All eleven of the TOW pass's unreadable points from 2025-11-23 on (ten skips
+and the morning wall) recur in the blank pass. With the four earlier stall dates, fifteen of its
+sixteen recur. The one exception is still the 2025-01-02 stall, which the blank pass read
+through. They behave as persistent records, not as passing faults. The blank pass skipped 25 pages from 2026-01-01 on, so most of
+its skips are other record types, or TOW records that became unreadable after the TOW pass.
+
+**Stall at page 11,638, recovered without intervention.** Chunks 36–38 (04:57–05:05Z) committed
+nothing at page 11,638. Chunk 38 ran 282 s, which is retries × timeout, and exited 5
+(`request_failed`). The network was up. This is the source's throttling signature seen before
+(see the memory note on sustained clients). After a 180 s backoff, chunk 39 (05:08Z) resumed and
+reached page 11,661 (frontier 2026-08-20) by 05:24:47Z. That is still slow, about 84 pages an
+hour. It ended at the 05:27 rebuild band at page 11,662, as chunks do. Having made progress, the
+driver reset its strikes to 1 and relaunched after 60 s.
+
+**Wall time spent asleep.** Several chunks spanned hours of wall clock while the awake counter
+barely moved:
+
+- 08:27→13:24Z: 0.2 h awake
+- 13:24→15:46Z: 0.1 h awake
+- 15:46→18:03Z: 0.0 h awake
+- 21:27→02:43Z: 0.3 h awake
+- 02:43→04:34Z: 0.1 h awake
+
+The machine was asleep, which is lid or sleep, not the source. Pages 11,318 and 11,595 each took
+three chunks across those stretches. Nothing was lost: every page commits with its cursor.
+
+Rate and ETA, recomputed from the driver lines:
+
+- Chunk 10 (02:27Z on the 26th, page 9,671, 4.5 h awake / 4.5 h wall) to chunk 38 (05:05Z on
+  the 27th, page 11,638, 12.9 h awake / 31.1 h wall). That is 1,967 pages in 8.4 h awake over
+  26.6 h wall: **234 pages per awake hour at a 32% duty cycle**.
+- The frontier moved from 2026-07-24 (page 11,318) to 2026-08-20 (page 11,661), which is 12.7
+  pages per tow day. Reaching 2026-09-23 needs about 34 more days, or about 430 pages. That
+  gives a boundary near page 12,090, consistent with the probed ~12,126.
+- Remaining: about 430–465 pages. That is **2 awake hours at 234/h, or 5.5 at chunk 39's 84/h**.
+  At a 32% duty cycle, that is 6–17 wall hours.
+- Battery at 05:26Z: 92%, discharging, 15:13 remaining. That is enough for the dated range if
+  the machine stays awake. It is not enough for the undated tail.
+
+State at 05:24:47Z: run `979e18b8` running; `committed_page` 11,661; frontier 2026-08-20; 47
+skips (allowance 233). Dormant gaps are unchanged; the lost 2026-09-25 15:17–21:57Z gap is
+still not written back.
+
+Restart commands (from `/Users/qaxlaptop567423/Documents/chicago_stolen_car`), unchanged:
+
+- Resume the traverse after a stop or reboot:
+  `caffeinate -is python3 -B -s -m ingestion traverse --sortdir ASC >> data/research/crawl.log 2>&1`
+- Stop it: TERM PID 77909 (the wrapper `sh`) first, so it does not relaunch anything. Then TERM
+  the traverse (85836) once, then the collector child once. Always by PID, never by pattern.
+
+Next:
+
+1. Watch the crawl to `DATED BOUNDARY REACHED` (the driver exits 0 by itself; the wrapper
+   `sh` ends with it).
+2. At that stop, deploy `origin/feat/d1-recheck` (`3d29d06` + the reason line) to the main
+   checkout with `git merge --ff-only origin/feat/d1-recheck`. This needs operator approval.
+   No server restart is needed (no `server/` or `src/` change).
+3. Then run `python3 -B -s -m ingestion recheck --auto --dry-run`, optionally write back the
+   lost gap, and run `recheck --auto` (18 dates to redo, plus new candidates). Check that
+   `/api/meta` lists no recheck run.
+4. Put the undated-tail decision (`--continue-undated`) to the operator: about 15,755 pages,
+   63–105 awake hours, 6–11 wall days at this duty cycle, on mains power.

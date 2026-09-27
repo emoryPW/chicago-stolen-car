@@ -528,6 +528,23 @@ Three limits remain, recorded rather than engineered away:
   skips still needs its own neighbour read and 60 s recheck, and each is recorded in the cursor
   and disclosed in the public warning, so the loss stays evidenced and visible.
 
+**Note, 2026-09-26 (written, not yet deployed):** the statements above that `traverse` keeps a
+failed chunk's exit code and not its error text describe every stall recorded so far and stand
+as written. From this change onward the transient-failure line also carries the collector's own
+one-line reason, appended after the unchanged `transient failure {n} (exit {code}), sleeping
+{s}s` prefix. That names the fault: the source's own "No Results Found" page, the skip bound, a
+non-retried HTTP status, an exhausted retry budget with the class of the last error
+(`HTTPError` against `URLError` or a timeout), an operator stop, or an unhandled crash's
+exception type — never its message. What it does **not** name are the statuses behind an
+exhausted budget. A status that is never retried — a 404, a 400, an unfollowed 308 — is named
+on its own, because `RequestFailed` is raised there as `request failed with status {code}`;
+no 5xx reaches that branch, since every 500 is retried. The exhausted-budget message instead
+carries the attempt count and that class name only, never its `statuses`, so a page answering
+500 on every attempt reads exactly like a mix of 500s, 503s and 429s; a stall of the kind
+above still would not be evidenced as an all-500 page by this line alone. The sanitization is
+this line's: the fatal, schema-fault and abandoned paths echo a raw tail of the chunk's stderr
+(or of its stdout when stderr is empty, as for a SIGKILLed chunk) as before.
+
 ### 2026-09-25, evening: the blank pass skips on four of the five stall dates
 
 The blank ascending pass (run `979e18b8`, every record type) reached the same dates about a

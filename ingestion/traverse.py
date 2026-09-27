@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -288,6 +289,89 @@ def output_tail(completed: Any, limit: int) -> str:
     return ((getattr(completed, "stderr", "") or getattr(completed, "stdout", "") or ""))[-limit:]
 
 
+# The collector's halt lines are one sentence each; a longer line is not one of them, so the
+# reason is capped rather than allowed to fill the log.
+REASON_LIMIT = 300
+REASON_PREFIX = "[ingest]"
+
+# An unhandled exception in the collector ends its stderr with "Type: message" instead. Every
+# message this project raises is a fixed sentence, but a message from the standard library is
+# not ours to vouch for and could quote whatever value tripped it, so a traceback contributes
+# its exception type and never its text.
+TRACEBACK_MARKER = "Traceback (most recent call last):"
+# The exception's own line, and only that line: a dotted type, then a colon or the end of it.
+# Anchored so a line of message text - which a wrapped message leaves last on stderr - cannot
+# pass as a type.
+_EXCEPTION_TYPE = re.compile(r"^((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*)(?::|$)")
+
+
+def failure_reason(completed: Any, limit: int = REASON_LIMIT) -> str:
+    """The failed chunk's own one-line reason, or "" when it gave none.
+
+    The collector prints one "[ingest] ..." line on each failure path, so that line is the
+    reason; anything else on stderr is a last resort. Its own signal handler prints "[ingest]
+    stop requested: ..." too, and that is picked up the same way, though it rarely gets the
+    chance: a graceful stop exits 0, for which no reason is computed at all, and a second
+    signal ends the chunk on "[ingest] interrupted", so the stop line becomes the reason only
+    when the chunk is killed after printing it. Only a halt line printed *after* the last
+    traceback counts, because one printed before a crash announced something the collector
+    then failed to finish. Only stderr is read for the reason: the chunk's stdout - its
+    "[cpd]" page lines and its JSON count summary - never becomes one, though ``output_tail``
+    does fall back to it when stderr is empty.
+
+    Without this a stall was recorded as an exit code and nothing else: three exit-5 chunks at
+    one page on 2026-09-25 left no record of which fault they hit, and docs/SOURCES.md carries
+    several stalls whose cause is simply not known. What this line does and does not settle is
+    written up in docs/SOURCES.md: it names the fault, and where that fault is an exhausted
+    retry budget it names the attempt count and the last error's class, not the statuses
+    behind them.
+    """
+    text = getattr(completed, "stderr", "") or ""
+    if not isinstance(text, str):
+        # run_command captures text; a caller that did not is not worth faulting the driver for.
+        return ""
+    raw = text.splitlines()
+    crash = -1
+    for index, line in enumerate(raw):
+        if TRACEBACK_MARKER in line:
+            crash = index
+    for line in reversed(raw[crash + 1:]):
+        # Whitespace within the line is collapsed, so a tab or a run of spaces changes neither
+        # how the reason reads nor what it matches on. Physical lines stay separate.
+        collapsed = " ".join(line.split())
+        if collapsed.startswith(REASON_PREFIX):
+            return _capped(collapsed, limit)
+    if crash >= 0:
+        return _crash_reason(raw[crash + 1:])
+    lines = [" ".join(line.split()) for line in raw]
+    lines = [line for line in lines if line]
+    return _capped(lines[-1], limit) if lines else ""
+
+
+def _crash_reason(after_marker: List[str]) -> str:
+    """An unhandled exception's type, and never a word of its message.
+
+    Frame lines are indented, so the first unindented line after the marker is where the
+    exception starts - the line to read even when its message runs on over several more, or
+    when something unrelated follows it. Read from the raw lines for that reason: collapsing
+    them first loses the indentation this depends on. Anything that does not look like a type
+    goes unreported rather than guessed at.
+    """
+    for line in after_marker:
+        if not line or line[0].isspace():
+            continue
+        match = _EXCEPTION_TYPE.match(line)
+        if match is not None:
+            return "collector crashed: unhandled {}".format(match.group(1))
+        break
+    return "collector crashed with an unhandled exception"
+
+
+def _capped(line: str, limit: int) -> str:
+    limit = max(limit, len("...") + 1)
+    return line if len(line) <= limit else line[: limit - 3] + "..."
+
+
 def made_progress(last_page: Optional[int], state: Optional[Dict[str, Any]]) -> bool:
     """Whether the chunk actually collected pages.
 
@@ -323,8 +407,14 @@ def decide(
     returncode: int,
     strikes: Strikes,
     options: Options,
+    reason: str = "",
 ) -> Decision:
-    """The whole stop/retry/continue policy, as one pure function."""
+    """The whole stop/retry/continue policy, as one pure function.
+
+    ``reason`` is the failed chunk's one-line explanation, as ``failure_reason`` read it. It
+    only ever reaches the transient-failure message, which is the one failure line that
+    carried no cause; the other failure paths already log a tail of the chunk's output.
+    """
     advanced = made_progress(last_page, state)
 
     # The chunk's own outcome is read before the run's status. A completed run of this scope
@@ -426,12 +516,18 @@ def decide(
                 advanced=advanced,
             )
         backoff = min(60 * failures, MAX_BACKOFF)
+        message = "transient failure {} (exit {}), sleeping {}s".format(
+            failures, returncode, backoff
+        )
+        if reason:
+            # On the same line as the count and the exit code, and after them: operators and
+            # monitors match this line by its opening text, and one match should now show how
+            # many strikes, which exit and why.
+            message = "{} - {}".format(message, reason)
         return Decision(
             ACTION_CONTINUE,
             strikes,
-            message="transient failure {} (exit {}), sleeping {}s".format(
-                failures, returncode, backoff
-            ),
+            message=message,
             sleep_seconds=backoff,
             geocode=geocode,
             advanced=advanced,
@@ -530,7 +626,8 @@ def traverse(
             elapsed_wall = (wall_clock() - started_wall) / 3600
             logger(progress_line(chunk, returncode, state, awake, elapsed_wall))
 
-        decision = decide(last_page, state, returncode, strikes, options)
+        reason = failure_reason(completed) if returncode != 0 else ""
+        decision = decide(last_page, state, returncode, strikes, options, reason=reason)
         strikes = decision.strikes
         if state:
             last_page = state["committed_page"]

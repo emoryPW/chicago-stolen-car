@@ -26,8 +26,10 @@ from ingestion.traverse import (
     FATAL_EXITS,
     MAX_BACKOFF,
     MAX_CONSECUTIVE_FAILURES,
+    REASON_LIMIT,
     SCHEMA_FAULT_BACKOFF,
     SCHEMA_FAULT_LIMIT,
+    TRACEBACK_MARKER,
     Options,
     Strikes,
     chunk_argv,
@@ -35,6 +37,7 @@ from ingestion.traverse import (
     env_chunk_pages,
     env_delay,
     env_max_chunks,
+    failure_reason,
     run_state,
     traverse,
 )
@@ -213,6 +216,201 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue(decide(None, state(1), 0, Strikes(), self.options).advanced)
 
 
+# Halt lines in the shape ingestion/cli.py prints them. The collector writes exactly one per
+# failure; the run state around them is fabricated as everywhere else in this file.
+HALT_ERROR_PAGE = "[ingest] source served an error page, run halted: source returned its own 'No Results Found' error page"
+HALT_REQUEST_FAILED = "[ingest] request failed after bounded retries: request failed after 4 attempts (HTTPError)"
+
+
+class FailureReasonTests(unittest.TestCase):
+    """Which line of a failed chunk's stderr becomes the reason, and what it may not carry."""
+
+    def test_the_collectors_halt_line_is_preferred_over_anything_else_on_stderr(self):
+        # Noise on both sides of it: the interpreter's own warnings are written at shutdown,
+        # after the halt line, so the last line of stderr is not reliably the reason.
+        noisy = "warming up\n{}\nsys:1: ResourceWarning: unclosed\n".format(HALT_ERROR_PAGE)
+        self.assertEqual(failure_reason(FakeProcess(5, stderr=noisy)), HALT_ERROR_PAGE)
+
+    def test_the_last_halt_line_wins_when_the_chunk_printed_more_than_one(self):
+        both = "{}\n{}\n".format(HALT_ERROR_PAGE, HALT_REQUEST_FAILED)
+        self.assertEqual(failure_reason(FakeProcess(5, stderr=both)), HALT_REQUEST_FAILED)
+
+    def test_stderr_without_a_halt_line_falls_back_to_its_last_line(self):
+        stderr = "/usr/bin/python3: Error while finding module specification\nNo module named ingestion\n"
+        self.assertEqual(failure_reason(FakeProcess(1, stderr=stderr)), "No module named ingestion")
+
+    def test_a_chunk_that_said_nothing_reads_as_no_reason(self):
+        self.assertEqual(failure_reason(FakeProcess(5)), "")
+        self.assertEqual(failure_reason(FakeProcess(5, stderr="\n  \n")), "")
+        self.assertEqual(failure_reason(FakeProcess(5, stderr=None)), "")
+        self.assertEqual(failure_reason(object()), "")
+
+    def test_whitespace_within_a_reason_is_collapsed(self):
+        padded = "[ingest] request failed\tafter bounded   retries: 4 attempts  \n"
+        self.assertEqual(
+            failure_reason(FakeProcess(5, stderr=padded)),
+            "[ingest] request failed after bounded retries: 4 attempts",
+        )
+
+    def test_an_overlong_reason_is_capped_and_marked(self):
+        reason = failure_reason(FakeProcess(5, stderr="[ingest] " + "x" * 800))
+        self.assertEqual(len(reason), REASON_LIMIT)
+        self.assertTrue(reason.endswith("..."))
+        self.assertTrue(reason.startswith("[ingest] xxx"))
+
+    def test_a_fallback_line_is_capped_the_same_way_as_a_halt_line(self):
+        # The last line of stderr is whatever the chunk happened to print, so the cap has to
+        # hold on this path too - it is the one that carries text nobody here wrote.
+        reason = failure_reason(FakeProcess(1, stderr="y" * 900))
+        self.assertEqual(len(reason), REASON_LIMIT)
+        self.assertTrue(reason.endswith("..."))
+
+    def test_a_crash_contributes_its_exception_type_and_never_its_message(self):
+        # A message raised by this project is a fixed sentence, but one from the standard
+        # library could quote the value that tripped it - which is why only the type is kept.
+        crash = "{}\n  File \"x.py\", line 1\nValueError: invalid literal: 'TESTPLATE1'\n".format(
+            TRACEBACK_MARKER
+        )
+        reason = failure_reason(FakeProcess(1, stderr=crash))
+        self.assertEqual(reason, "collector crashed: unhandled ValueError")
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, reason)
+
+    def test_a_message_running_over_two_lines_still_contributes_only_the_type(self):
+        # The type is read off the exception's own line, found by its indentation, and not off
+        # the last line of stderr - where a wrapped message leaves message text.
+        crash = "{}\n  File \"x.py\", line 1\nValueError: first line\nSYNTHVIN00000000001 rest\n"
+        reason = failure_reason(FakeProcess(1, stderr=crash.format(TRACEBACK_MARKER)))
+        self.assertEqual(reason, "collector crashed: unhandled ValueError")
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, reason)
+
+    def test_a_standard_library_message_that_quotes_its_input_is_not_logged(self):
+        # strptime's "unconverted data remains: %s" interpolates the raw input, not its repr.
+        crash = "{}\n  File \"x.py\", line 1\nValueError: unconverted data remains: \nTESTPLATE1\n"
+        reason = failure_reason(FakeProcess(1, stderr=crash.format(TRACEBACK_MARKER)))
+        self.assertEqual(reason, "collector crashed: unhandled ValueError")
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, reason)
+
+    def test_chatter_after_a_traceback_is_not_mistaken_for_the_exception(self):
+        crash = "{}\n  File \"x.py\", line 1\nValueError: bad\nTESTPLATE1 later chatter\n"
+        reason = failure_reason(FakeProcess(1, stderr=crash.format(TRACEBACK_MARKER)))
+        self.assertEqual(reason, "collector crashed: unhandled ValueError")
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, reason)
+
+    def test_a_bare_word_line_is_not_reported_as_an_exception_type(self):
+        # No colon and no end of line after the word, so it is message text, not a type. A
+        # value the collector was parsing when it died would reach the log if it passed.
+        crash = "{}\n  File \"x.py\", line 1\nSYNTHVIN00000000001 rest\n".format(TRACEBACK_MARKER)
+        reason = failure_reason(FakeProcess(1, stderr=crash))
+        self.assertEqual(reason, "collector crashed with an unhandled exception")
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, reason)
+
+    def test_nothing_after_the_first_unindented_line_is_searched_for_a_type(self):
+        # The first unindented line is the exception's, whatever it looks like. Reading on
+        # past it would let a later line - here a bare word that does parse as a type - stand
+        # in for one, which is how a quoted value would get out.
+        crash = (
+            "{}\n  File \"x.py\", line 1\nunconverted data remains: x y\nTESTPLATE1\n"
+        ).format(TRACEBACK_MARKER)
+        reason = failure_reason(FakeProcess(1, stderr=crash))
+        self.assertEqual(reason, "collector crashed with an unhandled exception")
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, reason)
+
+    def test_a_truncated_traceback_names_no_type_at_all(self):
+        self.assertEqual(
+            failure_reason(FakeProcess(1, stderr=TRACEBACK_MARKER + "\n")),
+            "collector crashed with an unhandled exception",
+        )
+
+    def test_a_chained_traceback_contributes_the_exception_that_ended_the_run(self):
+        crash = (
+            "{0}\n  File \"a.py\", line 1\nValueError: first\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "{0}\n  File \"b.py\", line 1\nsqlite3.OperationalError: disk I/O error\n"
+        ).format(TRACEBACK_MARKER)
+        self.assertEqual(
+            failure_reason(FakeProcess(1, stderr=crash)),
+            "collector crashed: unhandled sqlite3.OperationalError",
+        )
+
+    def test_a_halt_line_after_a_traceback_is_still_the_reason(self):
+        after = "{}\n  File \"x.py\", line 1\nValueError: bad\n{}\n".format(
+            TRACEBACK_MARKER, HALT_REQUEST_FAILED
+        )
+        self.assertEqual(failure_reason(FakeProcess(5, stderr=after)), HALT_REQUEST_FAILED)
+
+    def test_a_crash_after_a_stop_request_reads_as_the_crash(self):
+        # The signal handler's line says what the collector meant to do next; the traceback
+        # after it says what actually ended the chunk, which is the more useful of the two.
+        crashed = (
+            "[ingest] stop requested: finishing the current page\n"
+            "{}\n  File \"x.py\", line 1\nsqlite3.OperationalError: disk I/O error\n"
+        ).format(TRACEBACK_MARKER)
+        self.assertEqual(
+            failure_reason(FakeProcess(1, stderr=crashed)),
+            "collector crashed: unhandled sqlite3.OperationalError",
+        )
+
+    def test_output_the_driver_never_asked_for_is_ignored_rather_than_fatal(self):
+        # run_command captures text, so bytes reach here only from a caller that did not.
+        self.assertEqual(failure_reason(FakeProcess(5, stderr=b"[ingest] bytes")), "")
+
+    def test_the_chunks_stdout_is_never_read(self):
+        noisy = "SYNTHVIN00000000001 TESTPLATE1 22005 N EXAMPLE AVE"
+        self.assertEqual(failure_reason(FakeProcess(5, stdout=noisy)), "")
+
+
+class TransientReasonTests(unittest.TestCase):
+    """The reason reaches the transient-failure line, and only that line."""
+
+    def setUp(self):
+        self.options = Options(db="ignored.sqlite")
+        self.prefix = "transient failure 1 (exit 5), sleeping 60s"
+
+    def test_the_reason_is_appended_after_the_unchanged_prefix(self):
+        # Operators and a live monitor match this line by its opening text - the regex
+        # "transient failure ([3-9]|1[0-9])" - so the count and the exit code stay first.
+        decision = decide(500, state(500), 5, Strikes(), self.options, reason=HALT_ERROR_PAGE)
+        self.assertEqual(decision.message, "{} - {}".format(self.prefix, HALT_ERROR_PAGE))
+        self.assertEqual(decision.sleep_seconds, 60)
+        self.assertEqual(decision.strikes.failures, 1)
+
+    def test_a_chunk_that_gave_no_reason_logs_the_line_as_before(self):
+        decision = decide(500, state(500), 5, Strikes(), self.options)
+        self.assertEqual(decision.message, self.prefix)
+        self.assertEqual(decide(500, state(500), 5, Strikes(), self.options, reason="").message,
+                         self.prefix)
+
+    def test_no_other_path_takes_the_reason(self):
+        # Each of these either already logs a tail of the chunk's output or announces an
+        # outcome of the run rather than of the chunk; none of their messages grows. The last
+        # two are reached by a chunk that exited non-zero, because the run's own status and
+        # the dated boundary are both read before the exit code is.
+        paths = [
+            (state(500), 6, Strikes(), ACTION_FATAL),
+            (state(500), 3, Strikes(), ACTION_CONTINUE),
+            (state(500), 3, Strikes(schema_faults=SCHEMA_FAULT_LIMIT - 1), ACTION_SCHEMA_CHANGED),
+            (state(500), 5, Strikes(failures=MAX_CONSECUTIVE_FAILURES - 1), ACTION_ABANDON),
+            (state(600, status="complete"), 5, Strikes(), ACTION_COMPLETE),
+            (state(600, last_page_dated_rows=0), 5, Strikes(), ACTION_PAUSE),
+        ]
+        for run, code, strikes, action in paths:
+            with_reason = decide(500, run, code, strikes, self.options, reason=HALT_ERROR_PAGE)
+            without = decide(500, run, code, strikes, self.options)
+            self.assertEqual(with_reason.action, action)
+            self.assertEqual(with_reason.message, without.message)
+            self.assertEqual(with_reason.output_tail, without.output_tail)
+        # Nor does a clean chunk, which has no message at all.
+        self.assertIsNone(
+            decide(500, state(900), 0, Strikes(), self.options, reason=HALT_ERROR_PAGE).message
+        )
+
+
 class DatedBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.options = Options(db="ignored.sqlite")
@@ -334,10 +532,25 @@ class LoopTests(unittest.TestCase):
         self.assertIn("awake", progress)
         self.assertIn("wall", progress)
 
+    def test_a_stalled_chunk_logs_why_it_failed_on_the_transient_line(self):
+        # Three exit-5 chunks at one page on 2026-09-25 left nothing in the log but the exit
+        # code, so the stall could not be diagnosed afterwards.
+        runner = FakeRunner([FakeProcess(5, stderr=HALT_ERROR_PAGE + "\n"), FakeProcess(0)])
+        self.drive(runner, [state(500), state(500), state(1000, status="complete")])
+        transient = [line for line in self.logged if line.startswith("transient failure")]
+        self.assertEqual(
+            transient, ["transient failure 1 (exit 5), sleeping 60s - " + HALT_ERROR_PAGE]
+        )
+
+    def test_a_clean_chunk_adds_no_reason_to_the_log(self):
+        runner = FakeRunner([FakeProcess(0, stderr="[ingest] leftover chatter\n")])
+        self.drive(runner, [state(500), state(1000, status="complete")])
+        self.assertNotIn("leftover chatter", " ".join(self.logged))
+
     def test_no_log_line_can_carry_a_record_field(self):
-        # A chunk's own output is only ever echoed on a fatal or abandoned stop, where it is
-        # the collector's sanitized message. A normal chunk's output is never printed, even
-        # when the process writes rows to stdout.
+        # A chunk's own output reaches the log in two shapes only: a tail on the schema-fault,
+        # fatal and abandoned paths - of stderr, or of stdout when stderr is empty - and one
+        # stderr line as the transient failure's reason, which reads stderr and nothing else.
         noisy = "SYNTHVIN00000000001 TESTPLATE1 22005 N EXAMPLE AVE"
         runner = FakeRunner([FakeProcess(0, stdout=noisy), FakeProcess(0, stdout=noisy)])
         self.drive(runner, [state(500), state(1000), state(1500, status="complete")])
