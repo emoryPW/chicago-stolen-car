@@ -2004,3 +2004,85 @@ No server restart is needed, because nothing under `server/` or `src/` changed.
 
 Next: unchanged from the entry above. Watch the recheck to its exit, then put the deploy and the
 undated-tail decision to the operator.
+
+### Recheck launch 1: 16 dates verified, then a halt after an unreadable date; launch 2 running (2026-09-28, 11:30Z)
+
+**Launch 1** (run `74d38c9e`, 09:08:26–10:57:25Z, deploy `62146b0`) took up 21 of its 85 dates:
+
+- **16 verified**, with 98 new rows over 221 pages. The largest gains were 2025-10-05 (39),
+  2025-08-01 (19), 2025-07-14 (17) and 2025-06-29 (10).
+- **4 unreadable:** 2025-05-10, 2025-06-14, 2025-08-14 and 2025-10-06.
+- **1 left without a status:** 2025-10-17, the date being located when the run halted. It is
+  offered again.
+- 20 dates were concluded in 1 h 49 min, about 11 an hour.
+- Request time rose during the run:
+  - about 11 s at the start (2025-06-28's "295s read" is 21 requests);
+  - about 31 s by the end (2025-09-01's "614s read" is 16 requests).
+
+**The halt.** 2025-10-06 was given up at page 8,482. The next date's first locating read then
+went out at 10:57Z, inside the :56:30–:01:30 band. It got the error page, and so did its
+neighbour read, so the run ended `failed`/`source_fault` with exit 5. This is the defect
+`167a3df` fixes, recurring mid-run as the 09:10Z entry warned it could.
+
+- Both mid-run halts so far came straight after an unreadable date: this one, and `ca7a3ce9`'s
+  at 21:57:27Z on 2026-09-25, after 2025-06-14.
+- The group-read estimate does not budget for giving a page up. That path is the client's
+  bounded retries, a neighbour read, a 60 s wait and a second try. It can run the clock past
+  the window the read was scheduled into, and the next date's locate then starts late.
+- For an unrenderable record, which answers HTTP 500, the give-up path ends only its own date,
+  even inside a band. A neighbour read there leaves the all-500 failure to stand, so the date
+  is `failed`. A second try there becomes `unreadable`. Both are offered again.
+- The run halted on the next locate, and `167a3df`'s wait before every locate covers that.
+
+**Launch 2** (run `09cb1149`) started at 11:01:45Z, after the wrapper had waited out the band
+(260 s).
+
+- Its dry run lists **69 dates**: 773 pages, 1,118 requests, estimated at 16,770 s (4.7 h).
+- Request time is back to about 10 s: 2025-10-17's "192s read" is 15 requests. That fits the
+  source throttling a long-running client (SOURCES.md), which a fresh process escapes.
+
+**The unreadable dates, read again:**
+
+| Date | `ca7a3ce9` (09-25) | launch 1 (09:xxZ) | launch 2 (11:xxZ) | Pages of the date |
+| --- | ---: | ---: | ---: | --- |
+| 2025-05-10 | page 6,836 | 6,838 | 6,832 | 13 pages |
+| 2025-06-14 | 7,208 | 7,207 | 7,199 | about 7,198–7,212 (2025-06-15 begins on 7,212) |
+| 2025-08-14 | not offered | 7,917 | **verified**, 7,917–7,927 | 7,917 is shared with 2025-08-13 |
+| 2025-10-06 | not offered | 8,482 | 8,477 | about 8,476–8,484 (2025-10-05 ends on 8,476) |
+
+- **2025-08-14 is verified.** Launch 2 read all 11 pages, 187 served, 187 distinct, 0 new.
+  - Launch 1 had failed on page 7,917. That is the date's first page, which it shares with the
+    tail of 2025-08-13. The blank pass skipped page 7,910 just after 2025-08-13.
+  - The range did not shift between the two launches. Launch 2's read ended on 7,927, the page
+    launch 1 found 2025-08-15 beginning on.
+- **Within each date, the failing page moves between reads**, by up to eight pages.
+- **Not obviously the list shifting.** SOURCES.md (2026-09-24) says a failing page moves
+  because the list shifts as tows are added and released.
+  - 2025-08-14's pages come later in the list than 2025-05-10 and 2025-06-14, and launch 2
+    found them where launch 1 had left them.
+  - A shift that carried those two dates' failures six and eight pages back would therefore
+    have to have come before launch 1 read the 2025-08 dates.
+- **An explanation that fits.** Each of these dates holds one record the source cannot render.
+  Its place among that date's own rows changes from rebuild to rebuild, so whichever of the
+  date's pages holds it fails.
+  - A date that only shares a boundary page with such a date fails only when the record lands
+    on that shared page. That would explain 2025-08-14.
+  - This is not proven. Either way, an `unreadable` date is worth offering again, which
+    `--auto` already does.
+
+Restart and stop commands are unchanged from the 09:10Z entry, except that each launch has its
+own recheck python. Launch 2's is PID 33126. `pgrep -P 90670` names the current one; TERM it by
+that PID, after the wrapper.
+
+Next:
+
+1. Watch launch 2, and any further launches, to the wrapper's last `=== recheck exit` line.
+2. Then:
+   - confirm `/api/meta` lists no recheck run;
+   - count verified, unreadable and unverified dates over runs `74d38c9e`, `09cb1149` and any
+     later ones;
+   - re-run the dry run.
+3. Put these to the operator:
+   - mains power;
+   - deploying `167a3df` (only while nothing collects);
+   - the undated tail.
