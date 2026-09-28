@@ -12,8 +12,10 @@ This module re-reads whole date groups inside one such period:
 * **Which dates.** ``candidate_dates`` derives them from the coverage run's own timestamps: a
   date whose read span contains a rebuild instant is a candidate. It is a pure function of
   that run and the events table, so the derivation is tested without a network.
-* **When to read.** The band constants below only schedule a read. The guard that makes the
-  result trustworthy is the verification, so a rebuild that drifts costs time, never rows.
+* **When to read.** The band constants below schedule every request this tool makes - the
+  locating search as much as the group read, because a request inside a band can be answered
+  with the source's own error page and that fault ends the invocation. The guard that makes
+  the result trustworthy is the verification, so a rebuild that drifts costs time, never rows.
 * **What is claimed.** A group is ``verified`` only when an immediate re-read returns the
   same row identities in the same order *and* no rebuild instant fell inside the read.
   Anything less is recorded as ``unverified``: the rows are kept, because they are genuine
@@ -97,8 +99,11 @@ MAX_GROUP_PAGES = 200
 # client actually saw.
 SEED_REQUEST_SECONDS = 15.0
 REQUEST_SAMPLE = 5
-# Locating reads, a back-step and the page past the end of the group are not in the row count,
-# and an estimate that runs short is an estimate that schedules a read into a rebuild.
+# The step-back search, the page before the group that the verification re-reads and the page
+# past the end of the group are not in the row count, and an estimate that runs short is an
+# estimate that schedules a read into a rebuild. The locating search is not in it either: it
+# runs before the group read's wait, so it is scheduled in a window of its own; see
+# ``locate_estimate``.
 READ_MARGIN_PAGES = 4
 VERIFY_REQUESTS = 2
 ESTIMATE_MARGIN = 1.25
@@ -172,8 +177,9 @@ def seconds_until_clear(now: float, need: float) -> float:
     """How long to wait so that a read of ``need`` seconds starting then meets no rebuild.
 
     Zero when the read already fits in what is left of this clear window. A read as long as
-    the clear window itself never fits anywhere, which is why ``_read_date`` refuses one
-    before anything waits for it.
+    the clear window itself never fits anywhere, which is why ``_read_date`` refuses a group
+    read that long before anything waits for it, and why ``wait_for_clear_window`` gives a
+    locate that long the opening of the next window instead.
     """
     position = (int(now) - BAND_START_SECOND - BAND_SECONDS) % REBUILD_PERIOD_SECONDS
     if position + int(need) < CLEAR_SECONDS:
@@ -205,11 +211,32 @@ def group_continues(read: "ReadPage", date: str) -> bool:
     )
 
 
+def request_estimate(requests: int, durations: Sequence[float]) -> float:
+    """Seconds this client is expected to spend on that many requests, margin included."""
+    sample = list(durations)[-REQUEST_SAMPLE:] or [SEED_REQUEST_SECONDS]
+    return requests * (sum(sample) / len(sample)) * ESTIMATE_MARGIN
+
+
 def read_estimate(held: int, durations: Sequence[float]) -> float:
     """Seconds a date group is expected to take, from what this client has actually seen."""
-    sample = list(durations)[-REQUEST_SAMPLE:] or [SEED_REQUEST_SECONDS]
-    requests = held // cpd.PAGE_SIZE + READ_MARGIN_PAGES + VERIFY_REQUESTS
-    return requests * (sum(sample) / len(sample)) * ESTIMATE_MARGIN
+    return request_estimate(
+        held // cpd.PAGE_SIZE + READ_MARGIN_PAGES + VERIFY_REQUESTS, durations
+    )
+
+
+def locate_estimate(durations: Sequence[float]) -> float:
+    """Seconds a locating search is expected to take, sized at the bound it cannot exceed.
+
+    A locate is scheduled exactly as a group read is, because a probe that lands in a band can
+    be answered with the source's own error page and that fault ends the whole invocation, not
+    just the date. It is sized at the full ``MAX_LOCATE_PROBES`` rather than at the handful of
+    probes a locate really needs, because the bound is the only number a search cannot exceed
+    and an estimate that runs short is an estimate that schedules a request into a rebuild.
+    That costs 16 * 15 * 1.25 = 300 s of the 1500 s clear window at the pessimistic seed, and
+    about 120 s at the six seconds a request the 2026-09-25 probe measured: a fifth of a
+    window occasionally spent waiting, against an invocation that exits on a rebuild page.
+    """
+    return request_estimate(MAX_LOCATE_PROBES, durations)
 
 
 def recheck_signature() -> Dict[str, Any]:
@@ -713,7 +740,7 @@ class _Reader:
 
     # ----- waiting -----------------------------------------------------------------
 
-    def wait_for_clear_window(self, need: float) -> bool:
+    def wait_for_clear_window(self, need: float, what: str = "read") -> bool:
         """Sleeps until a read of ``need`` seconds would meet no rebuild. False if stopped.
 
         Never one long sleep: a stop request has to be seen while the tool is waiting out a
@@ -721,9 +748,14 @@ class _Reader:
 
         This is the one place a stop can end a read, so it is where ``stopped`` is set.
         """
-        # A read as wide as the clear window can never be scheduled. ``_read_date`` refuses
-        # one before it reaches here; clamping keeps a mistake from waiting for ever.
-        need = min(need, CLEAR_SECONDS - 1)
+        # A read as wide as the clear window can never be scheduled. ``_read_date`` refuses a
+        # group read that wide before it reaches here. A locate estimated that wide - a client
+        # slow enough for the probe bound to outrun a whole window - is given the opening of
+        # the next window instead, the most clear time there is, and given it with one stop
+        # check of slack: the window less one second fits in the opening second alone, and a
+        # last sleep that wakes a moment past it would wait out a whole further cycle.
+        slack = STOP_CHECK_SECONDS if what == "locate" else 0.0
+        estimate, need = need, min(need, CLEAR_SECONDS - 1 - slack)
         announced = False
         while True:
             if self.should_stop():
@@ -733,12 +765,32 @@ class _Reader:
             if wait <= 0:
                 return True
             if not announced:
+                # The estimate, not the clamped reservation, and named: an operator reading
+                # these lines cannot otherwise tell a locate's wait from a group read's.
                 self.log(
                     "[recheck] waiting {:.0f}s for a clear window wide enough for a "
-                    "{:.0f}s read".format(wait, need)
+                    "{:.0f}s {}".format(wait, estimate, what)
                 )
                 announced = True
             self.sleep(min(wait, STOP_CHECK_SECONDS))
+
+    def wait_for_locate_window(self) -> bool:
+        """``wait_for_clear_window`` for a locating search, sized by ``locate_estimate``."""
+        return self.wait_for_clear_window(locate_estimate(self.durations), "locate")
+
+    def stopped_waiting(self, date: str, attempts: int) -> Optional[Dict[str, Any]]:
+        """What a stop during one of a date's waits leaves behind.
+
+        A date already tried keeps that attempt's record, so it comes back from ``read_date``
+        looking like any other outcome. A date not yet read leaves none, because nothing was
+        concluded about it, and an entry with no status would be a date the run has on record
+        and says nothing about. Every wait a date makes - before its locating search, before
+        a group read, before locating again - answers a stop this one way.
+        """
+        if attempts:
+            return self.record(date, attempts=attempts)
+        self.results.pop(date, None)
+        return None
 
     # ----- reading one group -------------------------------------------------------
 
@@ -844,6 +896,11 @@ class _Reader:
         # before the first read - removes this entry again rather than leaving a date in the
         # record with nothing said about it.
         self.record(date, attempts=0, held_before=before)
+        # The locating search reads the source too, so it is scheduled between two rebuilds
+        # like the group read that follows it: a probe made inside a band can come back as the
+        # source's error page, which is a fault this tool deliberately does not catch.
+        if not self.wait_for_locate_window():
+            return self.stopped_waiting(date, 0)
         located = self.locate(date)
         if located is None:
             self.log("[recheck] {} could not be located within the probe bound".format(date))
@@ -862,12 +919,7 @@ class _Reader:
         relocated = False
         while attempts < self.max_attempts:
             if not self.wait_for_clear_window(estimate):
-                # Stopped while waiting. A date already tried keeps that attempt's record; a
-                # date not yet read leaves none, because nothing was concluded about it.
-                if attempts:
-                    return self.record(date, attempts=attempts)
-                self.results.pop(date, None)
-                return None
+                return self.stopped_waiting(date, attempts)
             # The window the verification checks for a rebuild opens here, with the first
             # request of the read: ``group_start`` settles where the group begins, and a
             # listing that moved before that decision is a listing that moved mid-read.
@@ -883,6 +935,11 @@ class _Reader:
                     )
                     return self.record(date, status=STATUS_UNLOCATED, attempts=attempts)
                 relocated = True
+                # Scheduled like the first locating search, and for the same reason: this one
+                # begins wherever the group read that failed to start left the clock, which is
+                # often close to a band.
+                if not self.wait_for_locate_window():
+                    return self.stopped_waiting(date, attempts)
                 located = self.locate(date)
                 if located is None:
                     self.log(

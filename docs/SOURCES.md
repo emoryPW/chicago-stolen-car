@@ -760,17 +760,35 @@ order. A read is estimated at `(held rows // 20 + 4 + 2) × the mean of the last
 durations × 1.25`, seeded at 15 s, and scheduled into a clear window wide enough for it; a date
 whose estimate exceeds the 25 minutes between two rebuilds is skipped rather than torn.
 
-**Verification is the real guard.** The band only schedules the read. Immediately after a group
-is read, its first page and the first page lying wholly inside the date are re-read: the row
-identities must come back in the same order, and no rebuild instant may have fallen between the
-read's first request and that last response. The group also has to still begin where the read
-began, which is confirmed inside that same window — a release ahead of the date between the
-step-back search and the read would leave some of the date's rows on a page nothing reads, and
-every page that *was* read would agree with every re-read of it. Repeats inside one read do not
-fail it: the source lists some records more than once, identically in all thirteen columns. A
-failed verification waits for the next clear window and reads the group again — up to three
-reads in all by default, the first included. So if the rebuild ever drifts, the tool waits in
-the wrong place and re-reads; it never claims a date it did not read cleanly.
+**The locating search is scheduled the same way**, and it has to be: a request made inside a
+band can be answered with the source's own "No Results Found" page, and so can the neighbour
+read that tells one broken page from a source serving nothing, so an unscheduled probe can end
+the whole invocation at exit 5 instead of costing its own date. Run 3dd90591 did exactly that on
+2026-09-27T07:57:37Z — it started inside the :57 band, began locating its first date at once,
+and exited 5 with zero pages read; a group read scheduled to end shortly before a band leaves
+the next date's locate in the same place. The locate window is `16 × the mean of the last five
+request durations × 1.25`: the full probe bound, 300 s at the 15 s seed and about 120 s at the
+six seconds a request the live probe measured. A locate takes a handful of probes in practice,
+but the bound is the only number a search cannot exceed, and a locate that overruns its window
+meets no verification — it risks the error page, and that ends the invocation. A client slow
+enough for the bound to outrun a whole window waits for the opening of the next one, which is
+the most clear time there is to give it. A stop is answered in these waits as in any other: a
+date stopped before its first group read — in the wait before its locating search, before that
+read, or before locating again — was never attempted and leaves no record, though any page its
+probes read stays stored; one stopped after a read keeps that attempt's record.
+
+**Verification is the real guard.** The band schedules the requests and says nothing about what
+they returned. Immediately after a group is read, its first page and the first page lying wholly
+inside the date are re-read: the row identities must come back in the same order, and no rebuild
+instant may have fallen between the read's first request and that last response. The group also
+has to still begin where the read began, which is confirmed inside that same window — a release
+ahead of the date between the step-back search and the read would leave some of the date's rows
+on a page nothing reads, and every page that *was* read would agree with every re-read of it.
+Repeats inside one read do not fail it: the source lists some records more than once,
+identically in all thirteen columns. A failed verification waits for the next clear window and
+reads the group again — up to three reads in all by default, the first included. So if the
+rebuild ever drifts, the tool waits in the wrong place and re-reads; it never claims a date it
+did not read cleanly.
 
 **Statuses**, recorded per date in the run's private cursor with page and row counts only:
 

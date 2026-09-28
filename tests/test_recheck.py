@@ -42,6 +42,7 @@ from ingestion.http_client import AccessDenied, RequestFailed, Response
 from ingestion.locks import source_lock
 from ingestion.normalize import ParseError, public_id
 from ingestion.recheck import (
+    BAND_SECONDS,
     BAND_START_SECOND,
     MAX_READ_SECONDS,
     REBUILD_PERIOD_SECONDS,
@@ -57,6 +58,7 @@ from ingestion.recheck import (
     coverage_run,
     epoch_seconds,
     in_band,
+    locate_estimate,
     read_estimate,
     recheck,
     recheck_signature,
@@ -82,6 +84,11 @@ PRIVATE_STRINGS = (
 )
 
 HEADERS = "".join('<th scope="col">{}</th>'.format(header) for header in EXPECTED_HEADERS)
+
+# What the source answers a request it will not serve: the Results chrome, no table at all and
+# its own error text. ``cpd.parse_results`` raises that as a transient fault, which is the
+# failure a request made during a rebuild can meet and which ends a whole invocation.
+ERROR_PAGE = "<html><body><h2>Results</h2><div>Error: No Results Found</div></body></html>"
 
 CELL_CLASSES = {
     "record_type": "recordtype",
@@ -202,6 +209,15 @@ def flaky(*statuses):
     )
 
 
+def window_position(instant):
+    """Seconds into the clear window an instant falls at, 0 at :01:30 and 1500 at :26:30.
+
+    Where a request was made reads better as a position in the window than as an epoch
+    second, and 0 says "as the window opened", which is where a waited-out request lands.
+    """
+    return (int(instant) - BAND_START_SECOND - BAND_SECONDS) % REBUILD_PERIOD_SECONDS
+
+
 class WallClock:
     """The wall clock the rebuild bands are read from. It moves only when something waits.
 
@@ -225,7 +241,7 @@ class WallClock:
 
     def window_position(self):
         """Seconds into the current clear window, 0 at :01:30 and 1500 at the next rebuild."""
-        return (int(self.value) - BAND_START_SECOND - 300) % REBUILD_PERIOD_SECONDS
+        return window_position(self.value)
 
 
 class IsoClock:
@@ -246,7 +262,9 @@ class FakeSource:
 
     Sorted by tow date with no tie-breaker and no date filter, exactly like the live source.
     At each rebuild instant it reverses the rows inside every tow date, which is the reshuffle
-    the 2026-09-25 probe measured; between instants the order holds.
+    the 2026-09-25 probe measured; between instants the order holds. With ``errors_in_band``
+    it also answers a request made inside a band the way the live source answered the run of
+    2026-09-27: with its own error page, whatever the page asked for.
     """
 
     def __init__(self, rows, clock=None, seconds_per_request=1.0, rebuilds=False):
@@ -260,6 +278,12 @@ class FakeSource:
         # live source does that this tool exists to survive.
         self.on_request = None
         self.requested = []
+        # The instant of each request, taken before the request's own time passes. Asking for
+        # no page inside a band is a property of a whole run rather than of any one call, so
+        # it is read off this list; ``errors_in_band`` makes breaking it cost what it costs
+        # live, and the two together are the fault of 2026-09-27 and its fix.
+        self.instants = []
+        self.errors_in_band = False
         # Page number -> outcomes to raise instead of answering; the last one repeats.
         self.faults = {}
         # Pages served with a renamed column, which is what a changed source layout looks
@@ -296,8 +320,12 @@ class FakeSource:
     def get(self, url):
         page = int(parse_qs(urlparse(url).query)["page"][0])
         self.requested.append(page)
-        if self.clock is not None:
+        instant = None if self.clock is None else self.clock.now()
+        if instant is not None:
+            self.instants.append(instant)
             self.clock.tick(self.seconds_per_request)
+        if self.errors_in_band and instant is not None and in_band(instant):
+            return Response(200, ERROR_PAGE, url)
         if self.rebuild_every_request:
             self.rebuild()
         elif self.rebuilds and self.clock is not None:
@@ -379,6 +407,24 @@ class RecheckTestCase(unittest.TestCase):
 
     def logs(self):
         return " | ".join(self.logged)
+
+    def assertNoRequestInsideABand(self, source):
+        """No page was asked for while the source was rebuilding its listing.
+
+        Every request is scheduled, not only the group read: a probe that lands in a band can
+        be answered with the source's error page, and no date catches that fault. The whole of
+        each request has to fall in a clear window, not only the instant it was made at, which
+        is the guarantee ``wait_for_clear_window`` actually gives.
+        """
+        self.assertTrue(source.instants, "the source was never asked for a page")
+        self.assertEqual(
+            [
+                instant for instant in source.instants
+                if band_in_span(instant, instant + source.seconds_per_request - 1)
+            ],
+            [],
+            "a page was asked for inside a rebuild band",
+        )
 
 
 class BandArithmeticTests(unittest.TestCase):
@@ -764,6 +810,89 @@ class GroupStartTests(RecheckTestCase):
         self.assertIn("keeps beginning before every page read for it", self.logs())
         self.assertEqual(summary["status"], "partial")
 
+    def test_the_second_search_is_scheduled_like_the_first_and_sees_a_stop(self):
+        # Locating again is a read of the source like any other, so it waits for a window
+        # wide enough for it - and a stop in that wait ends the invocation. Four checks: the
+        # date loop's own, the wait before the first search, the wait before the group read,
+        # and the wait before the second search.
+        checks = {"count": 0}
+
+        def should_stop():
+            checks["count"] += 1
+            return checks["count"] > 3
+
+        rows = self.rows()
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.on_request = ShiftingListing(lambda requests: requests == 3, 24)
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        # Nothing was read of the group, so the date leaves no record at all.
+        self.assertNotIn("2023-01-02", summary["dates"])
+        # Two locating probes and the five reads of the step-back search, and then nothing.
+        self.assertEqual(len(source.requested), 2 + 5)
+
+    def test_the_second_search_waits_for_a_window_wide_enough_for_the_probe_bound(self):
+        # The second search begins wherever the step-back search that failed left the clock,
+        # here 1000 s into the window at a minute a request. Sixty leading rows released at
+        # the start of the read move the group fifteen pages back, so the search takes ten
+        # probes - longer than the 394 s the group read was estimated at - and a wait sized at
+        # anything short of the probe bound starts it there and walks its tenth probe into the
+        # band, where the error page ends the invocation. The trailing date is long so that
+        # the page the read was located on still has rows once the group has moved.
+        rows = listing(("2023-01-01", 200), ("2023-01-02", 4), ("2023-01-03", 100))
+        self.hold(rows)
+        self.clock.tick(580)
+        source = FakeSource(rows, self.clock, seconds_per_request=60.0)
+        source.errors_in_band = True
+        source.on_request = ShiftingListing(lambda requests: requests == 3, 60)
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 36)
+        # Two locating probes and five step-back reads end at 1000 s; the second search then
+        # opens with the next window rather than there.
+        self.assertEqual(window_position(source.instants[6]), 940)
+        self.assertEqual(window_position(source.instants[7]), 0)
+        self.assertNoRequestInsideABand(source)
+
+    def test_a_stop_before_the_second_search_keeps_the_attempt_already_made(self):
+        # Attempt 1 is read whole and fails its verification, attempt 2's step-back search
+        # finds the group gone, and the stop comes in the wait before the second search. The
+        # date was tried and its rows are committed, so it keeps attempt 1's record rather
+        # than vanishing from the cursor. Five checks: the date loop's own, the wait before
+        # the first search, the waits before both attempts, and this one.
+        rows = listing(("2023-01-01", 200), ("2023-01-02", 4), ("2023-01-03", 40))
+        self.hold(rows)
+        release = ShiftingListing(lambda requests: requests == 9, 24)
+
+        def on_request(source, page):
+            # Request 8 is attempt 1's re-read of page 51, the date's only page, and it comes
+            # back reversed; request 9 opens attempt 2 after 24 leading rows have gone.
+            if release.requests == 7:
+                source.rows[200:204] = source.rows[200:204][::-1]
+            release(source, page)
+
+        checks = {"count": 0}
+
+        def should_stop():
+            checks["count"] += 1
+            return checks["count"] > 4
+
+        source = FakeSource(rows, self.clock)
+        source.on_request = on_request
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["attempts"], 1)
+        self.assertEqual(entry["status"], STATUS_UNVERIFIED)
+        self.assertEqual(entry["first_page"], 51)
+        # Two locating probes, attempt 1's six requests and attempt 2's five step-back reads,
+        # and then nothing.
+        self.assertEqual(len(source.requested), 2 + 6 + 5)
+
     def test_a_group_the_second_search_cannot_bracket_either_is_reported_unlocated(self):
         # Released on every request, the group outruns the locating probes as well.
         source, summary, entry = self.read(lambda requests: requests >= 3)
@@ -851,9 +980,178 @@ class CompletenessTests(RecheckTestCase):
         # Only the last five measurements count, so the 15 s seed washes out.
         self.assertEqual(read_estimate(0, [15.0, 2.0, 2.0, 2.0, 2.0, 2.0]), 6 * 2.0 * 1.25)
 
+    def test_the_locate_window_is_the_whole_probe_bound(self):
+        # A locate really takes a handful of probes, but the bound is the only number one
+        # cannot exceed, and a locate that runs past its window can meet the rebuild page,
+        # which no verification follows. At the pessimistic seed that reserves 300 s - a fifth of
+        # the clear window - and at a measured pace it reserves proportionally less.
+        probes = recheck_module.MAX_LOCATE_PROBES
+        self.assertEqual(locate_estimate([10.0]), probes * 10.0 * 1.25)
+        self.assertEqual(locate_estimate([recheck_module.SEED_REQUEST_SECONDS]), 300.0)
+        self.assertLess(locate_estimate([recheck_module.SEED_REQUEST_SECONDS]), MAX_READ_SECONDS)
+        # Measured durations size it exactly as they size a read.
+        self.assertEqual(locate_estimate([15.0, 6.0, 6.0, 6.0, 6.0, 6.0]), probes * 6.0 * 1.25)
+
 
 class BandWaitTests(RecheckTestCase):
-    """Reads are scheduled between rebuilds, and the wait is interruptible."""
+    """Every request is scheduled between rebuilds, and the wait is interruptible."""
+
+    def test_an_invocation_that_starts_inside_a_band_reads_nothing_until_it_passes(self):
+        # Run 3dd90591, 2026-09-27T07:57:37Z: an invocation launched inside the :57 band
+        # began locating its first date straight away, was answered with the source's error
+        # page on its very first request, and exited 5 having read no page at all.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        self.clock = WallClock(float(BAND_START_SECOND + 60))  # :27:30, mid-band
+        source = FakeSource(rows, self.clock)
+        source.errors_in_band = True
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        # The first request was made as the window opened, not before it.
+        self.assertEqual(window_position(source.instants[0]), 0)
+        self.assertNoRequestInsideABand(source)
+        # And the line an operator reads says which kind of wait this was, and how long the
+        # search it was waiting for was estimated at rather than what the clamp allowed.
+        self.assertIn("wide enough for a 300s locate", self.logs())
+
+    def test_the_next_dates_locate_waits_out_the_band_the_last_read_ended_against(self):
+        # The same fault mid-run: a group read is scheduled to fit in the window and ends a
+        # minute before the band, and the next date's locating search would begin in it.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        self.clock.tick(960)
+        source = FakeSource(rows, self.clock, seconds_per_request=60.0)
+        source.errors_in_band = True
+        dates = ["2023-01-02", "2023-01-03"]
+        summary = self.run_recheck(source, dates)
+        self.assertEqual(
+            [summary["dates"][date]["status"] for date in dates],
+            [STATUS_VERIFIED, STATUS_VERIFIED],
+        )
+        # Eight requests a minute apart: the last of them is made two minutes before the
+        # band and answered a minute before it, and the next date's first probe waits the
+        # band out instead of opening into it.
+        positions = [window_position(instant) for instant in source.instants]
+        self.assertEqual(positions[7], 1380)
+        self.assertEqual(positions[8], 0)
+        self.assertNoRequestInsideABand(source)
+
+    def test_no_request_of_a_multi_date_run_is_ever_made_inside_a_band(self):
+        # Four dates at a minute a request run through several rebuilds, so every one of them
+        # has to be waited out: at this pace the probe bound alone reserves 1200 s, and a
+        # date's locate is only ever scheduled early in a window. The first read is placed to
+        # end a minute short of a band, which is where an unscheduled locate walks in.
+        rows = listing(*[("2023-01-{:02d}".format(day), 4) for day in range(1, 7)])
+        self.hold(rows)
+        self.clock.tick(960)
+        started = self.clock.now()
+        source = FakeSource(rows, self.clock, seconds_per_request=60.0)
+        source.errors_in_band = True
+        dates = ["2023-01-02", "2023-01-03", "2023-01-04", "2023-01-05"]
+        summary = self.run_recheck(source, dates)
+        self.assertEqual(
+            [summary["dates"][date]["status"] for date in dates], [STATUS_VERIFIED] * 4
+        )
+        # And it really did run through rebuilds rather than fitting between two of them.
+        self.assertTrue(band_in_span(started, self.clock.now()))
+        self.assertNoRequestInsideABand(source)
+
+    def test_a_locate_of_many_probes_is_given_the_window_its_bound_needs(self):
+        # The database is missing the first 24 rows of the leading date, so the hint lands six
+        # pages short and the search takes seven probes. From 1200 s into the window at a
+        # minute a request, a wait sized for one probe or four would start it at once and its
+        # sixth probe would open at 1500 s, in the band; the probe bound waits instead.
+        rows = listing(("2023-01-01", 200), ("2023-01-02", 4), ("2023-01-03", 40))
+        self.hold(rows[24:])
+        self.clock.tick(1200)
+        source = FakeSource(rows, self.clock, seconds_per_request=60.0)
+        source.errors_in_band = True
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertEqual(source.requested[:7], [45, 89, 77, 65, 53, 51, 50])
+        self.assertEqual(window_position(source.instants[0]), 0)
+        self.assertNoRequestInsideABand(source)
+
+    def test_a_client_too_slow_for_the_probe_bound_to_fit_locates_as_the_next_window_opens(self):
+        # At 80 s a request the probe bound is 1600 s, wider than the whole clear window, so
+        # no position satisfies it and only the clamp in ``wait_for_clear_window`` lets the
+        # second date's search begin at all - as the next window opens. The stop bounds the
+        # test, not the tool: a wait that never ends fails here as an interrupted run instead
+        # of hanging the suite.
+        self.assertGreater(locate_estimate([80.0]), MAX_READ_SECONDS)
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock, seconds_per_request=80.0)
+        source.errors_in_band = True
+        checks = {"count": 0}
+
+        def should_stop():
+            checks["count"] += 1
+            return checks["count"] > 1000
+
+        dates = ["2023-01-02", "2023-01-03"]
+        summary = self.run_recheck(source, dates, should_stop=should_stop)
+        self.assertNotEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        self.assertEqual(
+            [summary["dates"][date]["status"] for date in dates], [STATUS_VERIFIED] * 2
+        )
+        # The first date's eight requests end at 640 s; the second date's first probe waits
+        # for the opening of the next window.
+        self.assertEqual(window_position(source.instants[8]), 0)
+        self.assertNoRequestInsideABand(source)
+
+    def test_a_clamped_locate_that_wakes_a_moment_late_still_opens_with_the_window(self):
+        # The clamp is the clear window less a second, which on its own fits in the opening
+        # second alone: a last sleep that wakes 2 ms past it would miss the window and wait
+        # out a whole further cycle. The slack in the clamp is what keeps two dates at 80 s a
+        # request inside two periods rather than four. The stop bounds the test as it does in
+        # the case above: a clamp that lets no position through at all fails here rather than
+        # waiting out the suite.
+        rows = listing(*[("2023-01-{:02d}".format(day), 4) for day in range(1, 5)])
+        self.hold(rows)
+        self.clock = WallClock(float(BAND_START_SECOND + BAND_SECONDS) + 0.77)
+        started = self.clock.now()
+        source = FakeSource(rows, self.clock, seconds_per_request=80.0)
+        source.errors_in_band = True
+        checks = {"count": 0}
+
+        def should_stop():
+            checks["count"] += 1
+            return checks["count"] > 1000
+
+        dates = ["2023-01-02", "2023-01-03"]
+        summary = self.run_recheck(
+            source,
+            dates,
+            should_stop=should_stop,
+            sleep=lambda seconds: self.clock.sleep(seconds + 0.002),
+        )
+        self.assertNotEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        self.assertEqual(
+            [summary["dates"][date]["status"] for date in dates], [STATUS_VERIFIED] * 2
+        )
+        self.assertLess(self.clock.now() - started, 2 * REBUILD_PERIOD_SECONDS)
+        self.assertNoRequestInsideABand(source)
+
+    def test_a_stop_before_a_dates_first_locate_leaves_it_unattempted(self):
+        # The wait before a locating search answers a stop exactly as the wait before a group
+        # read does: the date was not attempted, so it leaves nothing on record.
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        self.hold(rows)
+        self.clock = WallClock(float(BAND_START_SECOND + 60))
+        checks = {"count": 0}
+
+        def should_stop():
+            # The first check is the one the date loop makes before the date is read at all.
+            checks["count"] += 1
+            return checks["count"] > 2
+
+        source = FakeSource(rows, self.clock)
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        self.assertNotIn("2023-01-02", summary["dates"])
+        self.assertEqual(source.requested, [], "the date's first probe was made anyway")
 
     def test_a_read_that_would_meet_a_rebuild_waits_for_the_next_window(self):
         rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
@@ -876,20 +1174,29 @@ class BandWaitTests(RecheckTestCase):
         self.assertEqual(self.clock.slept, [])
 
     def test_a_stop_during_the_wait_ends_the_invocation_without_a_half_read_date(self):
+        # The stop lands in the wait before the first group read, after the locating search
+        # has already read the source: the date was located but never read, so it still
+        # leaves nothing on record. Six minutes are left at a minute a request, which is room
+        # for the locate's 300 s window but not, after its two probes, for the 450 s read.
         rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
         self.hold(rows)
-        self.clock.tick(1500 - 60)
+        self.clock.tick(1500 - 360)
         stop = {"waits": 0}
 
         def should_stop():
+            # The date loop's check, the wait before the locating search and the first check
+            # of the wait before the read; the fourth comes once that wait has slept.
             stop["waits"] += 1
             return stop["waits"] > 3
 
-        source = FakeSource(rows, self.clock, seconds_per_request=30.0)
+        source = FakeSource(rows, self.clock, seconds_per_request=60.0)
         summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
         self.assertEqual(summary["status"], "partial")
         self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
         self.assertNotIn("2023-01-02", summary["dates"])
+        # The locating probes were made, so this is the stop after them, not before them.
+        self.assertEqual(source.requested, [2, 1])
+        self.assertTrue(self.clock.slept, "the stop should land in a wait that slept")
 
     def test_a_stop_after_one_attempt_on_the_last_date_still_reads_as_interrupted(self):
         # The stop lands in the wait before the second attempt, on the only date there is, so
@@ -902,9 +1209,11 @@ class BandWaitTests(RecheckTestCase):
         checks = {"count": 0}
 
         def should_stop():
-            # The first check is the one the date loop makes before the date is read at all.
+            # The first check is the one the date loop makes before the date is read at all,
+            # the second the wait before its locating search and the third the wait before
+            # the first attempt; the fourth is the one this test is about.
             checks["count"] += 1
-            return checks["count"] > 2
+            return checks["count"] > 3
 
         summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
         self.assertEqual(summary["status"], "partial")
