@@ -1923,3 +1923,84 @@ Next:
 3. Put the undated-tail decision (`--continue-undated`) to the operator. It is about 15,700 pages
    if the listing's 558,198-row count holds (that count has read differently before). That is
    about 70 awake hours at 224/h, or about 7.7 wall days at a 38% duty cycle, on mains power.
+
+### Fix: the recheck's locating reads are scheduled between rebuilds (2026-09-28, `167a3df`, not deployed)
+
+This fixes the defect behind run `3dd90591`'s halt, described in the entry above. It is committed
+and pushed on `feat/d1-recheck`, but it is **not deployed**. The running recheck (PID 90689) and
+its relaunch wrapper still run `62146b0` from the main checkout, so relaunches depend on the
+wrapper's band wait until then.
+
+- **`ingestion/recheck.py`.** `_read_date` calls `wait_for_locate_window()` before a date's first
+  `locate()` and before the re-locate in its attempts loop.
+- **Window size.** `locate_estimate` gives `MAX_LOCATE_PROBES (16) × the mean of the last five
+  request durations × 1.25`. That is 300 s at the 15 s seed, 120 s at 6 s a request, and about
+  224 s at the ~11.2 s a request today's run implies. For reference, 2025-06-28's
+  "295s read" is 21 requests.
+- **Too-slow client.** A client too slow for the bound to fit in a clear window (mean above
+  about 74 s) waits for the opening of the next window. The clamp leaves it one stop check of
+  slack, so a late wake does not cost a whole further cycle.
+- **Stops.** The stop rule now lives in one helper, `stopped_waiting`. A date stopped before its
+  first group read leaves no record; pages its probes read stay stored. A date stopped after an
+  attempt keeps that attempt's record.
+- **Log line.** The wait line now names what it waits for, `... for a 300s locate` or
+  `... for a 146s read`, and prints the unclamped estimate.
+- **Unchanged:** happy-path requests, verification, statuses, exit codes, the CLI and the dry
+  run's output. `TransientSourceFault` is still not caught per date.
+
+Tests (`tests/test_recheck.py`, synthetic fixtures):
+
+- The fake source records each request's instant and can answer any request made inside a band
+  with the error page. The new assertion `assertNoRequestInsideABand` checks each request's
+  whole span.
+- Eleven new tests cover these cases:
+  - an invocation that starts mid-band;
+  - the next date's locate after a read that ends near a band;
+  - a multi-date run with no request in a band;
+  - a seven-probe locate given its full window;
+  - a ten-probe re-locate;
+  - a client too slow for the bound;
+  - a clamped locate that wakes 2 ms late;
+  - stops before the first locate, before a re-locate with no attempt, and before a re-locate
+    after an attempt;
+  - the window formula.
+- One existing stop test was re-aimed so it still stops in the group-read wait after the locate.
+  Otherwise it would silently have become a duplicate.
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`: **536 tests OK** (525 before).
+
+Review:
+
+- An 8-agent workflow ran: one implementer, reviewers through three lenses (control flow, tests
+  and mutation, operations and doc truth), a skeptic per lens, and one fixer.
+- The skeptics confirmed 12 findings, all applied:
+  - three test gaps that let mutants survive;
+  - an existing test that the change had silently re-aimed;
+  - a clamp that had become load-bearing but was untested;
+  - a clamp that could miss its opening second;
+  - log lines that could not tell a locate from a read;
+  - five doc sentences that were overstated or wrong.
+- One finding was refuted as pre-existing: a `KeyboardInterrupt` during a locate leaves a
+  status-less entry. That entry is harmless, because only `verified` removes a date from later
+  runs.
+- Afterwards, four mutants were run independently of the workflow:
+  - no first-locate wait;
+  - no re-locate wait;
+  - a one-request window;
+  - no slack.
+  Each fails the suite.
+- Models: the implementer and fixer were requested as, and ran on, `claude-opus-5` at high
+  effort (their transcripts record it). The reviewers, skeptics and this session ran on
+  `claude-opus-5-5`.
+
+Deploy (needs operator approval, and only while no recheck or collector is running):
+
+```
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+git fetch origin && git merge --ff-only origin/feat/d1-recheck && git push origin build/initial-platform
+python3 -B -m unittest discover -s tests -p 'test_*.py' -q
+```
+
+No server restart is needed, because nothing under `server/` or `src/` changed.
+
+Next: unchanged from the entry above. Watch the recheck to its exit, then put the deploy and the
+undated-tail decision to the operator.
