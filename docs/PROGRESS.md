@@ -1837,3 +1837,89 @@ Next:
 2. When it exits, confirm that `/api/meta` lists no recheck run. Count verified, unreadable and
    unverified dates, and re-run the dry run to see what is left.
 3. Put the undated-tail decision (`--continue-undated`) to the operator.
+
+### Dated boundary reached; the chained recheck halted in a rebuild band; relaunched (2026-09-28, 09:10Z)
+
+**The blank ascending traversal reached the dated boundary.** At 07:57:26Z on 2026-09-27 the
+driver logged `DATED BOUNDARY REACHED at page 12205` and stopped. Run `979e18b8` has
+`committed_page` 12,205, frontier 2026-09-27, `last_page_rows` 20 and `last_page_dated_rows` 0.
+There are 49 skips (allowance 244), `replay_unreadable` 1, and 241,328 rows spanning
+1991-08-29..2026-09-27.
+
+- The boundary came about 80 pages later than the ~12,126 probed on 2026-09-25. The source now
+  dates rows through the 27th, so the pass had newer days to cover.
+- The run row reads `failed`/`source_fault`, heartbeat 07:57:24Z. That is chunk 46's own ending:
+  its collector met the :57 rebuild band after committing page 12,205. The driver then saw the
+  undated page and stopped rather than retrying. No page was lost. `--continue-undated` resumes
+  this run from page 12,205.
+- Two skips since the 05:30Z entry (47 then):
+  - page 11,933, after 2026-09-08, at 06:38:24Z;
+  - page 12,166, after 2026-09-26, at 07:47:05Z.
+  Neither date is on the TOW pass's (`61e59c40`) stall or skip list, and 2026-09-26 postdates
+  that pass.
+- Rate over the whole dated run from chunk 10 (page 9,671, 4.5 h awake) to chunk 46 (page 12,205,
+  15.8 h awake) was 2,534 pages in 11.3 h awake over 29.5 h wall: **224 pages per awake hour at a
+  38% duty cycle**.
+
+**The chained recheck halted on its first request.** `recheck-after-boundary.sh` did what it
+was written to do. It saw the boundary and started `recheck --auto` at 07:57:37Z, eleven seconds
+after the stop. That start fell inside the same :57 band:
+
+- The first locating read got the source's "No Results Found" error page, and so did its
+  neighbour read. The run (`3dd90591`) ended `failed`/`source_fault` with no pages read, exit 5,
+  at 07:57:40Z.
+- Its dry run had offered **85 dates** (981 pages, 1,406 requests, estimated 21,090 s = 5.9 h).
+  That is 80 dates through 2026-09-07, as at 06:50Z, plus five the pass reached after it:
+  2026-09-13, 09-14, 09-20, 09-21 and 09-22.
+
+**Why a band can halt the recheck.** `wait_for_clear_window` schedules each date's **group read**
+between rebuilds. The **locating reads** before it (`_Reader.locate`, `ingestion/recheck.py`)
+are not scheduled:
+
+- A locating read that lands in a band gets the error page. Its neighbour read gets it too, so
+  `read_page` re-raises `TransientSourceFault`.
+- `read_date` catches only `UnreadablePage` and `RequestFailed`, so the fault ends the whole
+  invocation (exit 5).
+- Rows already read are stored, and a verified date is not offered again. A halt therefore costs
+  one date's locate and a relaunch, not work already done.
+- It can recur mid-run. A group read may be scheduled to end shortly before a band, and the next
+  date's locate then starts right away.
+- The mitigation here is a relaunch wrapper, not a code change. A band-aware locate is proposed
+  below.
+
+**Relaunched at 09:08:25Z.** `data/research/recheck-run.sh` (ignored; wrapper `sh` PID 90670)
+checks that no collector is running. It waits so that each launch lands outside a band and at
+least 120 s before the next one. It logs a dry run, then runs
+`caffeinate -is python3 -u -B -s -m ingestion recheck --auto >> data/research/recheck.log 2>&1`:
+
+- It relaunches **only on exit 5**, at most six launches in all, after waiting out the band.
+- After `request failed after bounded retries` it waits a further 600 s, which is throttling
+  rather than a band.
+- Any other exit ends it: 0 complete, 1 partial or stopped, 3 schema, 4 access, 6 lock.
+- The first launch's recheck is python PID 90689, run `74d38c9e`, started 09:08:26Z, with the
+  same 85 dates.
+
+**Power.** At 09:07Z the battery was at 99%, discharging, with 6:35 remaining, against an
+estimated 5.9 awake hours. That is too close. The recheck needs mains power and an open lid to
+finish in one sitting. A sleep loses nothing, since every page commits, but it stretches the run
+and it can straddle bands.
+
+Restart and stop commands (from `/Users/qaxlaptop567423/Documents/chicago_stolen_car`):
+
+- Relaunch after a stop or reboot: `nohup sh data/research/recheck-run.sh >/dev/null 2>&1 &`
+- Stop it: TERM the wrapper `sh` (90670) first, so it does not relaunch. Then TERM the recheck's
+  python (90689) once. It stores what it has read and exits 1 (`partial`/`interrupted`). By PID,
+  never by pattern.
+- Progress: `grep -c ' verified: pages' data/research/recheck.log`. That count is cumulative
+  over every recheck, and it was 121 before this launch.
+
+Next:
+
+1. Watch the recheck to its `=== recheck exit` line. Then confirm that `/api/meta` lists no
+   recheck run, count verified, unreadable and unverified dates, and re-run the dry run.
+2. Proposed, not started: schedule the locating reads as the group reads are scheduled. That
+   means waiting for a clear window sized for `MAX_LOCATE_PROBES` requests before
+   `locate`, on `feat/d1-recheck` with tests. Deploying it needs operator approval.
+3. Put the undated-tail decision (`--continue-undated`) to the operator. It is about 15,700 pages
+   if the listing's 558,198-row count holds (that count has read differently before). That is
+   about 70 awake hours at 224/h, or about 7.7 wall days at a 38% duty cycle, on mains power.
