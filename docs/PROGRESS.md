@@ -2086,3 +2086,107 @@ Next:
    - mains power;
    - deploying `167a3df` (only while nothing collects);
    - the undated tail.
+
+### Recheck finished: 192 of 209 dates verified, 1,344 rows recovered; two locate defects found (2026-09-29, 00:50Z)
+
+**Launch 2** (run `09cb1149`, 11:01:45–17:42:34Z, deploy `62146b0`) took up all 69 of its dates
+and ended `partial`/`dates_unverified`. The wrapper exits 1 on that and does not relaunch, so
+the recheck is over.
+
+- **52 verified**, 499 new rows, over 633 date pages; 1,280 pages committed.
+- **15 unreadable:** 2025-05-10, 06-14, 10-06, 11-04, 12-04, 12-21; 2026-01-03, 01-22, 02-08,
+  03-18, 04-07, 05-09, 05-31, 06-29, 07-11.
+- **1 failed:** 2025-11-23. **1 unlocated:** 2026-09-06. **0 unverified.**
+- 69 dates in 6 h 41 min, about 10.3 an hour, with no halt.
+- The largest gains were 2026-08-15 (57), 2026-08-14 (45), 2026-07-26 (42), 2026-05-30 (38),
+  2025-11-12 (35) and 2026-07-22 (30). 26 of the 52 verified dates gained nothing.
+- 2026-06-13 verified on its second attempt, after page 10,882 "came back in a different order"
+  on the first, a read across a rebuild.
+- By `first_seen_at`, launch 1 added 108 rows and launch 2 added 602. The two counts differ
+  from the runs' `new` totals (98, 499) because a date's boundary pages also add rows of the
+  neighbouring dates. `cpd-find-my-car` now holds 242,038 rows.
+
+**Over every recheck run** (`ca7a3ce9` and the others before it, `74d38c9e`, `09cb1149`): 209
+dates offered, **192 verified**, 15 unreadable, 1 failed, 1 unlocated, and **1,344 new rows**.
+
+**Checks after the exit:**
+
+- `/api/meta` names no recheck run and contains no `recheck` string.
+  - `lastUpdated` is 17:42:34Z; `dateRange` is 1991-08-29..2026-09-27.
+  - The `cpd` source status reads `failed`. That comes from coverage run `979e18b8`
+    (`failed`/`source_fault`, resumable), not from the recheck.
+- `python3 -B -s -m ingestion recheck --auto --dry-run` lists **17 dates**: the 15 unreadable,
+  2025-11-23 and 2026-09-06. It estimates 190 pages, 275 requests and 4,125 s (1.1 h).
+
+**Where the unreadable pages fell**, set against the pages the blank pass skipped:
+
+| Date | Failing page (launch 2) | Nearest blank-pass skip |
+| --- | ---: | --- |
+| 2025-05-10 | 6,832 | 6,836 |
+| 2025-06-14 | 7,199 | none nearby |
+| 2025-10-06 | 8,477 | 8,478 |
+| 2025-11-04 | 8,759 | 8,761 |
+| 2025-12-04 | 9,060 | 9,066 |
+| 2025-12-21 | 9,236 | 9,236, 9,241, 9,243 |
+| 2026-01-03 | 9,362 | 9,358 (after 2026-01-02) |
+| 2026-01-22 | 9,534 | 9,530 |
+| 2026-02-08 | 9,679 | 9,675 |
+| 2026-03-18 | 10,047 | none nearby |
+| 2026-04-07 | 10,253 | 10,254 |
+| 2026-05-09 | 10,546 | 10,550 |
+| 2026-05-31 | 10,778 | 10,778 |
+| 2026-06-29 | **10,931, not a page of the date** | 10,935 (after 2026-06-18) |
+| 2026-07-11 | 11,178 | 11,177 |
+
+- 12 of the 14 failures within their own dates lie within six pages of a blank-pass skip.
+  2025-06-14 and 2026-03-18 have none nearby.
+- Page 9,358, skipped by the blank pass, read cleanly in launch 2 as 2026-01-02's last page.
+  This fits the 11:30Z entry's reading that the unrenderable record moves within its date.
+
+**Defect 1: a locate probe that lands on another date's unrenderable page makes the date
+`unreadable`.**
+
+- 2026-06-28 was verified on pages 11,023–11,038, so 2026-06-29 begins on page 11,038. Its
+  failing page, 10,931, is about 107 pages earlier.
+- 10,931 is the locate's first guess, `held_before(date) // 20 + 1`. That guess falls short:
+  over launch 2's verified dates it was 73 to 113 pages before the date's first page (median
+  105). So the first probe usually lands on an earlier date's pages. The cause of the
+  shortfall is not yet established.
+- `locate` calls `read_page`, and `read_page`'s give-up path raises `UnreadablePage`.
+  `read_date` then records the whole date as `unreadable`, although no page of it was read.
+- `read_page`'s neighbour read had just rendered page 10,932, which a probe could use instead.
+
+**Defect 2: a probe landing inside a date walks back one page at a time.**
+
+- When a probe's page begins on the date itself, `locate` steps back by
+  `held_between(date, first_date) // 20 + 1`. That is `held_between(date, date) // 20 + 1`,
+  which is 1. This holds even when a probe before the date has already set `low`, so the
+  search could bisect.
+- The pages saved during 2026-09-06's locate (16:46:34–16:48:32Z, by `last_seen_at`) match
+  this. The first probe fell on 2026-08-28/08-29 and the second on 2026-09-05. The next
+  fourteen, about 7.5 s apart, each held only 2026-09-06 rows. The run then logged "could not
+  be located within the probe bound".
+- The date holds 355 rows now (331 before the run), about 18 pages. A probe that lands near
+  its end cannot walk back to its first page within `MAX_LOCATE_PROBES` = 16.
+
+**2025-11-23 failed** at about 12:50Z, after the client's bounded retries. The recheck's line
+names no reason (`62146b0` added one to the driver's line only), so the cause is not recorded.
+It is offered again.
+
+Restart state:
+
+- Nothing collects. Coverage run `979e18b8` rests at committed page 12,205 with frontier
+  2026-09-27; `--continue-undated` resumes it.
+- The server (PID 76148) runs `62146b0` code from the main checkout. `167a3df` is not deployed.
+- The machine is on battery.
+
+Next:
+
+1. Fix both locate defects on `feat/d1-recheck`, and name the reason on the recheck's `failed`
+   line. Do not deploy.
+2. Put these to the operator:
+   - mains power;
+   - deploying `167a3df` and the locate fix, only while nothing collects;
+   - re-running `recheck --auto` for the 17 dates (about 1.1 h);
+   - the undated tail through `--continue-undated`: about 15,700 pages, about 70 awake hours,
+     on mains power.
