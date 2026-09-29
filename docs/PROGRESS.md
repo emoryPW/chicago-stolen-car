@@ -2314,7 +2314,7 @@ Open items:
 - The first locate is sized from the 15 s seed, which is too short for a client much slower
   than the live 7–11 s a request.
 - A group that begins exactly on a page boundary, met on its second page, costs extra probes.
-- The first guess's 73–105-page shortfall is still unexplained.
+- Why the first guess falls 73 to 113 pages short (median 105) is still unexplained.
 
 Deploy (needs operator approval, and only while no recheck or collector is running). It
 fast-forwards the main checkout over both `167a3df` and `88d86f2`:
