@@ -56,6 +56,7 @@ from ingestion.recheck import (
     candidate_dates,
     coverage_first_seen,
     coverage_run,
+    describe_statuses,
     epoch_seconds,
     in_band,
     locate_estimate,
@@ -64,6 +65,7 @@ from ingestion.recheck import (
     recheck_signature,
     resolve_dates,
     seconds_until_clear,
+    unabsorbed_page,
     verified_dates,
 )
 
@@ -755,6 +757,534 @@ class LocateTests(RecheckTestCase):
         self.assertEqual(len(source.requested), 2)
         self.assertEqual(summary["status"], "partial")
 
+    def test_a_probe_inside_a_long_group_steps_back_by_the_whole_group(self):
+        # 2026-09-06, run 09cb1149: the first guess fell short, the next probe landed inside
+        # the date near its end, and the fourteen probes after that each held only that date,
+        # walking back one page apiece until the bound ran out. Thirty pages of one date
+        # here, with the database missing forty of the leading date's rows, so the guess falls
+        # ten pages short of a thirty-page group as the live guess fell short of 2026-09-06.
+        rows = listing(("2023-01-01", 200), ("2023-01-02", 120), ("2023-01-03", 8))
+        source, entry = self.read_one(rows, "2023-01-02", held=rows[40:])
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 51)
+        self.assertEqual(entry["served"], 120)
+        # Eight probes: 41 short of the date, 81 past it, then the bracket closing on 51.
+        # Page 65, where probe four lands, is fourteen pages inside the group; a page at a
+        # time from there never reaches page 51 inside the bound.
+        self.assertEqual(source.requested[:8], [41, 81, 50, 65, 64, 57, 53, 51])
+        self.assertLess(8, recheck_module.MAX_LOCATE_PROBES)
+
+    def test_a_probe_inside_a_later_dates_group_steps_back_by_that_group_too(self):
+        # The same walk, one group further on. Fifty pages of 2023-01-03 with two rows of the
+        # date in front of them, and a hundred held rows the source no longer lists, so the
+        # guess overshoots to page 28 - deep inside the trailing group - and the rows held
+        # between the date and that group come to half a page. A step measured from those
+        # rows alone counts none of the trailing group's own rows ahead of the probe and goes
+        # back one page a probe: 28, 27, 26 and on down until the bound runs out. Counting
+        # that group as well steps past its head, and the bracket does the rest.
+        rows = listing(("2023-01-01", 8), ("2023-01-02", 2), ("2023-01-03", 200))
+        held = list(rows) + [source_row(900 + index, "2023-01-01") for index in range(100)]
+        source, entry = self.read_one(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 3)
+        self.assertEqual(entry["served"], 2)
+        self.assertEqual(source.requested[:6], [28, 27, 13, 6, 3, 2])
+        self.assertLess(6, recheck_module.MAX_LOCATE_PROBES)
+
+    def test_the_whole_group_step_is_measured_from_where_the_search_met_the_group(self):
+        # Seventy-six pages of one date and a single row of the next, with nothing held at
+        # all, so the first guess is page 1 and the search gallops up into the leading group.
+        # Measured from the probe, the step counts every page already walked down that group
+        # a second time - and counts rows this search committed itself, since each probe
+        # commits its page - so it aims below the group's own first page, and the bisections
+        # that follow run the probe bound out on a date that is there to be found.
+        rows = listing(("2023-01-01", 303), ("2023-01-02", 1), ("2023-01-03", 8))
+        source, entry = self.read_one(rows, "2023-01-02", held=[])
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 76)
+        self.assertEqual(source.requested[12:16], [79, 78, 77, 76])
+
+    def test_that_step_is_never_shorter_than_the_stretch_already_walked_twice_over(self):
+        # The same measure where the held count undercounts the group: the database is
+        # missing the group's first twenty-nine rows and holds eleven the source no longer
+        # lists, so the group's held size puts its end inside pages the search has already
+        # read. Without the floor the step lands back among them and the search walks.
+        rows = listing(("2023-01-01", 120), ("2023-01-02", 200), ("2023-01-03", 12))
+        held = list(rows)[29:] + [source_row(900 + index, "2023-01-01") for index in range(11)]
+        source, entry = self.read_one(rows, "2023-01-03", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 81)
+        self.assertEqual(source.requested[:6], [76, 126, 122, 99, 87, 81])
+
+    def test_a_second_probe_on_the_undated_tail_bisects_rather_than_walks(self):
+        # The live shape of the same walk: SOURCES.md records about 15,755 pages of undated
+        # rows after the dated ones. They are stored with no date, so the group they look
+        # like holds nothing at all and the step back is one page however long the tail is.
+        rows = listing(("2023-01-01", 8), ("2023-01-02", 2))
+        held = list(rows) + [source_row(900 + index, "2023-01-01") for index in range(100)]
+        for index in range(200):
+            blank = source_row(500 + index, "2023-01-01")
+            blank["tow_date"] = ""
+            rows.append(blank)
+        source, entry = self.read_one(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 3)
+        self.assertEqual(source.requested[:6], [28, 27, 13, 6, 3, 2])
+
+    def test_a_second_probe_past_the_end_of_the_listing_bisects_too(self):
+        # And a page past the last row holds no date either, which is where a guess bent by
+        # rows the source no longer lists lands. The same bisection answers both.
+        rows = listing(("2023-01-01", 8), ("2023-01-02", 2))
+        held = list(rows) + [source_row(900 + index, "2023-01-01") for index in range(100)]
+        source, entry = self.read_one(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 3)
+        self.assertEqual(source.requested[:6], [28, 27, 13, 6, 3, 2])
+
+    def test_a_group_at_the_head_of_the_listing_is_bisected_rather_than_walked(self):
+        # The same step back, aimed past page 1: the group begins on page 1, the guess lands
+        # inside it, and the whole group's held size steps back to page -5. That is below the
+        # only lower bound there is, so there is nothing to bisect between and the walk this
+        # step exists to stop would come back a page at a time from page 16 down to page 1.
+        rows = listing(("2023-01-02", 80), ("2023-01-03", 8))
+        held = list(rows) + [source_row(900 + index, "2023-01-01") for index in range(64)]
+        source, entry = self.read_one(rows, "2023-01-02", held=held)
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 1)
+        self.assertEqual(source.requested[:6], [17, 16, 8, 4, 2, 1])
+
+
+class UnabsorbedPageTests(unittest.TestCase):
+    """Where a search carries on from, read off the bracket alone. No source, no clock."""
+
+    def test_the_later_of_two_equally_near_pages_wins(self):
+        # ``locate`` asks from page + 1, the page ``read_page`` has just seen render, so a
+        # tie has to go upwards or the search is sent back to a page nothing vouches for.
+        self.assertEqual(unabsorbed_page(10, 5, 15, {10: 1.0}), 11)
+
+    def test_the_search_walks_past_a_run_of_absorbed_pages_to_reach_a_free_one(self):
+        # Pages 2 and 3 both absorbed inside (0, 4): page 1 is the only one left and it is
+        # three steps away, which is as far as the bracket itself.
+        self.assertEqual(unabsorbed_page(4, 0, 4, {2: 1.0, 3: 1.0}), 1)
+
+    def test_a_bracket_with_nothing_unread_between_it_answers_nothing(self):
+        self.assertIsNone(unabsorbed_page(11, 10, 12, {11: 1.0}))
+
+
+class LocatingProbeTests(RecheckTestCase):
+    """A locating probe that lands on a page the source will not render.
+
+    Run 09cb1149 gave 2026-06-29 up as unreadable on page 10,931 - a page of the 2026-06-18
+    area, which is where a first guess that falls a hundred pages short lands, and which no
+    read of 2026-06-29 would ever have touched. The probe said nothing about the date, so one
+    must not decide it; the group read does, unless one search meets more such pages than
+    MAX_UNREADABLE_PROBES. Every fixture here leaves the broken page's neighbour readable,
+    which is what makes it one broken page rather than a source serving nothing.
+    """
+
+    def phantom(self, count, iso):
+        """Rows this database holds that the source no longer lists, to bend the first guess."""
+        return [source_row(900 + index, iso) for index in range(count)]
+
+    def bracketed(self):
+        """A listing whose first guess lands inside the date, with room to probe either way.
+
+        Fifteen pages of the date, ten of a leading one and forty held rows the source no
+        longer lists, so the guess lands on page 21 - well inside the group - and the search
+        has to bracket its way back to page 11, probing 21, 20, 6, 13, 9, 11 and 10.
+        """
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(40, "2023-01-01"))
+        return rows
+
+    def test_a_first_guess_on_another_dates_broken_page_does_not_decide_this_date(self):
+        # The live shape: the guess falls short, because the source holds rows this database
+        # does not, and lands on an earlier date's page the source will not render. Page 9 is
+        # a 2023-01-01 page and no page of 2023-01-02 is ever in question.
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 12), ("2023-01-03", 8))
+        self.hold(rows[8:])
+        source = FakeSource(rows, self.clock)
+        source.faults[9] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 11)
+        self.assertEqual(entry["served"], 12)
+        # Both attempts at page 9 with the neighbour read between them, and then the search
+        # carrying on from that neighbour rather than giving the date up.
+        self.assertEqual(source.requested[:5], [9, 10, 9, 10, 18])
+        self.assertIn(cpd.UNREADABLE_RECHECK_SECONDS, self.clock.slept)
+        # And the search says so, because ``read_page``'s own line says the date is being
+        # given up and a date that then verifies would otherwise carry that line unanswered.
+        self.assertIn(
+            "2023-01-02 locating probe could not read page 9; carrying on from page 10",
+            self.logs(),
+        )
+
+    def test_a_broken_probe_inside_a_known_bracket_is_absorbed_like_any_other(self):
+        # Page 9 fails with low already 6 and high already 13, so there is a bracket to carry
+        # on inside and the neighbour page 10 lies in it.
+        rows = self.bracketed()
+        source = FakeSource(rows, self.clock)
+        source.faults[9] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 11)
+        self.assertEqual(entry["served"], 60)
+        self.assertEqual(source.requested[:9], [21, 20, 6, 13, 9, 10, 9, 10, 11])
+
+    def test_a_broken_probe_alone_between_the_bracket_is_left_to_the_group_read(self):
+        # Page 12 is the only page the search does not know about between low 11 and high 13,
+        # so there is nowhere inside the bracket to carry on from. The search hands page 13 on
+        # and the group read settles it: it steps back to page 12 because it cannot claim the
+        # group begins on page 13 without it, and this time the source serves it.
+        rows = listing(("2023-01-01", 44), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(36, "2023-01-01"))
+        source = FakeSource(rows, self.clock)
+        source.faults[12] = [unreadable(), unreadable(), None]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 12)
+        self.assertEqual(entry["served"], 60)
+        # Seven probes, the last of them the one that could not be read, and then the group
+        # read stepping back from page 13 to page 12 and page 11.
+        self.assertEqual(
+            source.requested[:12], [21, 20, 6, 13, 9, 11, 12, 13, 12, 13, 12, 11]
+        )
+        self.assertIn(
+            "2023-01-02 locating probe could not read page 12; handing page 13 to the group "
+            "read",
+            self.logs(),
+        )
+
+    def test_a_corner_page_the_group_read_cannot_render_either_ends_the_date_unreadable(self):
+        # The same corner with a page that never renders, and holding none of the date. The
+        # search still does not decide the date - it asks for no further page - but the group
+        # read cannot settle where the group begins without page 12, so the date is reported
+        # unreadable through the group read, as any unrenderable page of a group is.
+        rows = listing(("2023-01-01", 44), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(36, "2023-01-01"))
+        source = FakeSource(rows, self.clock)
+        source.faults[12] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNREADABLE)
+        self.assertIn("has a results page the source will not render", self.logs())
+        # The search absorbed page 12 and handed page 13 on; the last four requests are the
+        # group read's, and they are what the status came from.
+        self.assertEqual(source.requested[:9], [21, 20, 6, 13, 9, 11, 12, 13, 12])
+        self.assertEqual(source.requested[-4:], [13, 12, 13, 12])
+
+    def test_a_corner_page_holding_the_dates_first_rows_ends_the_date_unreadable(self):
+        # The same corner again, with page 11 the group's own first page. Handing page 12 on
+        # loses nothing: the group read asks for page 11, cannot have it, and reports the date
+        # unreadable - which is the right answer and the one the group read has always given.
+        rows = self.bracketed()
+        source = FakeSource(rows, self.clock)
+        source.faults[11] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNREADABLE)
+        # Page 11 once in the search, which absorbed it, and once in the group read, which
+        # did not - and no page of the group was read on a false start beyond page 12.
+        self.assertEqual(self.logs().count("page 11 unreadable"), 2)
+        self.assertEqual(source.requested[-4:], [12, 11, 12, 11])
+
+    def test_more_broken_probes_than_the_cap_gives_the_date_up_as_before(self):
+        # Pages 6, 13 and 10 all lie on the search's path and none adjoins another, so each
+        # has a neighbour that reads and each is one broken page rather than an outage. The
+        # third is one past the cap, and a region of them cannot hold a locate open for
+        # minutes of 60 s waits.
+        rows = self.bracketed()
+        source = FakeSource(rows, self.clock)
+        for page in (6, 13, 10):
+            source.faults[page] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNREADABLE)
+        self.assertEqual(
+            self.logs().count("unreadable; rechecking"),
+            recheck_module.MAX_UNREADABLE_PROBES + 1,
+        )
+        # Said plainly, because this is the one path on which a page of another date decides
+        # the status, and the page ``read_page`` named is not a page of this one.
+        self.assertIn(
+            "2023-01-02 met 3 pages while locating it that the source would not render",
+            self.logs(),
+        )
+
+    def test_the_pages_one_search_absorbed_are_not_charged_to_the_next_date(self):
+        # The cap is a cap on one search: a run of dates each meeting one broken page is a
+        # source with broken pages in it, not a date that cannot be located. Carried across
+        # dates, three such pages in a run would give the third date up as unreadable though
+        # its own search met one - and every later date's budget would carry their cost too.
+        rows = listing(*[("2023-01-0{}".format(index + 1), 40) for index in range(6)])
+        self.hold(rows[8:])
+        source = FakeSource(rows, self.clock)
+        for page in (39, 29, 19):
+            source.faults[page] = [unreadable(), unreadable(), None]
+        dates = ["2023-01-05", "2023-01-04", "2023-01-03", "2023-01-02"]
+        summary = self.run_recheck(source, dates)
+        self.assertEqual(
+            [summary["dates"][date]["status"] for date in dates], [STATUS_VERIFIED] * 4
+        )
+        self.assertNotIn("met 3 pages", self.logs())
+
+    def test_a_broken_probe_still_counts_against_the_probe_bound(self):
+        # The loop bound has to stay a bound on probes and not on readable probes: a search
+        # that absorbed them for free could run as long as there were broken pages to find.
+        # Five probes allowed, two of them unreadable, and the search ends unlocated with
+        # nothing further asked for.
+        rows = self.bracketed()
+        source = FakeSource(rows, self.clock)
+        for page in (6, 13, 10):
+            source.faults[page] = [unreadable()]
+        with mock.patch("ingestion.recheck.MAX_LOCATE_PROBES", 5):
+            summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNLOCATED)
+        self.assertEqual(source.requested, [21, 20, 6, 7, 6, 7, 13, 14, 13])
+
+    def test_a_page_the_search_could_not_read_is_never_probed_again(self):
+        # The first guess, page 10, is a 2023-01-01 page and will not render. The neighbour
+        # page 11 is the group's own first page, so the step back from inside it aims at page
+        # 10 again - and the bracket the search closes to (9, 11) bisects there a third time.
+        # A page that would not render says no more the second time and costs another 60 s
+        # recheck, so the search moves off it and the group read settles the date.
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 12), ("2023-01-03", 8))
+        self.hold(rows[4:])
+        source = FakeSource(rows, self.clock)
+        source.faults[10] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNREADABLE)
+        self.assertEqual(source.requested, [10, 11, 10, 11, 9, 11, 10, 11, 10])
+        self.assertEqual(self.clock.slept.count(cpd.UNREADABLE_RECHECK_SECONDS), 2)
+
+    def test_a_bisection_that_lands_back_on_that_page_does_not_probe_it_again(self):
+        # The same rule against the other way back onto a broken page, and both ways in one
+        # search. Page 20 is the last page of the leading date and the first guess absorbs
+        # it: the step back from page 21 aims at it and moves off to page 19, and the
+        # bisection of the bracket that then closes to (19, 21) lands straight on it again
+        # with nothing left inside to move to, so page 21 goes to the group read instead. A
+        # bisection cannot do what the step does and move off, because a bracket only closes
+        # onto an absorbed page once its neighbours are its bounds. One probe of page 20, one
+        # read of it by the group read that needs it, and no third.
+        rows = listing(("2023-01-01", 80), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(60, "2023-01-01"))
+        source = FakeSource(rows, self.clock)
+        source.faults[20] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNREADABLE)
+        self.assertEqual(source.requested, [36, 20, 21, 20, 21, 19, 21, 20, 21, 20])
+        self.assertEqual(self.logs().count("page 20 unreadable"), 2)
+
+    def test_a_page_handed_to_the_group_read_is_paid_for_in_its_budget(self):
+        # Page 11 is the corner page the search hands page 12 on from, and it renders on the
+        # group read's own recheck. That recheck is 60 s the read's estimate knows nothing
+        # about, because the estimate is built from reads that succeeded, and 60 s is what
+        # walks the verification's last requests into the band and ends the invocation.
+        rows = listing(("2023-01-01", 44), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(36, "2023-01-01"))
+        self.clock.tick(1080)
+        source = FakeSource(rows, self.clock, seconds_per_request=10.0)
+        source.errors_in_band = True
+        source.faults[11] = [unreadable(), unreadable(), unreadable(), None]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        # 352s, not the 292s the pages alone come to: the read waits out the band it would
+        # otherwise have met halfway through.
+        self.assertIn("wide enough for a 352s read", self.logs())
+        self.assertNoRequestInsideABand(source)
+
+    def budgeted(self, phantom, fault):
+        """A fifteen-page date located on page 11, with one absorbed probe to pay for.
+
+        Started 200 s into the window at 40 s a request, which is where the read's own wait
+        is announced and the absorbed page's 180 s - two attempts, a neighbour read and the
+        60 s recheck - is the whole difference between the two budgets.
+        """
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 60), ("2023-01-03", 40))
+        self.hold(list(rows) + self.phantom(phantom, "2023-01-01"))
+        self.clock.tick(200)
+        source = FakeSource(rows, self.clock, seconds_per_request=40.0)
+        source.errors_in_band = True
+        source.faults[fault] = [unreadable(), unreadable(), None]
+        entry = self.run_recheck(source, ["2023-01-02"])["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 11)
+        self.assertNoRequestInsideABand(source)
+
+    def test_an_absorbed_probe_the_group_read_can_still_reach_is_paid_for_too(self):
+        # Not only the corner page below the located one: page 30 is the last page the read
+        # can reach - fifteen pages of the group from page 11 and the four-page margin - and
+        # the read pays its recheck over again if it gets that far.
+        self.budgeted(76, 30)
+        self.assertIn("wide enough for a 1230s read", self.logs())
+
+    def test_an_absorbed_probe_the_group_read_cannot_reach_costs_it_nothing(self):
+        # One page further on, where no page of this read is ever asked for. Paying for it
+        # would reserve time no read of this date can spend and skip dates that do fit.
+        self.budgeted(80, 31)
+        self.assertIn("wide enough for a 1050s read", self.logs())
+
+    def test_an_absorbed_probe_the_step_back_can_reach_is_paid_for_as_well(self):
+        # Below the located page the read reaches further than one page: ``group_start``
+        # steps back up to MAX_BACKSTEPS + 1 times. Pages 10 and 11 are both absorbed, the
+        # corner hands page 12 on, and the read asks for page 11 and then page 10.
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(8, "2023-01-01"))
+        self.clock.tick(600)
+        source = FakeSource(rows, self.clock, seconds_per_request=20.0)
+        source.errors_in_band = True
+        source.faults[10] = [unreadable(), unreadable(), None]
+        source.faults[11] = [None, unreadable(), unreadable(), None]
+        entry = self.run_recheck(source, ["2023-01-02"])["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        # 739s, not the 619s page 11 alone comes to: page 10 is two pages below the located
+        # one and the read reaches it.
+        self.assertIn("wide enough for a 739s read", self.logs())
+        self.assertNoRequestInsideABand(source)
+
+    def timed(self):
+        """A one-page date with page 19, well clear of it, unreadable. Ten probes' worth."""
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 4), ("2023-01-03", 40))
+        self.hold(list(rows) + self.phantom(40, "2023-01-01"))
+        return rows
+
+    def test_the_search_after_a_broken_probe_waits_for_a_clear_window_again(self):
+        # An unreadable probe costs two attempts, a neighbour read and a 60 s wait, far more
+        # than the locate window reserves for one probe. At 70 s a request and 1160 s into the
+        # window, the second attempt at page 19 ends on the window's last clear second and the
+        # probe after it would open in the band - where the error page ends the invocation at
+        # exit 5, as the first locate after an unreadable date did in runs ca7a3ce9 and
+        # 74d38c9e.
+        rows = self.timed()
+        self.clock.tick(1160)
+        source = FakeSource(rows, self.clock, seconds_per_request=70.0)
+        source.errors_in_band = True
+        source.faults[19] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertEqual(
+            [window_position(instant) for instant in source.instants[:5]],
+            [1160, 1230, 1300, 1430, 0],
+        )
+        self.assertNoRequestInsideABand(source)
+
+    def test_that_wait_is_sized_for_the_rest_of_the_search_and_not_for_one_request(self):
+        # The same shape sixty seconds earlier, where the absorbed probe ends clear of the
+        # band and only a wait sized for the whole probe bound moves the search past it. A
+        # wait sized for one request, or none at all, leaves the probes after it walking into
+        # the band a page apiece.
+        rows = self.timed()
+        self.clock.tick(1100)
+        source = FakeSource(rows, self.clock, seconds_per_request=70.0)
+        source.errors_in_band = True
+        source.faults[19] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertEqual(
+            [window_position(instant) for instant in source.instants[:5]],
+            [1100, 1170, 1240, 1370, 0],
+        )
+        self.assertNoRequestInsideABand(source)
+
+    def test_every_absorbed_probe_earns_a_clear_window_and_not_just_the_first(self):
+        # Two broken pages in one search, each absorbed. The second, page 15, which the step
+        # up out of the leading date overshoots and the bisection after it lands on, ends
+        # 500 s into the window the first one earned, and the probes left have to be given a
+        # window of their own as well - one window per absorbed probe, not one per search.
+        rows = self.timed()
+        source = FakeSource(rows, self.clock, seconds_per_request=110.0)
+        source.errors_in_band = True
+        source.faults[19] = [unreadable()]
+        source.faults[15] = [unreadable()]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
+        self.assertEqual(source.requested[:12], [21, 19, 20, 19, 20, 10, 15, 16, 15, 16, 13, 11])
+        self.assertEqual(
+            [window_position(instant) for instant in source.instants[:12]],
+            [0, 110, 220, 390, 0, 110, 220, 330, 500, 0, 110, 220],
+        )
+        self.assertNoRequestInsideABand(source)
+
+    def test_an_absorbed_last_probe_waits_for_no_window_it_cannot_use(self):
+        # The wait an absorbed probe earns is taken ahead of the probe it protects, so a
+        # search whose last allowed probe was the absorbed one waits for nothing: the wait
+        # would buy no request, and a stop landing in it would lose an outcome the search had
+        # already reached. Three probes allowed, the third absorbed, at 30 s a request and
+        # 1300 s into the window, where a locate window is a wait of most of a cycle.
+        rows = listing(("2023-01-01", 40), ("2023-01-02", 60), ("2023-01-03", 8))
+        self.hold(list(rows) + self.phantom(40, "2023-01-01"))
+        self.clock.tick(1300)
+        source = FakeSource(rows, self.clock, seconds_per_request=30.0)
+        source.faults[6] = [unreadable()]
+        with mock.patch("ingestion.recheck.MAX_LOCATE_PROBES", 3):
+            summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_UNLOCATED)
+        self.assertEqual(source.requested, [21, 20, 6, 7, 6])
+        self.assertNotIn("wide enough for a", self.logs())
+        self.assertEqual(self.clock.slept, [cpd.UNREADABLE_RECHECK_SECONDS])
+
+    def test_a_stop_in_that_wait_leaves_a_date_not_yet_read_unattempted(self):
+        # The wait an absorbed probe earns answers a stop exactly as every other wait a date
+        # makes does, and at the first of the two places a locate is called from.
+        rows = self.timed()
+        source = FakeSource(rows, self.clock)
+        source.faults[19] = [unreadable()]
+        checks = {"count": 0}
+
+        def should_stop():
+            # The date loop's own check, the wait before the locating search, and then the
+            # wait the absorbed probe earns.
+            checks["count"] += 1
+            return checks["count"] > 2
+
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        # Nothing was concluded about the date, so it leaves no record at all - though the
+        # pages its probes did read are committed like any other.
+        self.assertNotIn("2023-01-02", summary["dates"])
+        self.assertEqual(source.requested, [21, 19, 20, 19])
+
+    def test_a_stop_in_that_wait_inside_the_second_search_keeps_the_attempt_made(self):
+        # The other place: attempt 1 reads the group whole and fails its verification, attempt
+        # 2's step-back search finds the group gone, and the second locating search absorbs a
+        # broken page on its way. The stop lands in the wait that follows it, and the date
+        # keeps attempt 1's record rather than vanishing from the cursor.
+        rows = listing(("2023-01-01", 200), ("2023-01-02", 4), ("2023-01-03", 40))
+        self.hold(rows)
+        release = ShiftingListing(lambda requests: requests == 9, 24)
+
+        def on_request(source, page):
+            # Request 8 is attempt 1's re-read of page 51, the date's only page, and it comes
+            # back reversed; request 9 opens attempt 2 after 24 leading rows have gone.
+            if release.requests == 7:
+                source.rows[200:204] = source.rows[200:204][::-1]
+            release(source, page)
+
+        source = FakeSource(rows, self.clock)
+        source.on_request = on_request
+        # Page 49 serves attempt 2's step-back search and will not render for the probe that
+        # comes next, so the broken page falls inside the second search and nowhere else.
+        source.faults[49] = [None, unreadable()]
+        checks = {"count": 0}
+
+        def should_stop():
+            # The date loop's own check, the wait before the first search, the waits before
+            # both attempts, the wait before the second search, and then this one.
+            checks["count"] += 1
+            return checks["count"] > 5
+
+        summary = self.run_recheck(source, ["2023-01-02"], should_stop=should_stop)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["reason"], recheck_module.REASON_INTERRUPTED)
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["attempts"], 1)
+        self.assertEqual(entry["status"], STATUS_UNVERIFIED)
+        # The second search's first probe, both attempts at page 49 with the neighbour read
+        # between them, and then nothing.
+        self.assertEqual(source.requested[-4:], [51, 49, 50, 49])
+
 
 class GroupStartTests(RecheckTestCase):
     """A group that moves between the locating search and the read of it.
@@ -857,6 +1387,69 @@ class GroupStartTests(RecheckTestCase):
         self.assertEqual(window_position(source.instants[7]), 0)
         self.assertNoRequestInsideABand(source)
 
+    def test_the_second_search_pays_for_the_page_it_absorbed_and_not_the_firsts(self):
+        # The second search is a search of its own: it absorbs page 43 on its way to the
+        # group's new start, so the read it schedules pays that page's recheck over again -
+        # 180 s at 40 s a request - and the first search's estimate no longer stands.
+        rows = self.rows()
+        self.hold(rows)
+        self.clock.tick(900)
+        source = FakeSource(rows, self.clock, seconds_per_request=40.0)
+        source.errors_in_band = True
+        source.on_request = ShiftingListing(lambda requests: requests == 3, 24)
+        source.faults[43] = [unreadable(), unreadable(), None]
+        entry = self.run_recheck(source, ["2023-01-02"])["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_VERIFIED)
+        self.assertEqual(entry["first_page"], 45)
+        self.assertIn("wide enough for a 633s read", self.logs())
+        self.assertIn("wide enough for a 980s read", self.logs())
+        self.assertNoRequestInsideABand(source)
+
+    def test_a_read_the_second_search_estimates_too_wide_is_refused_like_the_first(self):
+        # The second search makes an estimate of its own, and a client that has slowed since
+        # the first one can make it wider than any clear window. Handing that to the wait
+        # only clamps it: the read starts as a window opens and runs into the rebuild after
+        # it, where the source's error page ends the invocation rather than the date. The
+        # client here answers the first request in a second and every one after it in 70.
+        rows = listing(("2023-01-01", 200), ("2023-01-02", 80), ("2023-01-03", 4))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.errors_in_band = True
+        release = ShiftingListing(lambda requests: requests == 3, 24)
+
+        def on_request(source, page):
+            release(source, page)
+            if release.requests >= 2:
+                source.seconds_per_request = 70.0
+
+        source.on_request = on_request
+        summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
+        self.assertEqual(entry["status"], STATUS_TOO_LARGE)
+        self.assertEqual(entry["attempts"], 0)
+        self.assertIn(
+            "2023-01-02 needs about 2275s, more than the 1500s", self.logs()
+        )
+        # Two locating probes, five reads of the step-back search and the second search's
+        # eight probes: no page of the group was read at all.
+        self.assertEqual(len(source.requested), 2 + 5 + 8)
+        self.assertNoRequestInsideABand(source)
+
+    def test_that_refusal_leaves_no_wait_announced_for_a_read_no_window_holds(self):
+        # The same refusal where the second search's own absorbed page is what carries the
+        # estimate past the window. What must not appear is a wait for the read: the clamp in
+        # ``wait_for_clear_window`` would take a 1758 s reservation down to 1499 s and start
+        # the read on that, which is the invariant its own comment states.
+        rows = listing(("2023-01-01", 42), ("2023-01-02", 44), ("2023-01-03", 12))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock, seconds_per_request=70.0)
+        source.on_request = ShiftingListing(lambda requests: requests == 2, 16)
+        source.faults[11] = [None, None, unreadable(), unreadable(), None]
+        summary = self.run_recheck(source, ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_TOO_LARGE)
+        self.assertIn("2023-01-02 needs about 1758s, more than the 1500s", self.logs())
+        self.assertNotIn("for a 1758s read", self.logs())
+
     def test_a_stop_before_the_second_search_keeps_the_attempt_already_made(self):
         # Attempt 1 is read whole and fails its verification, attempt 2's step-back search
         # finds the group gone, and the stop comes in the wait before the second search. The
@@ -894,11 +1487,24 @@ class GroupStartTests(RecheckTestCase):
         self.assertEqual(len(source.requested), 2 + 6 + 5)
 
     def test_a_group_the_second_search_cannot_bracket_either_is_reported_unlocated(self):
-        # Released on every request, the group outruns the locating probes as well.
-        source, summary, entry = self.read(lambda requests: requests >= 3)
+        # Released on every request, so the group moves under the locating probes as well:
+        # eight pages of leading rows go before each one. Two hundred pages of leading rows
+        # and a hundred trailing ones keep a release that big from running the listing out
+        # from under the search, which would end it on an empty page instead of on the probe
+        # bound. Four probes, not sixteen: a group moving this slowly against a bracket that
+        # halves is caught inside the full bound - it is the step back a page at a time that
+        # a moving group used to outrun - and this is the other of the two ways a date is
+        # reported unlocated, which only a search that runs out of probes reaches.
+        rows = listing(("2023-01-01", 800), ("2023-01-02", 40), ("2023-01-03", 400))
+        self.hold(rows)
+        source = FakeSource(rows, self.clock)
+        source.on_request = ShiftingListing(lambda requests: requests >= 3, 8 * FIXTURE_PAGE_SIZE)
+        with mock.patch("ingestion.recheck.MAX_LOCATE_PROBES", 4):
+            summary = self.run_recheck(source, ["2023-01-02"])
+        entry = summary["dates"]["2023-01-02"]
         self.assertEqual(entry["status"], STATUS_UNLOCATED)
         self.assertIn("moved out of reach of the probe bound", self.logs())
-        self.assertEqual(len(source.requested), 2 + 5 + recheck_module.MAX_LOCATE_PROBES)
+        self.assertEqual(len(source.requested), 2 + 5 + 4)
 
 
 class CompletenessTests(RecheckTestCase):
@@ -1058,7 +1664,7 @@ class BandWaitTests(RecheckTestCase):
 
     def test_a_locate_of_many_probes_is_given_the_window_its_bound_needs(self):
         # The database is missing the first 24 rows of the leading date, so the hint lands six
-        # pages short and the search takes seven probes. From 1200 s into the window at a
+        # pages short and the search takes nine probes. From 1200 s into the window at a
         # minute a request, a wait sized for one probe or four would start it at once and its
         # sixth probe would open at 1500 s, in the band; the probe bound waits instead.
         rows = listing(("2023-01-01", 200), ("2023-01-02", 4), ("2023-01-03", 40))
@@ -1068,7 +1674,7 @@ class BandWaitTests(RecheckTestCase):
         source.errors_in_band = True
         summary = self.run_recheck(source, ["2023-01-02"])
         self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_VERIFIED)
-        self.assertEqual(source.requested[:7], [45, 89, 77, 65, 53, 51, 50])
+        self.assertEqual(source.requested[:7], [45, 89, 77, 61, 59, 50, 54])
         self.assertEqual(window_position(source.instants[0]), 0)
         self.assertNoRequestInsideABand(source)
 
@@ -1398,6 +2004,54 @@ class SourceFailureTests(RecheckTestCase):
         self.assertEqual(summary["dates"]["2023-01-03"]["status"], STATUS_VERIFIED)
         self.assertEqual(len(built), 2)
         self.assertIn(recheck_module.FAILED_DATE_BACKOFF_SECONDS, self.clock.slept)
+
+    def failing_client(self, outcome):
+        """A factory whose first client fails page 2 with ``outcome`` and whose next serves."""
+        rows = self.rows()
+        self.hold(rows)
+        built = []
+
+        def factory():
+            source = FakeSource(rows, self.clock)
+            if not built:
+                source.faults[2] = [outcome]
+            built.append(source)
+            return source
+
+        return factory
+
+    def test_the_failed_line_names_what_the_attempts_answered(self):
+        # Without them the 2025-11-23 failure of run 09cb1149 could not be diagnosed at all: a
+        # run of 500s is one page the source cannot serve, a run of silences is a client being
+        # stalled, and the line said only that the retries ran out. Statuses only - never the
+        # source's own message and never the URL.
+        summary = self.run_recheck(self.failing_client(flaky(None, 502)), ["2023-01-02"])
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_FAILED)
+        self.assertIn(
+            "[recheck] 2023-01-02 failed after the client's bounded retries (no response, "
+            "502); building a fresh client and pausing 60s",
+            self.logs(),
+        )
+
+    def test_a_failure_carrying_no_attempts_still_reads_as_one_line(self):
+        # A RequestFailed raised where nothing was claimed about what happened carries no
+        # statuses at all, and an empty pair of brackets would say something it does not know.
+        summary = self.run_recheck(
+            self.failing_client(RequestFailed("the client gave up")), ["2023-01-02"]
+        )
+        self.assertEqual(summary["dates"]["2023-01-02"]["status"], STATUS_FAILED)
+        self.assertIn(
+            "[recheck] 2023-01-02 failed after the client's bounded retries; building a "
+            "fresh client and pausing 60s",
+            self.logs(),
+        )
+
+    def test_an_attempt_that_never_reached_a_response_is_named_as_such(self):
+        # A timeout, a reset connection and a DNS failure all record no status, and rendering
+        # them as nothing would read as a shorter run of answered attempts.
+        self.assertEqual(describe_statuses((500, 502, None)), "500, 502, no response")
+        self.assertEqual(describe_statuses((None,)), "no response")
+        self.assertEqual(describe_statuses(()), "")
 
     # A page per tow date, and the last date far enough down the listing that no read of an
     # earlier one touches its pages. That is what lets one client serve one date and fail the

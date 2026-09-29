@@ -774,8 +774,96 @@ meets no verification — it risks the error page, and that ends the invocation.
 enough for the bound to outrun a whole window waits for the opening of the next one, which is
 the most clear time there is to give it. A stop is answered in these waits as in any other: a
 date stopped before its first group read — in the wait before its locating search, before that
-read, or before locating again — was never attempted and leaves no record, though any page its
-probes read stays stored; one stopped after a read keeps that attempt's record.
+read, before locating again, or inside a search that has absorbed an unreadable probe — was
+never attempted and leaves no record, though any page its probes read stays stored; one stopped
+after a read keeps that attempt's record.
+
+**A probe says nothing about the date it is looking for**, which is why a page it cannot read
+no longer decides one. Run 09cb1149 recorded 2026-06-29 `unreadable` on page 10,931 — a page of
+the 2026-06-18 area, and exactly the first guess, which over that run's 52 verified dates fell
+73 to 113 pages short of the date's own first page (median 105), because the source holds rows
+this database does not. No page of 2026-06-29 itself was ever read. A probe that meets an
+unrenderable page now carries on from another page inside its bracket: page + 1 first, which
+the neighbour read has just shown renders, page − 1 where the bracket has no room for it, and
+where nothing unread is left between the two bounds the search hands the upper bound on rather
+than guessing. Short of a third such probe in one search, only the group read — the step-back
+search, the read and the verification — reports a date `unreadable`; where the unrenderable
+page really is a page of the date, that is still exactly what happens, because the step-back
+search cannot claim a group begins where it does without reading the page before it. A page
+absorbed this way is never probed again in the same search: it would say no more the second
+time and would cost another 60 s recheck, and where the bracket closes around it the search
+hands the upper bound on instead. Each absorbed probe still counts against the 16, and at most
+two are absorbed in one search: each costs the client's bounded retries, a neighbour read and a
+60 s wait, so a stretch of broken pages would otherwise hold one locate open for minutes. A
+third gives the date up the way every unreadable page used to — on a page that may well belong
+to another date, which is why that case says so in a line of its own.
+
+Each absorbed probe also earns the rest of the search a clear window of its own, since it costs
+far more than the window reserved for one probe. That is 167a3df's reasoning applied inside a
+search: runs ca7a3ce9 (21:57Z, 2026-09-25) and 74d38c9e (10:57Z, 2026-09-28) each halted at
+exit 5 when a locating probe of the next date, sent straight after a date given up as
+unreadable, landed in a band — PROGRESS.md records it as the *first* probe for 74d38c9e and
+says only "a probe" for ca7a3ce9. The window is waited for ahead of the probe it protects, so a
+search whose last allowed probe was the absorbed one waits for nothing it could use. And where
+a corner settles on the page after one the search has just failed on, and the group read's
+step-back can reach it, what that probe cost is added to that read's own estimate: the page has
+to be paid for a second time, in retries and another 60 s recheck, and `read_estimate` is built
+from reads that succeeded. The read the second locating search schedules is estimated afresh
+and refused as `too_large` on the same test as the first, since the wait can only clamp a
+reservation wider than a whole window, never find it one to fit in.
+
+**A probe that lands inside a group steps back by that whole group.** A step back is measured
+from the rows this database holds between the date and the date the probe's page begins on, and
+that count says nothing about the rows of the page's own date lying ahead of the probe. Where
+the probe lands inside the date itself there are no rows between at all, so the step is one
+page: 2026-09-06 — 355 rows, about 18 pages — was reported `unlocated` because fourteen probes
+in a row each held only that date, walking back a page apiece from near its end until the bound
+ran out. The same walk happens one group further on, where a probe lands deep inside a later
+date and few rows lie between the two — the shape a listing takes when this database holds rows
+between them that the source has since released. So the first probe to land in a group steps
+back by the rows held between the date and that group, `held // 20 + 1`, which settles a guess
+that landed on the group's own first page in a single probe and costs only one probe where it
+did not; a second probe beginning on that same date adds the group's own held rows to the step.
+That wider step is measured from the page the search *met* the group on rather than from the
+probe — counted from the probe it charges every page already walked down the group twice over,
+rows the search itself committed included, and lands below the group's own first page — and it
+is never shorter than twice the stretch already walked, because a held count that puts the
+group's end inside pages already read is one that undercounts it. The bracket is bisected
+whenever that leaves it, including where the wider step aims past page 1, which says the date
+lies near the head of the listing. The undated tail is the one group with no held size to step
+by at all: undated rows are stored with no date, and so is a page past the end of the listing,
+so a second probe there bisects outright. What is left of the page-at-a-time walk is on the
+other side of the date: a probe whose page ends short of it steps forward by the rows this
+database holds between the two, which is a page at a time where it holds few of them, and the
+bracket is bisected only once that step would leave it.
+
+This changes what `locate` asks for on any date where two probes land on pages beginning on the
+same date, not only on the 2026-09-06 shape. Measured against HEAD 0799b5a over 1,200 random
+synthetic listings, 623 searches ask for something different: 301 are shorter, 244 longer, 78
+the same length, and 57 dates that ran the probe bound out are now located and verified, none
+the other way about. On 750 listings with broken pages and band-timed requests the same
+comparison leaves no date `unlocated` at all (HEAD: 6), verifies 452 where HEAD verified 427,
+and ends 7 invocations on the source's error page where HEAD ended 18. It is not a gain on every
+date. More reads are refused as `too_large` — 63 against 45, eleven of them dates HEAD gave up
+`unreadable` on a probe and that are now located and then found too wide for a window — and more
+end `failed`, 45 against 37, ten of them dates HEAD gave up `unreadable`: a search that now
+carries on past a broken probe goes on to meet a broken page whose neighbour will not read
+either — a second broken page beside it (eight of the ten) or the end of the listing (two) — and
+the neighbour read that tells one broken page from a source that is down then reports the source
+down. Two dates HEAD verified are lost: one to `failed` that way, and one to `too_large`,
+because the absorbed page the step-back could reach is paid for in the estimate although the
+read never had to return to it, which took that read to exactly the 1,500 s limit. A second set
+of 750 gives the same shape — no date `unlocated` (HEAD: 21), 477 verified against 442, 12
+invocations ended against 19, `too_large` 57 against 45 — and three dates HEAD verified lost:
+two to `failed`, and one to the error page. That one is a 70 s-per-request client on a group
+that begins exactly on a page boundary: the whole-group step from the page the search met it on
+overshoots the group's head, the bisection back to it took eight probes where HEAD took three,
+and a first search sized from the 15 s seed ran into a rebuild. Every group size in those
+fixtures is a multiple of the four-row fixture page, so every group there begins on a page
+boundary; on the source, at twenty rows a page, about one group in twenty would be expected to.
+The fixtures also break up to three pages of listings three to ninety pages long, far more
+densely than the source does: the last recheck met fifteen unreadable dates across the more than
+12,000 pages of the dated range.
 
 **Verification is the real guard.** The band schedules the requests and says nothing about what
 they returned. Immediately after a group is read, its first page and the first page lying wholly
@@ -796,10 +884,10 @@ did not read cleanly.
 | --- | --- |
 | `verified` | read whole inside one period, and the re-read agreed |
 | `unverified` | read, but not shown to be complete after `--max-attempts`. The rows are kept — they are genuine source rows — and only the completeness claim is withheld |
-| `unlocated` | the group's first page was not found within 16 probes |
+| `unlocated` | the group's first page was not found within 16 probes, unreadable ones included |
 | `too_large` | the estimated read does not fit between two rebuilds |
-| `unreadable` | a page inside the group could not be rendered twice, 60 s apart — every attempt HTTP 500, or the source's own "No Results Found" page — while the page after it read normally. A page is never skipped inside a date: that would lose the rows the read exists to recover |
-| `failed` | requests failed after the client's bounded retries, or a page answered HTTP 500 on every attempt and so did its neighbour, which is a source that is down rather than one broken page. A fresh client is built (the source throttles sustained clients) and, after three such dates in a row, the run stops |
+| `unreadable` | a page the group read needed could not be rendered twice, 60 s apart — every attempt HTTP 500, or the source's own "No Results Found" page — while the page after it read normally. A page is never skipped inside a date: that would lose the rows the read exists to recover. A locating probe that meets such a page does not give the date up; it carries on from another page, and only a third one in the same search raises it |
+| `failed` | requests failed after the client's bounded retries, or a page answered HTTP 500 on every attempt and so did its neighbour, which is a source that is down rather than one broken page. The log line names what each attempt answered (`(500, 502, no response)`; no response is a timeout, a reset or a DNS failure), a fresh client is built (the source throttles sustained clients) and, after three such dates in a row, the run stops |
 
 **One fault ends the whole invocation rather than one date.** A page inside a group that
 answers the source's own "No Results Found" document while the page after it will not read

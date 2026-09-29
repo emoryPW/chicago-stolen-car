@@ -112,6 +112,13 @@ ESTIMATE_MARGIN = 1.25
 # does not (and the reverse), so the search has to be able to move. Sixteen probes is far more
 # than the handful the live probe needed, and it is still a bound.
 MAX_LOCATE_PROBES = 16
+# How many of those probes may land on a page the source will not render before the search
+# gives up on the date the way it used to give up on the first one. A probe is a guess at
+# where the date lives and usually lands on an unrelated earlier one, so a page it cannot read
+# says nothing about the date being looked for; but each such probe costs the client's bounded
+# retries, a neighbour read and a 60 s wait, so a stretch of broken pages would otherwise turn
+# one locate into many minutes of them.
+MAX_UNREADABLE_PROBES = 2
 # A group whose first page still begins on the date after this many steps back is not being
 # located, it is being chased; the search restarts once and then gives up on the date.
 MAX_BACKSTEPS = 3
@@ -150,6 +157,20 @@ class UnreadablePage(RuntimeError):
     A page cannot be stepped over inside a date group: the rows on it are exactly the rows
     this tool exists to recover, and a group read with a hole in it proves nothing about the
     date. The date is given up on instead, and reported.
+
+    A locating probe is the other case entirely: the page it could not read is wherever its
+    hint pointed, usually an unrelated earlier date, so ``locate`` absorbs a bounded number of
+    these and carries on from another page rather than letting one decide the date.
+    """
+
+
+class _StopRequested(Exception):
+    """A stop seen inside a locating search, which has no other way to report one.
+
+    ``locate`` returns None for a date it searched for and could not bracket; a stop is a date
+    it stopped searching for, which is not the same outcome and must not be recorded as one.
+    ``_read_date`` catches this at both of its locate calls and answers it through
+    ``stopped_waiting``, exactly as it answers a stop in any other wait.
     """
 
 
@@ -209,6 +230,37 @@ def group_continues(read: "ReadPage", date: str) -> bool:
         and read.last_date <= date
         and len(read.records) == cpd.PAGE_SIZE
     )
+
+
+def unabsorbed_page(
+    page: int, low: int, high: Optional[int], absorbed: Dict[int, float]
+) -> Optional[int]:
+    """The page nearest ``page`` inside the bracket that this search has not already failed on.
+
+    The later of two equally near pages wins, so a search carrying on from a page it could not
+    read prefers the neighbour ``read_page`` has just seen render. None when no page between
+    the two bounds is left unread, which is the caller's cue to hand the upper bound to the
+    group read rather than pay for a broken page a second time.
+    """
+    reach = high - low if high is not None else len(absorbed) + 2
+    for distance in range(max(1, reach)):
+        for candidate in (page + distance, page - distance):
+            if low < candidate and (high is None or candidate < high):
+                if candidate not in absorbed:
+                    return candidate
+    return None
+
+
+def describe_statuses(statuses: Sequence[Optional[int]]) -> str:
+    """What a bounded run of attempts answered, in order, for a log line.
+
+    An attempt that reached no response at all - a timeout, a reset connection, a DNS failure
+    - has no status, and naming it keeps a run of silences from reading as a run of 500s.
+    Empty for a failure carrying no attempts, so the caller can leave the whole clause out
+    rather than log an empty pair of brackets. Statuses only: never the source's own error
+    text, and never the URL.
+    """
+    return ", ".join("no response" if status is None else str(status) for status in statuses)
 
 
 def request_estimate(requests: int, durations: Sequence[float]) -> float:
@@ -582,6 +634,9 @@ class _Reader:
         self.now = now
         self.sleep = sleep
         self.durations: List[float] = [SEED_REQUEST_SECONDS]
+        # What each page the last locating search could not read cost it. ``read_budget``
+        # spends it again on any of those pages the group read has to ask for itself.
+        self.absorbed: Dict[int, float] = {}
         self.results: Dict[str, Dict[str, Any]] = {}
         # Whether a stop request ended a date's read. A date that had already been read once
         # keeps that attempt's record, so it comes back from ``read_date`` looking like any
@@ -683,15 +738,90 @@ class _Reader:
         is going. That is a hint and nothing more - the source holds rows this database does
         not, and the reverse - so the search keeps the ordinary bracket of a page known to end
         before the date and a page known to reach it, and bisects once the hint would leave
-        it.
+        it. The first probe to land in a group at or after the date steps back by the rows
+        held between the date and that group's own date - one page for the date's own group,
+        which settles a guess that landed on the group's first page in a single probe and
+        costs one probe where it did not. A second probe beginning on that same date says the
+        search is walking inside the group, and the step back then counts the group's held
+        size as well - measured from the page the search met the group on rather than from
+        the probe, and never shorter than twice the stretch already walked down it, so that
+        neither the pages behind the probe nor a held count that undercounts the group leaves
+        the search stepping one page at a time. The undated tail has no held size at all, so
+        a second probe there bisects instead. What is left of the page-at-a-time walk is the
+        forward step from a probe short of the date, which is a page at a time wherever this
+        database holds few rows between the two.
+
+        A probe the source will not render is absorbed rather than charged to the date: the
+        page is wherever the hint pointed, usually an unrelated earlier date, and it says
+        nothing about this one. The search carries on from another page inside the bracket and
+        the probe still counts against the bound; short of a third such page in one search,
+        whether the date is unreadable is left to the group read - ``group_start``,
+        ``read_group``, ``verify``. Past ``MAX_UNREADABLE_PROBES`` the failure is raised as it
+        came, which gives the date up the way every unreadable page used to - on a page that
+        may well belong to another date. No page absorbed here is ever probed again in the
+        same search: it would say no more the second time and would cost another 60 s recheck.
+        ``_StopRequested`` is raised for a stop seen in the clear window such a probe has to
+        be followed by.
         """
         page = max(1, held_before(self.conn, date) // cpd.PAGE_SIZE + 1)
         low = 0  # largest page known to end before the date; page 0 trivially does
         high: Optional[int] = None  # smallest page known to reach it
+        beginning: Optional[str] = None  # the date the last high-side probe's page began on
+        entered = 0  # the page the search first met ``beginning`` on
+        # Pages this search could not read, against what each cost: ``_read_date`` budgets the
+        # group read for a page handed on to it, since that page has to be paid for again.
+        self.absorbed = {}
+        needs_window = False
         for _ in range(MAX_LOCATE_PROBES):
-            read = self.read_page(page)
+            if needs_window:
+                # An absorbed probe cost the client's bounded retries, a neighbour read and a
+                # 60 s wait, far more than the locate window reserves for one, so the rest of
+                # the search is given a clear window of its own instead of being let walk into
+                # a rebuild - where the error page would end the invocation, not the date. It
+                # is waited for here, ahead of the probe it protects, so a search with no
+                # probe left waits for nothing it can use.
+                if not self.wait_for_locate_window():
+                    raise _StopRequested()
+                needs_window = False
+            # Timed, because an absorbed probe's page may be handed to the group read, which
+            # then pays the give-up path's retries, neighbour read and 60 s wait over again.
+            started = self.now()
+            try:
+                read = self.read_page(page)
+            except UnreadablePage:
+                self.absorbed[page] = self.now() - started
+                if len(self.absorbed) > MAX_UNREADABLE_PROBES:
+                    self.log(
+                        "[recheck] {} met {} pages while locating it that the source would "
+                        "not render; giving it up".format(date, len(self.absorbed))
+                    )
+                    raise
+                # ``read_page`` has just seen page + 1 render, which is what makes it one
+                # broken page rather than a source serving nothing, so it is the page to carry
+                # on from wherever the bracket has room for it.
+                following = unabsorbed_page(page + 1, low, high, self.absorbed)
+                if following is None:
+                    # Nothing unread is left between the bracket, so hand ``high`` on:
+                    # ``group_start`` and ``verify`` read the page before it only when they
+                    # need it, and a page that really does hold the date's first rows and
+                    # will not render still ends the date unreadable there.
+                    self.log(
+                        "[recheck] {} locating probe could not read page {}; handing page {} "
+                        "to the group read".format(date, page, high)
+                    )
+                    return high
+                self.log(
+                    "[recheck] {} locating probe could not read page {}; carrying on from "
+                    "page {}".format(date, page, following)
+                )
+                page = following
+                needs_window = True
+                continue
             if read.first_date < date <= read.last_date:
                 return page
+            # Whether the step back counted a whole group's held size, which is the one hint
+            # that can aim past the head of the listing; see the clamp below.
+            whole = False
             if read.last_date < date:
                 low = max(low, page)
                 # The rows of the date the probe landed on are partly behind it already, so
@@ -700,20 +830,63 @@ class _Reader:
                 following = page + step
             else:
                 high = page if high is None else min(high, page)
-                following = page - (
-                    held_between(self.conn, date, read.first_date) // cpd.PAGE_SIZE + 1
-                )
+                # The rows between the date and the date this page begins on. For the date's
+                # own page that is none at all and the step is the page before it, which
+                # settles a guess that landed on the group's own first page in one probe and
+                # costs only one probe where the guess landed somewhere else inside it.
+                between = held_between(self.conn, date, read.first_date)
+                if read.first_date == beginning:
+                    # A second page beginning on the same date says the search is somewhere in
+                    # the middle of that group rather than at its head, and the hint above
+                    # counts none of the group's own rows lying ahead of the probe. It would
+                    # step back one page a probe and walk the whole group down with the
+                    # bracket sitting unused - which is how 2026-09-06, eighteen pages of it,
+                    # ran the probe bound out, and what a probe deep inside a long later group
+                    # does where few rows lie between it and the date. The group's own held
+                    # rows are the hint that can leave it; the clamp below bisects whenever
+                    # that leaves the bracket instead.
+                    whole = True
+                    if read.first_date == UNDATED:
+                        # Undated rows are stored with no date at all, and a page past the end
+                        # of the listing holds none either, so this database has no size to
+                        # step the tail back by and the hint alone would walk it a page at a
+                        # time: aim at ``low`` and let the clamp below halve the bracket.
+                        following = low
+                    else:
+                        # Measured from the page the search met the group on and not from this
+                        # one: counted from here, the step counts every page already walked
+                        # down the group a second time, the rows this search itself committed
+                        # from those pages included. And never less than twice the stretch
+                        # already walked, because a held count that puts the group's end
+                        # inside pages already read is one that undercounts it - without that
+                        # floor the search steps back a page a probe again.
+                        held = (between + held_on(self.conn, read.first_date)) // cpd.PAGE_SIZE
+                        following = entered - max(held, 2 * (entered - page))
+                else:
+                    beginning, entered = read.first_date, page
+                    following = page - (between // cpd.PAGE_SIZE + 1)
             if high is not None and high - low == 1:
                 return high
             if following <= low or (high is not None and following >= high):
                 # The hint left the bracket, so stop trusting it for this step.
                 if high is None:
                     following = low + 1
-                elif low:
+                elif low or whole:
+                    # A step back that counted a whole group and still aims past page 1 says
+                    # the date lies near the head of the listing, which halving the bracket
+                    # reaches and a page at a time does not: the walk this hint exists to stop
+                    # would otherwise come back below page 1, where ``low`` is still 0.
                     following = (low + high) // 2
                 else:
                     following = max(1, high - 1)
             page = max(1, following)
+            if page in self.absorbed:
+                # The step or the bisection aimed back at a page this search already failed
+                # on, which is the other way one broken page can eat every absorbed probe.
+                following = unabsorbed_page(page, low, high, self.absorbed)
+                if following is None:
+                    return high
+                page = following
         return None
 
     def group_start(self, date: str, located: int) -> Optional[int]:
@@ -778,6 +951,45 @@ class _Reader:
         """``wait_for_clear_window`` for a locating search, sized by ``locate_estimate``."""
         return self.wait_for_clear_window(locate_estimate(self.durations), "locate")
 
+    def read_budget(self, held: int, located: int) -> float:
+        """Seconds to reserve for a group read, a page the search left unread included.
+
+        ``locate`` can settle on the page after one it has just failed to read - the corner
+        where that page is the only one left between its bounds - and ``group_start``,
+        stepping back up to ``MAX_BACKSTEPS`` + 1 pages from there, then pays the give-up
+        path's retries, its neighbour read and its 60 s wait for that page all over again.
+        ``read_estimate`` is built from reads that succeeded and holds none of that, and an
+        estimate that runs short is an estimate that schedules a read into a rebuild. Only the
+        pages the group read can actually reach are counted - the pages its step-back can
+        reach before the located one and the group's own pages, margin included - since a
+        probe that failed far up the listing costs this read nothing.
+        """
+        reach = located + held // cpd.PAGE_SIZE + READ_MARGIN_PAGES
+        return read_estimate(held, self.durations) + sum(
+            cost
+            for page, cost in self.absorbed.items()
+            if located - 1 - MAX_BACKSTEPS <= page <= reach
+        )
+
+    def refuse_too_wide(
+        self, date: str, estimate: float, attempts: int
+    ) -> Optional[Dict[str, Any]]:
+        """The ``too_large`` record for a group read no clear window can hold, else None.
+
+        Asked of every estimate a read is scheduled by - the first, and the one a second
+        locating search makes - since ``wait_for_clear_window`` only clamps a reservation that
+        wide and would start the read at a window's opening, straight into the rebuild that
+        follows it.
+        """
+        # Not ">": a read as long as the whole clear window fits nowhere in it.
+        if estimate < MAX_READ_SECONDS:
+            return None
+        self.log(
+            "[recheck] {} needs about {:.0f}s, more than the {:.0f}s between two "
+            "rebuilds; skipping it".format(date, estimate, MAX_READ_SECONDS)
+        )
+        return self.record(date, status=STATUS_TOO_LARGE, attempts=attempts)
+
     def stopped_waiting(self, date: str, attempts: int) -> Optional[Dict[str, Any]]:
         """What a stop during one of a date's waits leaves behind.
 
@@ -785,7 +997,8 @@ class _Reader:
         looking like any other outcome. A date not yet read leaves none, because nothing was
         concluded about it, and an entry with no status would be a date the run has on record
         and says nothing about. Every wait a date makes - before its locating search, before
-        a group read, before locating again - answers a stop this one way.
+        a group read, before locating again, and inside a search that absorbed an unreadable
+        probe - answers a stop this one way.
         """
         if attempts:
             return self.record(date, attempts=attempts)
@@ -879,12 +1092,19 @@ class _Reader:
                 "without it".format(date)
             )
             return self.record(date, status=STATUS_UNREADABLE)
-        except RequestFailed:
+        except RequestFailed as failure:
             # A fresh client tells a throttled stall from a broken page (see
-            # docs/SOURCES.md), and the pause keeps this tool from being the cause.
+            # docs/SOURCES.md), and the pause keeps this tool from being the cause. Which of
+            # the two it was is readable only from what the attempts answered, so the line
+            # carries them: a run of 500s reads differently from a run of silences.
+            answered = describe_statuses(failure.statuses)
             self.log(
-                "[recheck] {} failed after the client's bounded retries; building a fresh "
-                "client and pausing {:.0f}s".format(date, FAILED_DATE_BACKOFF_SECONDS)
+                "[recheck] {} failed after the client's bounded retries{}; building a fresh "
+                "client and pausing {:.0f}s".format(
+                    date,
+                    " ({})".format(answered) if answered else "",
+                    FAILED_DATE_BACKOFF_SECONDS,
+                )
             )
             self.client = self.client_factory()
             self.sleep(FAILED_DATE_BACKOFF_SECONDS)
@@ -901,19 +1121,20 @@ class _Reader:
         # source's error page, which is a fault this tool deliberately does not catch.
         if not self.wait_for_locate_window():
             return self.stopped_waiting(date, 0)
-        located = self.locate(date)
+        try:
+            located = self.locate(date)
+        except _StopRequested:
+            # A stop in the window a search waits for after absorbing an unreadable probe,
+            # answered exactly as a stop in the wait above it is.
+            return self.stopped_waiting(date, 0)
         if located is None:
             self.log("[recheck] {} could not be located within the probe bound".format(date))
             return self.record(date, status=STATUS_UNLOCATED)
 
-        estimate = read_estimate(before, self.durations)
-        # Not ">": a read as long as the whole clear window fits nowhere in it.
-        if estimate >= MAX_READ_SECONDS:
-            self.log(
-                "[recheck] {} needs about {:.0f}s, more than the {:.0f}s between two "
-                "rebuilds; skipping it".format(date, estimate, MAX_READ_SECONDS)
-            )
-            return self.record(date, status=STATUS_TOO_LARGE)
+        estimate = self.read_budget(before, located)
+        refused = self.refuse_too_wide(date, estimate, 0)
+        if refused is not None:
+            return refused
 
         attempts = 0
         relocated = False
@@ -940,13 +1161,24 @@ class _Reader:
                 # often close to a band.
                 if not self.wait_for_locate_window():
                     return self.stopped_waiting(date, attempts)
-                located = self.locate(date)
+                try:
+                    located = self.locate(date)
+                except _StopRequested:
+                    return self.stopped_waiting(date, attempts)
                 if located is None:
                     self.log(
                         "[recheck] {} moved out of reach of the probe bound while it was "
                         "being read".format(date)
                     )
                     return self.record(date, status=STATUS_UNLOCATED, attempts=attempts)
+                # A search of its own, so a page it left unread is a cost of its own - and an
+                # estimate of its own, refused exactly as the first one is: the clock and the
+                # client have both moved since, and ``wait_for_clear_window`` can only clamp a
+                # read too wide for any window, never find one it fits in.
+                estimate = self.read_budget(before, located)
+                refused = self.refuse_too_wide(date, estimate, attempts)
+                if refused is not None:
+                    return refused
                 continue
             attempts += 1
             pages = self.read_group(date, first)
