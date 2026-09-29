@@ -2190,3 +2190,158 @@ Next:
    - re-running `recheck --auto` for the 17 dates (about 1.1 h);
    - the undated tail through `--continue-undated`: about 15,700 pages, about 70 awake hours,
      on mains power.
+
+### Fix: locate carries on past unreadable probes and steps back by whole groups (2026-09-29, `88d86f2`, not deployed)
+
+This fixes both locate defects in the entry above. It also names a failed date's reasons on the
+recheck's own line. The fix is committed and pushed on `feat/d1-recheck`, but it is **not
+deployed**. The main checkout and the server still run `62146b0`, and `167a3df` is not
+deployed either.
+
+**Defect 1: an unreadable probe decided the date.**
+
+- `locate` now absorbs an `UnreadablePage` from a probe instead of raising it. The page and what
+  it cost are kept in `self.absorbed`, which each search resets.
+- The search carries on from page + 1, which the neighbour read has just shown renders. If the
+  bracket has no room for page + 1, it uses the nearest unread page inside the bracket
+  (`unabsorbed_page`; a tie goes to the later page). If nothing unread is left in the bracket,
+  it hands `high` on to `group_start`.
+- Each absorbed probe still counts against the 16. At most `MAX_UNREADABLE_PROBES` = 2 are
+  absorbed in one search. A third raises as before, with a log line of its own saying so. That
+  limit is a judgement, not a measurement.
+- An absorbed page is never probed again in the same search. It would say no more the second
+  time, and it would cost another 60 s recheck.
+- After an absorbed probe, the next probe waits for a fresh locate window, because the absorbed
+  probe's retries, neighbour read and 60 s wait overrun the window reserved for it. A stop seen
+  in that wait raises `_StopRequested`, and the date leaves no record.
+- **Budget.** `read_budget` adds the cost of an absorbed page that the step-back or the read can
+  reach, from `located − 1 − MAX_BACKSTEPS` to `located + held // 20 + 4`. The page would be
+  paid for a second time.
+- **Too wide.** `refuse_too_wide` also tests the read a re-locate schedules. Before, only the
+  first search's read was refused as `too_large`.
+
+**Defect 2: walking back one page at a time inside a date.**
+
+- A second probe whose page begins on the date the search already met now steps back by that
+  group's held rows, `(held_between + held_on(group)) // 20`.
+- The step is measured from `entered`, the page the search met the group on, and is never
+  shorter than twice the stretch already walked.
+- The undated tail, which holds no dated size, bisects instead. So does a page past the
+  listing's end.
+- A whole-group step that leaves the bracket bisects, even while `low` is still 0.
+- What remains of the page-at-a-time walk is the forward step from a probe short of the date,
+  where this database holds few rows between the two.
+
+**Failed line.** It now names what each attempt answered, for example
+`(500, 500, no response)`, through `describe_statuses`. 2025-11-23's cause went unrecorded for
+lack of this.
+
+**Unchanged:** statuses, exit codes, the CLI and the dry run. `TransientSourceFault` is still not
+caught per date.
+
+Tests (`tests/test_recheck.py`, synthetic fixtures):
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`: **572 tests OK** (536 at
+  `0799b5a`).
+- New tests cover:
+  - absorbed probes, the third one, and never re-probing an absorbed page;
+  - the window wait and the stop inside it;
+  - the per-search reset;
+  - the budget's reach, both ends;
+  - the second search's re-estimate and its `too_large` refusal;
+  - the whole-group step, its doubling floor, and the undated and past-the-end bisection;
+  - `unabsorbed_page`;
+  - the failed line's statuses.
+- Nine pinned request sequences were re-derived for the new search.
+- One test was moved to a new fixture and renamed `..._does_not_probe_it_again`, because a
+  bisection can no longer land on an absorbed page with room to move off it.
+- Two fixtures were changed, so that each still reaches the case its test names.
+
+Review:
+
+- Round 1 was a workflow with one implementer, three review lenses (search correctness,
+  timing/stop/operations, tests and docs), a skeptic per lens, and one fixer. The skeptics
+  confirmed 14 of 15 findings and refuted 1.
+- Round 2 had the same shape: 8 agents. The skeptics confirmed all 11 findings. Among them:
+  - the whole-group step was measured from the probe, which counted the walked pages twice and
+    turned verified dates `unlocated`;
+  - a re-located read was not refused as `too_large`;
+  - the undated tail was still walked a page at a time;
+  - the statistics had been measured against round 1 rather than HEAD;
+  - five test gaps;
+  - `read_budget`'s lower bound;
+  - an unsupported claim about run `ca7a3ce9`.
+- Models: the implementer and fixer were requested as, and ran on, `claude-opus-5` at high
+  effort. The reviewers, skeptics and this session ran on `claude-opus-5-5`.
+
+My own check of the final tree against HEAD `0799b5a`, on synthetic fuzz fixtures in `/tmp`:
+
+- **Fault-free, 4,800 listings.** This includes 1,200 wider listings with 2–6 dates, undated
+  tails, and rows the database is missing or holds that the source lacks.
+  - 246 dates that ran the probe bound out now verify, and none go the other way.
+  - On dates both trees verify, mean requests fall from 23.70 to 22.96 (from 22.10 to 21.37 on
+    the wider set). The largest increase is +6, in 4 cases.
+- **Fault fuzz, 1,500 listings** with broken pages and requests timed into bands:
+  - verified rises from 869 to 929;
+  - invocations ended on the error page fall from 37 to 19;
+  - unlocated falls from 27 to 0;
+  - requests inside a band fall from 129 to 75.
+- **Correction to the commit message:** `too_large` rose from **90** to 120, not from 108.
+  `failed` rose from 64 to 73, mostly among dates HEAD gave up `unreadable`.
+- Five dates HEAD verified are lost. I replayed each one:
+  - **Three to `failed`.** A second broken page lies beside the first, or past the listing's
+    end, so the neighbour read fails. Both trees share that policy; the new search only probes
+    different pages.
+  - **One to `too_large`.** The widened budget counts an absorbed page that the step-back could
+    reach but never reads. That takes the estimate to exactly 1,500 s. The effect is
+    conservative, and live it matters only within about 200 s of the limit.
+  - **One to the error page.** A 70 s-per-request client meets a group that begins exactly on
+    a page boundary. The whole-group step from `entered` overshoots the group's head, and
+    bisecting back takes 8 probes where HEAD took 3. The first search's window, sized from the
+    15 s seed, then runs into a band.
+- The fixtures over-represent both shapes:
+  - every fixture group is a multiple of the 4-row page, so every group starts on a page
+    boundary, where about one source group in twenty would;
+  - broken pages are far denser than the 15 unreadable dates over 12,000+ pages.
+- `docs/SOURCES.md` records these figures and trade-offs.
+
+Open items:
+
+- The low side still steps forward by `held_between // 20`, a page at a time where the database
+  holds few rows between.
+- `read_estimate` understates a read where the source holds far more rows than the database.
+- `read_page`'s 60 s give-up recheck is not scheduled against the bands.
+- The first locate is sized from the 15 s seed, which is too short for a client much slower
+  than the live 7–11 s a request.
+- A group that begins exactly on a page boundary, met on its second page, costs extra probes.
+- The first guess's 73–105-page shortfall is still unexplained.
+
+Deploy (needs operator approval, and only while no recheck or collector is running). It
+fast-forwards the main checkout over both `167a3df` and `88d86f2`:
+
+```
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+git fetch origin && git merge --ff-only origin/feat/d1-recheck && git push origin build/initial-platform
+python3 -B -m unittest discover -s tests -p 'test_*.py' -q
+```
+
+No server restart is needed, because nothing under `server/` or `src/` changed.
+
+Restart state (10:43Z):
+
+- Nothing collects or rechecks.
+- Coverage run `979e18b8` rests at committed page 12,205 with frontier 2026-09-27.
+  `--continue-undated` resumes it.
+- The server (PID 76148) runs `62146b0` code from the main checkout, which is at `5a54d95`.
+- The machine is now on mains power: AC, 99%, finishing charge.
+
+Next (each needs the operator's approval):
+
+1. Deploy `167a3df` and `88d86f2` with the commands above, while nothing runs.
+2. Re-run `recheck --auto` for the 17 dates (about 1.1 h). Start with
+   `python3 -B -s -m ingestion recheck --auto --dry-run`, then run
+   `caffeinate -is python3 -u -B -s -m ingestion recheck --auto >> data/research/recheck.log 2>&1`.
+3. The undated tail through `--continue-undated`: about 15,700 pages and about 70 awake hours.
+   It needs mains power, the lid open and a stable network.
+4. Later: check the date bounds against advertised counts, geocode, and write the final docs and
+   PR.
