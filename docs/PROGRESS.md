@@ -2345,3 +2345,204 @@ Next (each needs the operator's approval):
    It needs mains power, the lid open and a stable network.
 4. Later: check the date bounds against advertised counts, geocode, and write the final docs and
    PR.
+
+### Coverage audit: the dated range is continuous, and nine public statements mislead (2026-09-29, 18:20Z)
+
+This entry covers the plan item "verify actual loaded date bounds and gaps". It was read-only:
+the database was opened `mode=ro`, `/api/meta` was read a few times, and no ingestion command
+ran and no process was signalled. Nothing is deployed and nothing changed in code.
+
+**How it ran.** Workflow `wf_98ae4e98-057` used 8 agents: four auditors (dates, mapping, public
+claims in the API and UI, and the recheck) and one skeptic per audit. Each skeptic re-ran the
+figures and tried to refute each finding. All of them inherited this session's model,
+`claude-opus-5-5`. The skeptics confirmed 17 of 30 findings. Below, "skeptic-raised" marks
+points a skeptic added that nobody checked a second time.
+
+Measured, and reproduced by the skeptics:
+
+- **Find My Car:** 242,038 rows, of which 241,476 are dated and 562 undated.
+  - Every day from 2022-11-12 to 2026-09-27 has rows: 1,416 of 1,416.
+  - The last 14 days are 1.004 of a same-weekday baseline, or 0.984 against an 8-week
+    same-weekday mean. Either way, there is no recent shortfall.
+- **Contiguous starts:**
+  - PVTTOW from 2022-11-12.
+  - TOW from 2024-07-19, 801 of 801 days.
+  - Before 2022-11-12 there are only 1,326 rows, on 1,021 of 11,398 days.
+  - The 1991-08-29 lower bound is one CTYTAG row. The earliest TOW is 2000-01-06 and the
+    earliest PVTTOW is 2013-12-28.
+- **The frontier day, 2026-09-27,** holds 64 rows. All were read 07:50:37–07:51:27Z, about 02:50
+  CDT. No Find My Car row is dated later.
+- **Crimes:** 447,609 rows, dated 2001-01-01 to 2026-09-11. The last run was `4d6304e6` on
+  2026-09-21, and nothing is dated after 09-11, 18 days ago.
+- **Undated rows:** the 562 loaded are about 0.18% of the roughly 313,688 advertised (the per-type
+  sum of 2026-09-21).
+  - Loaded against advertised, by type: STLVEH 76 / 178,524, REPOSS 325 / 72,224, STLPLT
+    101 / 21,889, CTYTAG 16 / 16,408, LSTPLT 20 / 10,974, SIRVEH 20 / 227.
+  - FLNYVEH and FRGNREC are not loaded at all.
+- **Unmapped Find My Car rows:** 4,990.
+  - 706 have a block that already has a centroid. They wait only on a geocode pass. The last pass
+    ran at 2026-09-27T07:57:24Z, with the coverage run's final chunk.
+  - 3,796 have no centroid.
+  - 488 have no parsable block.
+  - All 710 rows first seen since that pass are unmapped.
+- **Crime rows at a block centroid:** 3,389 (0.76%) have no published coordinates and are drawn at
+  a derived block centroid.
+- **Recheck state** matches the entry at 2026-09-29 00:50Z:
+  - 209 dates offered and 192 verified.
+  - 15 unreadable, 1 failed (2025-11-23) and 1 unlocated (2026-09-06).
+  - 1,344 is the sum of the cursors' `new`; 1,506 rows were first seen inside the recheck
+    windows.
+  - The 17-date plan reconstructs to 3,645 held, 190 pages, 275 requests and 4,125 s.
+- **Blank-pass skipped pages:** the 49 in `979e18b8`'s cursor split three ways.
+  - 2 fell inside a verified date's re-read: pages 7,224 and 9,358.
+  - 14 are on open target dates.
+  - 33 are on dates the band-only recheck never targets. Examples: 2025-05-13, 2025-08-09,
+    2025-12-11, 2026-01-23, 2026-02-25, 2026-04-14/15, 2026-06-15, 2026-07-18 and 2026-09-26.
+  - About 39% of rows on 2025–26 dates were already held from the TOW pass, so a skip loses about
+    12 net rows. That is roughly 400 rows on the untargeted dates and 560 in all.
+  - The public warning's "up to 1260" bound and the entry at line 1485 disclose the loss.
+    Nothing in the plan recovers it.
+- **Freshness:** the 20,011 Find My Car rows that count as fresh are all rows the 09-28 rechecks
+  re-read. What freshness reflects is which dates a recheck covered.
+
+Confirmed findings, public (API and UI):
+
+1. **The backfill warning is wrong.** It says records after 2026-09-27 are only partially
+   collected, and that recent months are underrepresented.
+   - The text is in `server/catalog.ts:151-161`, `src/lib/backfill.ts:144-156` and
+     `docs/API.md:51`.
+   - The dated range is complete up to the boundary. `crawl.log:509` records "DATED BOUNDARY
+     REACHED at page 12205".
+   - What is left is the undated tail. Dated rows since 2026-09-27 are not collected at all, and
+     finishing the backfill will not collect them either (see the first skeptic-raised point
+     below).
+   - `backfill.ts:25/67` still counts PVTTOW as a pending type.
+2. **The status badge says the run failed.** CPD shows `status: "failed"` with a critical
+   "Coverage run failed" badge. In fact `979e18b8` stopped at the dated boundary by design.
+   - Its `failed/source_fault` comes from chunk 46's :57 rebuild band, which came after page
+     12,205 was committed. No page was lost.
+   - `meta.ts:424-438` projects that exit faithfully. What misleads is the label.
+3. **Run labels carry no scope.** "Latest attempt" (`latestRun`) and "Last completed run"
+   (`lastCompletedAt`) both name the TOW-only DESC pass `61e59c40`, with no scope.
+   - `latestRun` is ordered by `started_at`, but the source-wide run started earlier and ran three
+     days longer.
+   - `PublicRun` (`server/meta.ts:65-75`) has no scope field. Nothing public carries the
+     coverage run's reason, pages or finish.
+4. **The crimes lag text is out of date.** It says "exclude the most recent seven days" and "daily
+   refresh".
+   - The text is in `catalog.ts:101-102`, `shared/schema.sql:31`, `README.md:79` and
+     `MethodologyPanel.tsx:137-138`.
+   - This copy stops at 2026-09-11 and has not been refreshed since 09-21.
+   - Crimes has no freshness TTL, so `staleCount` stays 0.
+5. **The undated count reads as rare.** 562 undated rows are shown without saying that the
+   undated tail is uncollected. So REPOSS, STLPLT, CTYTAG, LSTPLT and SIRVEH read as rare when
+   they are simply not loaded.
+6. **The unmapped wording is wrong for some rows.** The methodology text says "blocks that cannot
+   be matched stay unmapped", and the per-record label says "No usable location".
+   - The text is in `MethodologyPanel.tsx:111-114`, `src/lib/geo.ts:86` and `README.md:105`.
+   - 706 of the 4,990 could be matched now. This is the user-facing side of confirmed operator
+     finding 13.
+7. **Minor: crime coordinates.** The map footnote (`MapPanel.tsx:387-389`) and the methodology
+   bullet say official crime rows use the publisher's coordinates. 3,389 do not.
+8. **Minor: open dates are undisclosed.** The 17 unverified rebuild-affected dates are not
+   disclosed. Four of them are not among the unreadable-pages warning's 48 near-dates:
+   2025-06-14, 2026-03-18, 2026-06-29 and 2026-09-06.
+9. **Minor: stale labels come from recheck coverage.** The stale/fresh labels follow recheck
+   coverage, and the API does not disclose it. The labels are accurate by their documented
+   definition.
+
+Confirmed findings, operator docs:
+
+10. **The README snapshot is out of date.** The "Verified snapshot" (`README.md:129-139`, and the
+    same figures at `docs/SOURCES.md:62`) still gives the 2026-09-20 figures. It is clearly
+    labelled as a snapshot, but it says "174 CPD rows" and "not three years of tow history",
+    and both are now wrong.
+11. **Overstated history.** `SOURCES.md:159` says a traversal "yields decades of tow history". It
+    should give the contiguous starts above.
+    - `SOURCES.md:221-223` still states the boundary as 12,126 dated pages plus 15,755 undated.
+      The boundary was reached at 12,205.
+12. **The boundary line overclaims.** The line says "every dated record is collected"
+    (`traverse.py:490-493`). The recheck later added 710 dated rows, dated 2025-06-14 to
+    2026-09-21. That line is a stop condition, not a completeness check.
+13. **The recheck never geocodes.** `recheck.py` has no geocode call and `recheck` has no
+    `--geocode` flag. The only automatic pass is the traverse driver's, which runs after a chunk
+    that advances.
+    - No recheck entry or `SOURCES.md` section says so.
+    - Line 769's "the remaining gap is entirely rows waiting on the next geocode pass" is wrong:
+      those 369 rows have no centroid (269) or no block (100). This point is skeptic-raised.
+14. **The Next list leaves out 47 unrecovered skipped pages.** It reads as if the 17 open dates
+    were the dated range's only repair work.
+
+Refuted, among others:
+
+- The 2026-09-27 end bound, which is a correct bound and makes no completeness claim.
+- The README mapped figures, which are labelled as a snapshot.
+- The historic mapped percentages in PROGRESS, which were right when measured.
+- The FilterPanel undated number.
+- "Tow collected across every date".
+- The budget and pages-committed labels, and `lastUpdated`.
+- The 1,610 in `WhyTowsLookLow`, which was exact on 23 September.
+- The `API.md:45` rationale.
+- The claim that no indicator shows crimes aging.
+- The 1,344 figure, and the skip warning's bound.
+- The schema reason comment. It already lists `source_fault`; only `no_results` and
+  `dates_unverified` are missing.
+
+Skeptic-raised, not re-verified, with consequences for the plan:
+
+- **The dated data is frozen at 2026-09-27, about 02:51 CDT.** `--continue-undated` resumes at page
+  12,205. The listing sorts ascending with undated rows last, so each new dated tow lands before
+  that page, and the tail pass never reads it. The recheck skips the frontier date by design
+  (`recheck.py:378-380`). Collecting 2026-09-27 onward needs a separate dated pass.
+- **The tail is not stable.** `SOURCES.md:165` says "Sorted ASC, new rows append past the end and
+  pages already traversed keep their contents". That does not hold in the undated tail.
+  - New dated rows, about 200–340 a day, push the tail forward by 10–17 pages a day. That gives
+    repeats, which are harmless.
+  - Dated rows that drop out upstream pull the tail back, and undated rows are then skipped.
+  - At about 7.7 wall days, this matters for the tail decision.
+- **The 17-date re-run will probably verify at most about 3 dates**: 2026-06-29, 2026-09-06 and
+  2025-11-23.
+  - 14 of the 15 unreadable dates failed on a page of their own date. Repeat reads failed every
+    time, for example 2025-05-10 in 3 of 3 attempts.
+  - `88d86f2` changes only the locating reads, not how a date's own pages are read. The re-run
+    is still cheap, and partial reads still recover rows (90 so far on the open dates).
+- **The first guess's shortfall has a likely cause: duplicate listings.** The database stores each
+  record once.
+  - The coverage cursor counts 1,570 repeats from page 4,186, about 78 pages. Skip losses account
+    for about 28 more.
+  - So `SOURCES.md`'s "because the source holds rows this database does not" is largely wrong.
+  - Page-anchor brackets are inflated by about 1.1 duplicates per day of span, so the open dates'
+    likely shortfall is about 150 rows, not up to 400.
+- **The default map is a narrow slice.**
+  - It draws the newest 3,000 mapped rows (`server/query.ts:241, :357`). Today all of them are
+    Find My Car tows dated 2026-09-16..27, so it shows no official theft report.
+  - Find My Car rows sit on centroids, so the 3,000 markers fall on 1,509 positions, up to 72 on
+    one spot.
+  - Nothing says the sample is the newest records, or that markers stack.
+
+Restart state (18:20Z):
+
+- Nothing collects or rechecks.
+- The main checkout and the server (PID 76148) are at `5a54d95`, running `62146b0` code.
+  `167a3df` and `88d86f2` are not deployed.
+- Coverage run `979e18b8` rests at committed page 12,205, frontier 2026-09-27.
+- The machine is on battery: 89%, discharging.
+- Audit scratch is in `/tmp/cva_audit/` (not kept).
+
+Next (each needs the operator's approval unless marked otherwise):
+
+1. Deploy `167a3df` and `88d86f2` with the commands in the entry above.
+2. Run a geocode pass: `python3 -B -s -m ingestion geocode`. It is local SQL, about 1.5 s, but it
+   writes the database. It maps the 706 matchable rows.
+3. Correct public findings 1–9 and operator findings 10–14 on `feat/d1-recheck`. This is code and
+   docs work for review; it has no effect until deployed. Deploying it needs a server restart,
+   because `server/` and `src/` change.
+4. Re-run `recheck --auto` for the 17 dates, as in the entry above. Expect few to verify.
+5. Refresh crimes past 2026-09-11.
+6. Before the undated tail, decide two things:
+   - how to handle the tail's drift;
+   - how 2026-09-27 onward gets collected, for example a dated pass that starts just below page
+     12,205.
+7. Then the undated tail through `--continue-undated`: about 15,700 pages and about 70 awake hours,
+   on mains power.
+8. Later: decide whether to target the 33 untargeted skip dates. Most such reads end unreadable.
