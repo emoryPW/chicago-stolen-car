@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
-import { createApp } from '../../server/app';
+import { createApp, type AppOptions } from '../../server/app';
 import type { Config } from '../../server/config';
 import { openDatabase } from '../../server/db';
 
@@ -162,8 +162,12 @@ export interface RunningServer {
   close: () => Promise<void>;
 }
 
-export async function startServer(db: DatabaseSync, config: Config): Promise<RunningServer> {
-  const server = createApp(db, config).listen(0, '127.0.0.1');
+export async function startServer(
+  db: DatabaseSync,
+  config: Config,
+  options: AppOptions = {},
+): Promise<RunningServer> {
+  const server = createApp(db, config, options).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const { port } = server.address() as AddressInfo;
   return {

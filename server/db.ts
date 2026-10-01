@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { schemaPath } from './config';
+import type { ReadCache } from './cache';
 
 export type Row = Record<string, unknown>;
 
@@ -42,11 +43,32 @@ function ensurePublicIdSalt(db: DatabaseSync): void {
   );
 }
 
+/** The memo of the read transaction currently open on a connection, if it has one. */
+let active: { db: DatabaseSync; cache: ReadCache } | null = null;
+
+export function activeCache(db: DatabaseSync): ReadCache | null {
+  return active !== null && active.db === db ? active.cache : null;
+}
+
+/** Rows of a pure read. Inside a cached readSnapshot they may come from the memo, frozen. */
 export function all(db: DatabaseSync, sql: string, params: unknown[] = []): Row[] {
-  return db.prepare(sql).all(...(params as never[])) as unknown as Row[];
+  const cache = activeCache(db);
+  if (cache) return cache.read('all', sql, params, () => allFresh(db, sql, params)) as Row[];
+  return allFresh(db, sql, params);
 }
 
 export function get(db: DatabaseSync, sql: string, params: unknown[] = []): Row | undefined {
+  const cache = activeCache(db);
+  if (cache) return cache.read('get', sql, params, () => getFresh(db, sql, params)) as Row | undefined;
+  return getFresh(db, sql, params);
+}
+
+/** Never memoized: for statements whose parameters change with the clock. */
+export function allFresh(db: DatabaseSync, sql: string, params: unknown[] = []): Row[] {
+  return db.prepare(sql).all(...(params as never[])) as unknown as Row[];
+}
+
+export function getFresh(db: DatabaseSync, sql: string, params: unknown[] = []): Row | undefined {
   return db.prepare(sql).get(...(params as never[])) as unknown as Row | undefined;
 }
 
@@ -54,10 +76,27 @@ export function get(db: DatabaseSync, sql: string, params: unknown[] = []): Row 
  * Runs `fn` inside one deferred read transaction so every query in a single response sees
  * the same snapshot, even while an ingestion run commits pages.
  */
-export function readSnapshot<T>(db: DatabaseSync, fn: () => T): T {
+export function readSnapshot<T>(db: DatabaseSync, fn: () => T, cache?: ReadCache): T {
   db.exec('BEGIN');
+  const previous = active;
   try {
-    const result = fn();
+    if (cache) {
+      // First statement of the transaction: it opens the snapshot the key describes.
+      cache.sync();
+      active = { db, cache };
+    }
+    let result: T;
+    try {
+      // `active` is process-global: fn MUST be synchronous, or another request could run
+      // while it is set and read this transaction's memo. readSnapshot is the only entry point
+      // to the memo; a hand-written BEGIN is simply never memoized.
+      result = fn();
+      if (cache && result !== null && typeof (result as { then?: unknown }).then === 'function') {
+        throw new Error('readSnapshot callbacks must be synchronous');
+      }
+    } finally {
+      active = previous;
+    }
     db.exec('COMMIT');
     return result;
   } catch (error) {

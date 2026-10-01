@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { all, get, num, str, type Row } from './db';
+import { activeCache, all, get, getFresh, num, str, type Row } from './db';
 import type { Config } from './config';
 import {
   CPD_SOURCE_ID,
@@ -592,6 +592,33 @@ function coverageNote(coverage: string, entry: LedgerEntry | null): string {
   return `${coverage} The coverage run last ended ${ended}, ${entry.run.status}/${entry.run.reason}.`;
 }
 
+const STALE_COUNT_SQL = 'SELECT COUNT(*) AS c FROM events WHERE source_id = ? AND last_seen_at < ?';
+const STALE_BETWEEN_SQL =
+  'SELECT COUNT(*) AS c FROM events WHERE source_id = ? AND last_seen_at >= ? AND last_seen_at < ?';
+
+/**
+ * Rows of `sourceId` whose last observation is older than `cutoff`. The cutoff moves every
+ * second, so it is never memoized as a statement. Within one data key the count is carried
+ * from the previous cutoff and corrected by the rows between the two cutoffs (an index range
+ * on idx_events_last_seen), which is exactly the full count: #(x < b) = #(x < a) + #(a <= x < b).
+ */
+function staleCountAt(db: DatabaseSync, sourceId: string, cutoff: string): number {
+  const full = () => num(getFresh(db, STALE_COUNT_SQL, [sourceId, cutoff])?.c);
+  const cache = activeCache(db);
+  if (!cache) return full();
+  const memo = cache.slot(`staleCount\u0000${sourceId}`, () => ({ cutoff: null as string | null, count: 0 }));
+  if (memo.cutoff === null) {
+    memo.count = full();
+  } else if (memo.cutoff !== cutoff) {
+    const forward = cutoff > memo.cutoff;
+    const [lo, hi] = forward ? [memo.cutoff, cutoff] : [cutoff, memo.cutoff];
+    const between = num(getFresh(db, STALE_BETWEEN_SQL, [sourceId, lo, hi])?.c);
+    memo.count += forward ? between : -between;
+  }
+  memo.cutoff = cutoff;
+  return memo.count;
+}
+
 export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, now: Date): SourceMeta {
   const filters = sourceFilters(source.id);
   const raw = buildWhere(filters, 'records');
@@ -608,12 +635,7 @@ export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, 
     const cutoff = new Date(now.getTime() - source.freshnessTtlSeconds * 1000)
       .toISOString()
       .replace(/\.\d{3}Z$/, 'Z');
-    staleCount = num(
-      get(db, 'SELECT COUNT(*) AS c FROM events WHERE source_id = ? AND last_seen_at < ?', [
-        source.id,
-        cutoff,
-      ])?.c,
-    );
+    staleCount = staleCountAt(db, source.id, cutoff);
   }
 
   const entries = runLedger(db, source.id, config, now);

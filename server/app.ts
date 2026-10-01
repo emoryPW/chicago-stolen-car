@@ -4,6 +4,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config';
 import { readSnapshot } from './db';
+import { ReadCache } from './cache';
 import { buildMeta, buildWarnings, listSources, serializeContext } from './meta';
 import {
   buildFacetWhere,
@@ -40,8 +41,14 @@ function route(handler: Handler) {
   };
 }
 
-export function createApp(db: DatabaseSync, config: Config): express.Express {
+export interface AppOptions {
+  /** The memo of pure reads for this connection; false turns it off (tests compare both). */
+  readCache?: ReadCache | false;
+}
+
+export function createApp(db: DatabaseSync, config: Config, options: AppOptions = {}): express.Express {
   const app = express();
+  const cache = options.readCache === false ? undefined : (options.readCache ?? new ReadCache(db));
   app.disable('x-powered-by');
 
   const knownSourceIds = () => listSources(db, config).map((source) => source.id);
@@ -59,7 +66,7 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
   app.get(
     '/api/meta',
     route((_req, res) => {
-      const body = readSnapshot(db, () => buildMeta(db, config));
+      const body = readSnapshot(db, () => buildMeta(db, config), cache);
       res.json(body);
     }),
   );
@@ -80,7 +87,7 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
           counting: counting(db, filters, filters.view),
           warnings: buildWarnings(db, filters, filters.view, config, now),
         };
-      });
+      }, cache);
       res.json(body);
     }),
   );
@@ -103,7 +110,7 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
           counting: counting(db, filters, filters.view),
           warnings: buildWarnings(db, filters, filters.view, config, now),
         };
-      });
+      }, cache);
       res.json(body);
     }),
   );
@@ -143,7 +150,7 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
           points: listMapPoints(db, where, ctx, total),
           cells: [],
         };
-      });
+      }, cache);
       res.json(body);
     }),
   );
