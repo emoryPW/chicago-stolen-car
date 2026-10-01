@@ -35,6 +35,7 @@ from ingestion.db import (
     find_resumable_run,
     latest_run,
     signature_scope,
+    start_run,
     stored_signature,
     upsert_event,
 )
@@ -56,16 +57,21 @@ from ingestion.recheck import (
     candidate_dates,
     coverage_first_seen,
     coverage_run,
+    day_iso,
+    day_number,
     describe_statuses,
     epoch_seconds,
     in_band,
     locate_estimate,
     read_estimate,
+    recent_dates,
     recheck,
     recheck_signature,
     resolve_dates,
     seconds_until_clear,
+    settled_dates,
     unabsorbed_page,
+    unverified_attempts,
     verified_dates,
 )
 
@@ -112,7 +118,10 @@ def tow_date(iso):
 
 
 def source_row(index, iso):
-    """One fabricated source row in the shape the parser hands to ``to_record``."""
+    """One fabricated source row in the shape the parser hands to ``to_record``.
+
+    An iso of None is an undated row, listed after every dated one.
+    """
     return {
         "record_type": "TOW",
         "rd_number": "SYNTHRD{:06d}".format(index),
@@ -124,21 +133,22 @@ def source_row(index, iso):
         "vehicle_make": "TSTM",
         "top_color": "GRAY",
         "bottom_color": "",
-        "tow_date": tow_date(iso),
+        "tow_date": tow_date(iso) if iso else "",
         "tow_occurrence": "{}05 N EXAMPLE AVE".format(2200 + index),
         "pound_location": "",
     }
 
 
-def listing(*groups):
+def listing(*groups, start=1):
     """An ordered listing: (iso date, row count) per tow date, oldest first.
 
-    Row numbers run across the whole listing, so every row has its own identity.
+    Row numbers run across the whole listing, so every row has its own identity. ``start`` gives
+    rows added to a listing later identities of their own.
     """
     rows = []
     for iso, count in groups:
         for _ in range(count):
-            rows.append(source_row(len(rows) + 1, iso))
+            rows.append(source_row(start + len(rows), iso))
     return rows
 
 
@@ -2398,6 +2408,362 @@ class PrivacyTests(RecheckTestCase):
         self.assertEqual(cursor["totals"]["dates"], 1)
 
 
+class RecentWindowTests(unittest.TestCase):
+    """Which dates a refresh past the frontier reads: pure functions, no database."""
+
+    def test_nothing_settled_reads_the_lookback_and_the_frontier_date(self):
+        self.assertEqual(
+            recent_dates("2026-09-27", "2026-09-30", set(), 7),
+            ["2026-09-23", "2026-09-24", "2026-09-25", "2026-09-26", "2026-09-27",
+             "2026-09-28", "2026-09-29", "2026-09-30"],
+        )
+
+    def test_settled_dates_before_the_lookback_are_not_read_again(self):
+        dates = recent_dates("2026-09-27", "2026-10-15", {"2026-09-27", "2026-09-28"}, 7)
+        self.assertEqual(dates[0], "2026-09-29")
+        self.assertEqual(dates[-1], "2026-10-15")
+        self.assertEqual(len(dates), 17)
+
+    def test_a_settled_date_inside_the_lookback_is_still_read(self):
+        dates = recent_dates("2026-09-27", "2026-09-30", {"2026-09-28"}, 7)
+        self.assertIn("2026-09-28", dates)
+
+    def test_a_settled_date_between_unsettled_ones_is_skipped(self):
+        dates = recent_dates("2026-09-01", "2026-09-30", {"2026-09-02"}, 7)
+        self.assertNotIn("2026-09-02", dates)
+        self.assertIn("2026-09-01", dates)
+        self.assertIn("2026-09-03", dates)
+
+    def test_a_lookback_of_nought_reads_the_frontier_date_through_today(self):
+        self.assertEqual(
+            recent_dates("2026-09-27", "2026-09-30", set(), 0),
+            ["2026-09-27", "2026-09-28", "2026-09-29", "2026-09-30"],
+        )
+        self.assertEqual(
+            recent_dates("2026-09-27", "2026-09-30", {"2026-09-27"}, 0),
+            ["2026-09-28", "2026-09-29", "2026-09-30"],
+        )
+
+    def test_a_frontier_after_today_reads_only_the_lookback(self):
+        self.assertEqual(
+            recent_dates("2026-10-05", "2026-09-30", set(), 2),
+            ["2026-09-28", "2026-09-29", "2026-09-30"],
+        )
+
+    def test_a_retired_date_is_not_offered_but_a_recent_one_always_is(self):
+        dates = recent_dates(
+            "2026-09-27", "2026-09-30", set(), 1, retired={"2026-09-28", "2026-09-30"}
+        )
+        self.assertNotIn("2026-09-28", dates)
+        self.assertIn("2026-09-30", dates)
+
+    def test_day_numbers_round_trip_across_a_leap_day(self):
+        self.assertEqual(day_iso(day_number("2028-02-28") + 1), "2028-02-29")
+        self.assertEqual(day_iso(day_number("2026-09-27")), "2026-09-27")
+        with self.assertRaises(ValueError):
+            day_number("not a date")
+
+
+def add_ledger_run(conn, started, dates):
+    """A stored recheck run that began at ``started`` and left {date: status} behind."""
+    with mock.patch("ingestion.db.utcnow", lambda: started):
+        run = start_run(conn, CPD_SOURCE_ID, recheck_signature())
+    cursor = {"dates": {date: {"status": status} for date, status in dates.items()}}
+    conn.execute("UPDATE import_runs SET cursor = ? WHERE id = ?", (json.dumps(cursor), run.id))
+    return run.id
+
+
+class SettledDatesTests(RecheckTestCase):
+    def test_only_a_verified_date_at_least_the_lookback_old_is_settled(self):
+        add_ledger_run(
+            self.conn,
+            "2026-09-30T15:00:00Z",
+            {"2026-09-20": STATUS_VERIFIED, "2026-09-27": STATUS_VERIFIED,
+             "2026-09-19": STATUS_UNVERIFIED},
+        )
+        self.assertEqual(settled_dates(self.conn, 7), {"2026-09-20"})
+
+    def test_the_age_is_counted_in_chicago_days(self):
+        # 03:00Z is still the evening of the 3rd in Chicago; 06:00Z is the 4th.
+        add_ledger_run(self.conn, "2026-10-04T03:00:00Z", {"2026-09-27": STATUS_VERIFIED})
+        self.assertEqual(settled_dates(self.conn, 7), set())
+        add_ledger_run(self.conn, "2026-10-04T06:00:00Z", {"2026-09-27": STATUS_VERIFIED})
+        self.assertEqual(settled_dates(self.conn, 7), {"2026-09-27"})
+
+    def test_a_run_that_is_not_a_recheck_settles_nothing(self):
+        with mock.patch("ingestion.db.utcnow", lambda: "2026-09-30T15:00:00Z"):
+            run = start_run(self.conn, CPD_SOURCE_ID, cpd_signature("", "ASC"))
+        self.conn.execute(
+            "UPDATE import_runs SET cursor = ? WHERE id = ?",
+            (json.dumps({"dates": {"2026-09-20": {"status": STATUS_VERIFIED}}}), run.id),
+        )
+        self.assertEqual(settled_dates(self.conn, 7), set())
+
+    def test_a_malformed_date_key_is_passed_over(self):
+        add_ledger_run(
+            self.conn,
+            "2026-09-30T15:00:00Z",
+            {"not-a-date": STATUS_VERIFIED, "2026-09-20": STATUS_VERIFIED},
+        )
+        self.assertEqual(settled_dates(self.conn, 7), {"2026-09-20"})
+
+
+class UnverifiedAttemptsTests(RecheckTestCase):
+    def test_each_run_that_ended_a_date_without_a_verification_counts_once(self):
+        for started, status in (
+            ("2026-09-26T10:00:00Z", STATUS_UNREADABLE),
+            ("2026-09-27T10:00:00Z", STATUS_UNVERIFIED),
+            ("2026-09-28T10:00:00Z", STATUS_UNLOCATED),
+        ):
+            add_ledger_run(self.conn, started, {"2026-09-26": status})
+        self.assertEqual(unverified_attempts(self.conn), {"2026-09-26": 3})
+
+    def test_a_failed_run_says_nothing_about_the_date(self):
+        for day in ("26", "27", "28"):
+            add_ledger_run(
+                self.conn, "2026-09-{}T10:00:00Z".format(day), {"2026-09-26": STATUS_FAILED}
+            )
+        self.assertEqual(unverified_attempts(self.conn).get("2026-09-26", 0), 0)
+
+    def test_a_failed_run_between_two_others_neither_adds_nor_resets(self):
+        for started, status in (
+            ("2026-09-26T10:00:00Z", STATUS_UNREADABLE),
+            ("2026-09-27T10:00:00Z", STATUS_FAILED),
+            ("2026-09-28T10:00:00Z", STATUS_UNREADABLE),
+        ):
+            add_ledger_run(self.conn, started, {"2026-09-26": status})
+        self.assertEqual(unverified_attempts(self.conn)["2026-09-26"], 2)
+
+    def test_a_verified_read_starts_the_count_again(self):
+        for started, status in (
+            ("2026-09-26T10:00:00Z", STATUS_UNREADABLE),
+            ("2026-09-27T10:00:00Z", STATUS_UNREADABLE),
+            ("2026-09-28T10:00:00Z", STATUS_VERIFIED),
+            ("2026-09-29T10:00:00Z", STATUS_UNREADABLE),
+        ):
+            add_ledger_run(self.conn, started, {"2026-09-26": status})
+        self.assertEqual(unverified_attempts(self.conn), {"2026-09-26": 1})
+
+    def test_a_record_with_no_status_counts_for_nothing(self):
+        add_ledger_run(self.conn, "2026-09-26T10:00:00Z", {"2026-09-26": None})
+        self.assertEqual(unverified_attempts(self.conn).get("2026-09-26", 0), 0)
+
+
+class RecentResolutionTests(TraversalTestCase):
+    def paused_at_the_boundary(self):
+        """A traversal whose last committed page is all undated, as the live one paused."""
+        rows = listing(("2026-09-20", 4), ("2026-09-21", 4), ("2026-09-22", 2), (None, 10))
+        summary = self.traverse_pages(FakeSource(rows), max_pages=4)
+        return rows, summary["run_id"]
+
+    def test_the_dates_run_from_the_frontier_through_today(self):
+        _, run_id = self.paused_at_the_boundary()
+        self.assertEqual(
+            resolve_dates(self.conn, recent=True, lookback=2),
+            (["2026-09-22", "2026-09-23", "2026-09-24", "2026-09-25"], run_id),
+        )
+
+    def test_a_traversal_short_of_the_boundary_is_refused(self):
+        rows = listing(("2026-09-20", 4), ("2026-09-21", 4), ("2026-09-22", 2), (None, 10))
+        self.traverse_pages(FakeSource(rows), max_pages=2)
+        with self.assertRaises(recheck_module.NoCoverageRun) as raised:
+            resolve_dates(self.conn, recent=True, lookback=2)
+        self.assertIn("dated boundary", str(raised.exception))
+
+    def test_a_limit_keeps_the_oldest_dates(self):
+        self.paused_at_the_boundary()
+        self.assertEqual(
+            resolve_dates(self.conn, recent=True, lookback=2, limit=2)[0],
+            ["2026-09-22", "2026-09-23"],
+        )
+
+    def test_the_derivation_without_recent_is_what_it_was(self):
+        self.paused_at_the_boundary()
+        run = coverage_run(self.conn)
+        self.assertEqual(
+            resolve_dates(self.conn)[0],
+            candidate_dates(
+                coverage_first_seen(self.conn, run),
+                run.cursor.get("frontier_date"),
+                verified_dates(self.conn),
+            ),
+        )
+
+    def test_a_date_past_the_frontier_that_keeps_ending_unverified_is_retired(self):
+        self.paused_at_the_boundary()
+        for day in ("26", "27", "28"):
+            add_ledger_run(
+                self.conn, "2026-09-{}T10:00:00Z".format(day), {"2026-09-22": STATUS_UNREADABLE}
+            )
+        # One short of the bound, and one the lookback still covers: both stay on the list.
+        for day in ("26", "27"):
+            add_ledger_run(
+                self.conn,
+                "2026-09-{}T11:00:00Z".format(day),
+                {"2026-09-23": STATUS_UNVERIFIED, "2026-09-25": STATUS_UNREADABLE},
+            )
+        add_ledger_run(self.conn, "2026-09-28T11:00:00Z", {"2026-09-25": STATUS_UNREADABLE})
+        targets, retired, _ = recheck_module.resolve_recent(self.conn, lookback=1)
+        self.assertEqual(retired, ["2026-09-22"])
+        self.assertEqual(targets, ["2026-09-23", "2026-09-24", "2026-09-25"])
+        # An explicit date is never retired.
+        self.assertEqual(resolve_dates(self.conn, ["2026-09-22"])[0], ["2026-09-22"])
+
+    def test_a_date_past_the_lookback_that_only_failed_is_not_retired(self):
+        self.paused_at_the_boundary()
+        for day in ("26", "27", "28"):
+            add_ledger_run(
+                self.conn, "2026-09-{}T10:00:00Z".format(day), {"2026-09-22": STATUS_FAILED}
+            )
+        targets, retired, _ = recheck_module.resolve_recent(self.conn, lookback=1)
+        self.assertEqual(retired, [])
+        self.assertIn("2026-09-22", targets)
+
+
+class RecentReadTests(TraversalTestCase):
+    def grown_listing(self, rows, with_last=True):
+        """The source some days on: new tows dated past the traversal's frontier."""
+        groups = [("2026-09-22", 3), ("2026-09-23", 6), ("2026-09-24", 7)]
+        if with_last:
+            groups.append(("2026-09-25", 3))
+        return rows[:10] + listing(*groups, start=1000) + rows[10:]
+
+    def paused(self):
+        rows = listing(("2026-09-20", 4), ("2026-09-21", 4), ("2026-09-22", 2), (None, 10))
+        summary = self.traverse_pages(FakeSource(rows), max_pages=4)
+        return rows, summary["run_id"]
+
+    def test_tows_dated_past_the_frontier_are_read_whole_and_verified(self):
+        rows, coverage = self.paused()
+        before = self.run_row(coverage)["cursor"]
+        self.iso.tick()
+        summary = self.run_recheck(
+            FakeSource(self.grown_listing(rows), self.clock), None, recent=True, lookback=2
+        )
+        self.assertEqual(summary["status"], "complete")
+        self.assertEqual(summary["coverage_run"], coverage)
+        for date, held in (("2026-09-22", 5), ("2026-09-23", 6), ("2026-09-24", 7),
+                           ("2026-09-25", 3)):
+            self.assertEqual(summary["dates"][date]["status"], STATUS_VERIFIED, date)
+            self.assertEqual(self.held(date), held, date)
+        expected = {"lookback": 2, "through": "2026-09-25", "floor_rows": 4, "retired": 0}
+        self.assertEqual(summary["recent"], expected)
+        self.assertEqual(self.cursor(summary["run_id"])["recent"], expected)
+        # The traversal is left exactly as it was, and is still what resumes and reports.
+        self.assertEqual(self.run_row(coverage)["cursor"], before)
+        self.assertEqual(find_resumable_run(self.conn, CPD_SOURCE_ID, "")["id"], coverage)
+        self.assertEqual(traverse.run_state(self.db, "", "ASC")["run_id"], coverage)
+
+    def test_a_date_with_no_rows_yet_verifies_empty(self):
+        rows, _ = self.paused()
+        summary = self.run_recheck(
+            FakeSource(self.grown_listing(rows, with_last=False), self.clock),
+            None, recent=True, lookback=2,
+        )
+        empty = summary["dates"]["2026-09-25"]
+        self.assertEqual(empty["status"], STATUS_VERIFIED)
+        self.assertEqual((empty["served"], empty["new"]), (0, 0))
+
+    def test_a_resume_after_a_refresh_counts_the_refreshed_rows_as_already_held(self):
+        rows, coverage = self.paused()
+        grown = self.grown_listing(rows)
+        self.iso.tick()
+        self.run_recheck(FakeSource(grown, self.clock), None, recent=True, lookback=2)
+        self.iso.tick()
+        # The listing now has dated rows on the pages the traversal had yet to read. It
+        # replays its last page and reads the three after it, every row of which the refresh
+        # wrote while the traversal lay dormant.
+        self.traverse_pages(FakeSource(grown), max_pages=4)
+        cursor = self.cursor(coverage)
+        self.assertEqual(len(cursor["dormant_gaps"]), 1)
+        self.assertEqual(cursor["already_held"], 12)
+        self.assertEqual(cursor["repeats"], 0)
+
+    def floor_setup(self):
+        """A date of 40 rows held, a target of 40 rows not held, and a source that errors in a band."""
+        listed = listing(("2026-09-10", 40), ("2026-09-12", 40), (None, 4))
+        self.hold(listed[:40])
+        source = FakeSource(listed, self.clock, seconds_per_request=30.0)
+        source.errors_in_band = True
+        # Far enough into the clear window that the unfloored estimate (six requests) fits in
+        # what is left of it and the floored one (sixteen) does not, while the real read does not.
+        self.clock.value = float(BAND_START_SECOND + BAND_SECONDS + 1100)
+        return source
+
+    def test_the_floor_waits_for_a_window_the_read_fits_in(self):
+        source = self.floor_setup()
+        summary = self.run_recheck(source, ["2026-09-12"], recent=True, lookback=2)
+        self.assertEqual(summary["recent"]["floor_rows"], 40)
+        self.assertEqual(summary["dates"]["2026-09-12"]["status"], STATUS_VERIFIED)
+        self.assertNoRequestInsideABand(source)
+
+    def test_without_the_floor_the_same_read_runs_into_a_rebuild(self):
+        source = self.floor_setup()
+        with mock.patch("ingestion.recheck.day_rows_ceiling", lambda conn, before, days=90: 0):
+            with self.assertRaises(cpd.TransientSourceFault):
+                self.run_recheck(source, ["2026-09-12"], recent=True, lookback=2)
+
+    def test_no_identifier_reaches_a_log_line_or_the_cursor(self):
+        rows, _ = self.paused()
+        summary = self.run_recheck(
+            FakeSource(self.grown_listing(rows), self.clock), None, recent=True, lookback=2
+        )
+        blob = " ".join(
+            [self.logs(), json.dumps(summary, sort_keys=True), self.run_row(summary["run_id"])["cursor"]]
+        ).upper()
+        for private in PRIVATE_STRINGS:
+            self.assertNotIn(private, blob)
+
+    def test_a_retired_date_is_logged_and_counted_in_the_run(self):
+        self.paused()
+        for day in ("26", "27", "28"):
+            add_ledger_run(
+                self.conn, "2026-09-{}T10:00:00Z".format(day), {"2026-09-22": STATUS_UNREADABLE}
+            )
+        summary = self.run_recheck(FakeSource([], self.clock), None, recent=True, lookback=1)
+        self.assertEqual(summary["recent"]["retired"], 1)
+        self.assertNotIn("2026-09-22", summary["dates"])
+        self.assertIn("retired", self.logs())
+        self.assertIn("2026-09-22", self.logs())
+
+
+class PlanFloorTests(RecheckTestCase):
+    def test_a_floor_sizes_a_date_this_database_holds_nothing_of(self):
+        report = recheck_module.plan(self.conn, ["2026-09-24"], floor=12)
+        self.assertEqual(report["dates"], [{"date": "2026-09-24", "held": 0, "pages": 4}])
+        self.assertEqual(report["totals"]["pages"], 4)
+        self.assertEqual(report["totals"]["requests"], 9)
+        self.assertEqual(report["totals"]["floor_rows"], 12)
+
+    def test_without_a_floor_the_totals_are_what_they_were(self):
+        report = recheck_module.plan(self.conn, ["2026-09-24"])
+        self.assertEqual(
+            sorted(report["totals"]),
+            ["dates", "estimated_seconds", "held", "pages", "requests"],
+        )
+
+    def test_a_floor_never_shrinks_a_date_held_more_thickly(self):
+        self.hold(listing(("2026-09-24", 20)))
+        report = recheck_module.plan(self.conn, ["2026-09-24"], floor=8)
+        self.assertEqual(report["dates"][0]["pages"], 6)
+
+    def test_the_retired_count_is_reported_only_when_given(self):
+        report = recheck_module.plan(self.conn, [], floor=0, retired=2)
+        self.assertEqual(report["totals"]["retired"], 2)
+        self.assertNotIn("floor_rows", report["totals"])
+
+
+class ListingFixtureTests(unittest.TestCase):
+    def test_numbering_is_unchanged_by_default_and_start_gives_new_identities(self):
+        # The pinned request sequences of the existing tests depend on this numbering.
+        self.assertEqual(
+            [row["rd_number"] for row in listing(("2023-01-01", 2), ("2023-01-02", 1))],
+            ["SYNTHRD000001", "SYNTHRD000002", "SYNTHRD000003"],
+        )
+        self.assertEqual(listing(("2023-01-01", 1), start=1000)[0]["rd_number"], "SYNTHRD001000")
+        self.assertEqual(source_row(1, None)["tow_date"], "")
+
+
 class CommandLineTests(unittest.TestCase):
     """The subcommand's own rules: the lock, the dry run and the argument bounds."""
 
@@ -2762,6 +3128,116 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(source["latest_run"]["reason"], "traversal_complete")
                 self.assertNotIn("query_signature", source["latest_run"])
                 self.assertNotIn("cursor", source["latest_run"])
+
+    # ----- recheck --recent -----------------------------------------------------------
+
+    def seed_to_the_boundary(self):
+        """A traversal that read both dated pages and then a page with no dated row."""
+        iso = IsoClock()
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), (None, 4))
+        with mock.patch("ingestion.db.utcnow", iso):
+            conn = connect(self.db)
+            try:
+                self.seeded = import_cpd(
+                    conn, FakeSource(rows), max_pages=20, sortdir="ASC", log=lambda m: None
+                )["run_id"]
+            finally:
+                conn.close()
+        return rows
+
+    def in_2023(self):
+        return mock.patch("ingestion.recheck.chicago_today", lambda: date_type(2023, 1, 4))
+
+    def test_exactly_one_of_the_three_modes_is_required(self):
+        for argv in (
+            ["recheck", "--db", self.db, "--recent", "--auto"],
+            ["recheck", "--db", self.db, "--recent", "--dates", "2023-01-01"],
+            ["recheck", "--db", self.db],
+        ):
+            with self.assertRaises(SystemExit):
+                self.main(argv)
+
+    def test_the_lookback_is_bounded_and_belongs_to_recent(self):
+        for argv in (
+            ["recheck", "--db", self.db, "--auto", "--lookback", "3"],
+            ["recheck", "--db", self.db, "--recent", "--lookback", "-1"],
+            ["recheck", "--db", self.db, "--recent", "--lookback", "61"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.main(argv)
+
+    def test_geocode_is_refused_with_a_dry_run(self):
+        with self.assertRaises(SystemExit):
+            self.main(["recheck", "--db", self.db, "--auto", "--dry-run", "--geocode"])
+
+    def test_the_recent_dry_run_writes_nothing_takes_no_lock_and_builds_no_client(self):
+        self.seed_to_the_boundary()
+        before = os.path.getmtime(self.db)
+        buffer = []
+        with self.in_2023(), mock.patch("ingestion.cli.HttpClient", self.no_client):
+            with mock.patch("ingestion.cli._print_summary", buffer.append):
+                with mock.patch("ingestion.cli.connect", self.no_client):
+                    code = self.main(
+                        ["recheck", "--db", self.db, "--recent", "--lookback", "1", "--dry-run"]
+                    )
+        self.assertEqual(code, 0)
+        self.assertEqual(os.path.getmtime(self.db), before)
+        report = buffer[0]
+        self.assertEqual(
+            [entry["date"] for entry in report["dates"]],
+            ["2023-01-02", "2023-01-03", "2023-01-04"],
+        )
+        self.assertEqual(report["totals"]["floor_rows"], 4)
+        self.assertEqual(report["totals"]["retired"], 0)
+        self.assertEqual(report["coverage_run"], self.seeded)
+        # An operator reading the plan is told the rows will not be on the map yet.
+        self.assertIn("geocode", report["note"])
+        self.assertFalse(
+            os.path.exists(os.path.join(self.directory, ".vehicles.sqlite.cpd-find-my-car.lock"))
+        )
+
+    def test_the_recent_dry_run_of_a_traversal_short_of_the_boundary_exits_two(self):
+        self.seed()
+        code = self.main(["recheck", "--db", self.db, "--recent", "--dry-run"])
+        self.assertEqual(code, 2)
+        self.assertIn("dated boundary", self.messages)
+
+    def test_a_recent_run_exits_zero_and_records_its_window(self):
+        rows = self.seed_to_the_boundary()
+        with self.in_2023():
+            code = self.recheck_recent(lambda: FakeSource(rows), lookback=1)
+        self.assertEqual(code, 0)
+        run = self.latest_run()
+        self.assertEqual(json.loads(run["query_signature"])["mode"], "recheck")
+        self.assertEqual(json.loads(run["cursor"])["recent"]["lookback"], 1)
+
+    def recheck_recent(self, factory, *extra, **kwargs):
+        argv = ["recheck", "--db", self.db, "--recent"] + list(extra)
+        for name, value in sorted(kwargs.items()):
+            argv += ["--" + name.replace("_", "-"), str(value)]
+        with self.driven_by(factory):
+            return self.main(argv)
+
+    def test_geocode_runs_once_after_a_real_run_and_never_on_a_refused_dry_run(self):
+        rows = self.seed_to_the_boundary()
+        calls = []
+        with self.in_2023(), mock.patch("ingestion.cli._run_geocode", lambda *a: calls.append(a)):
+            self.assertEqual(
+                self.recheck_recent(lambda: FakeSource(rows), "--geocode", lookback=1), 0
+            )
+            self.assertEqual(len(calls), 1)
+            with self.assertRaises(SystemExit):
+                self.main(["recheck", "--db", self.db, "--recent", "--dry-run", "--geocode"])
+        self.assertEqual(len(calls), 1)
+
+    def test_the_help_says_recent_rows_stay_unmapped_until_a_geocode_pass(self):
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            with contextlib.suppress(SystemExit):
+                cli.build_parser().parse_args(["recheck", "--help"])
+        text = " ".join(stream.getvalue().split())
+        self.assertIn("--recent", text)
+        self.assertIn("unmapped until a geocode pass", text)
 
 
 if __name__ == "__main__":

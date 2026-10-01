@@ -17,7 +17,9 @@ subprocesses, so the lock, the checkpoint and these exit codes stay with the col
 `recheck` re-reads whole Find My Car tow dates the traversal read across one of the source's
 30-minute rebuilds, which is where offset pagination over a date-only sort loses rows. It runs
 only while no collector runs - stop the traverse driver first - and its `--dry-run` opens the
-database read-only, takes no lock and makes no request at all.
+database read-only, takes no lock and makes no request at all. `recheck --recent` reads, the
+same way, the dates past the traversal's frontier, which its pause at the dated boundary leaves
+to no other command.
 
 Exit codes: 0 ok, 1 a recheck that did not come back complete - either it was stopped
 (partial / interrupted) or it read every date and could not verify all of them (partial /
@@ -77,6 +79,9 @@ MAX_RETRIES = 10
 # tries is not going to: something other than a rebuild is moving its rows.
 MAX_RECHECK_ATTEMPTS = 5
 MAX_RECHECK_DATES = 100000
+# A refresh past the frontier re-reads every date of its lookback each time, so a typo cannot
+# turn into months of whole-date reads.
+MAX_RECENT_LOOKBACK_DAYS = 60
 
 _stop_requested = False
 
@@ -322,9 +327,9 @@ def _read_only_connection(path: str):
 
 
 def _recheck_dates(args: argparse.Namespace) -> Optional[List[str]]:
-    """The explicit date list, or None for --auto. Exactly one of the two is required."""
-    if bool(args.dates) == bool(args.auto):
-        raise SystemExit("recheck needs exactly one of --dates and --auto")
+    """The explicit date list, or None for --auto and --recent. Exactly one of the three is required."""
+    if sum(1 for mode in (args.dates, args.auto, args.recent) if mode) != 1:
+        raise SystemExit("recheck needs exactly one of --dates, --auto and --recent")
     if not args.dates:
         return None
     # Same validation every other date argument gets, and duplicates collapse so a repeated
@@ -335,6 +340,15 @@ def _recheck_dates(args: argparse.Namespace) -> Optional[List[str]]:
         if date not in seen:
             seen.append(date)
     return sorted(seen)
+
+
+def _recent_lookback(args: argparse.Namespace) -> int:
+    """--recent's lookback in days. Given with another mode it is a mistake, not a no-op."""
+    if args.lookback is None:
+        return cpd_recheck.DEFAULT_RECENT_LOOKBACK_DAYS
+    if not args.recent:
+        raise SystemExit("--lookback applies only to --recent")
+    return _bounded_int(args.lookback, "lookback", 0, MAX_RECENT_LOOKBACK_DAYS)
 
 
 def cmd_recheck(args: argparse.Namespace) -> int:
@@ -351,12 +365,27 @@ def cmd_recheck(args: argparse.Namespace) -> int:
     if args.limit is not None:
         limit = _bounded_int(args.limit, "limit", 1, MAX_RECHECK_DATES)
     dates = _recheck_dates(args)
+    lookback = _recent_lookback(args)
+    if args.geocode and args.dry_run:
+        raise SystemExit("--geocode writes the database and --dry-run writes nothing; pass one of them")
 
     if args.dry_run:
         conn = _read_only_connection(args.db)
         try:
-            planned, coverage = cpd_recheck.resolve_dates(conn, dates, args.run, limit)
-            report = cpd_recheck.plan(conn, planned)
+            if args.recent:
+                planned, retired, coverage = cpd_recheck.resolve_recent(
+                    conn, args.run, limit, lookback
+                )
+                floor = cpd_recheck.day_rows_ceiling(conn, planned[0]) if planned else 0
+                report = cpd_recheck.plan(conn, planned, floor, len(retired))
+                report["retired_dates"] = retired
+                report["note"] = (
+                    "rows read this way carry no map position until a geocode pass: add "
+                    "--geocode to the real run, or run geocode after it"
+                )
+            else:
+                planned, coverage = cpd_recheck.resolve_dates(conn, dates, args.run, limit)
+                report = cpd_recheck.plan(conn, planned)
             report["coverage_run"] = coverage
             _print_summary(report)
             return 0
@@ -385,8 +414,14 @@ def cmd_recheck(args: argparse.Namespace) -> int:
                 limit=limit,
                 max_attempts=args.max_attempts,
                 should_stop=_should_stop,
+                recent=args.recent,
+                lookback=lookback,
             )
             _print_summary(summary)
+            if args.geocode:
+                # A recheck's rows carry no position until block centroids are assigned, and
+                # only the traverse driver assigns them on its own.
+                _run_geocode(args.db, conn)
             # Exit 1 is "not every requested date was shown to be complete", whether the run
             # was stopped part way (interrupted) or read them all and could not verify some
             # (dates_unverified). The rows are stored either way, and a supervisor must not
@@ -672,7 +707,10 @@ def build_parser() -> argparse.ArgumentParser:
         "reported unverified, never counted as complete. It takes the source lock, so the "
         "traverse driver and its collector must be stopped first, and its runs carry a "
         "reserved scope so the traversal's own cursor and the public coverage report are "
-        "left exactly as they were. Only dates, page numbers and counts are printed.",
+        "left exactly as they were. Only dates, page numbers and counts are printed. With --recent "
+        "it reads the dated listing past the coverage run's frontier the same way, a whole date "
+        "at a time: the tows dated after the traversal paused at the source's dated boundary, "
+        "which resuming it never reads, and rows listed late on dates it read.",
     )
     _add_common(recheck_parser)
     _add_http(
@@ -689,7 +727,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="derive the dates from the coverage run: every passed date whose pages were read "
         "across a rebuild band, minus those an earlier recheck verified. Exactly one of "
-        "--dates and --auto is required.",
+        "--dates, --auto and --recent is required.",
+    )
+    recheck_parser.add_argument(
+        "--recent",
+        action="store_true",
+        help="read past the coverage run's frontier: every date from it through today's Chicago "
+        "date that no recheck has verified at least --lookback days after the date, and every "
+        "date of the last --lookback days. A date older than the lookback that {} rechecks have "
+        "ended unverified, unlocated, too large or unreadable is retired and left to --dates "
+        "(a transient failure does not count). Needs a coverage run paused at the "
+        "source's dated boundary. The rows it stores stay unmapped until a geocode pass (use "
+        "--geocode). Exactly one of --dates, --auto and --recent is required.".format(
+            cpd_recheck.RECENT_RETIRE_AFTER_ATTEMPTS
+        ),
+    )
+    recheck_parser.add_argument(
+        "--lookback",
+        type=int,
+        help="with --recent: days a date is read again for rows the source lists late, 0-{} "
+        "(default {})".format(MAX_RECENT_LOOKBACK_DAYS, cpd_recheck.DEFAULT_RECENT_LOOKBACK_DAYS),
     )
     recheck_parser.add_argument(
         "--run",
@@ -699,8 +756,10 @@ def build_parser() -> argparse.ArgumentParser:
     recheck_parser.add_argument(
         "--limit",
         type=int,
-        help="read at most this many dates in this invocation, 1-{}. Re-run to continue: a "
-        "verified date is not offered again.".format(MAX_RECHECK_DATES),
+        help="read at most this many dates in this invocation, 1-{}. Re-run to continue: "
+        "--auto does not offer a verified date again, nor --recent a settled one.".format(
+            MAX_RECHECK_DATES
+        ),
     )
     recheck_parser.add_argument(
         "--max-attempts",
@@ -716,6 +775,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the dates and what reading them would cost, then stop. Opens the database "
         "read-only, takes no lock, makes no request and writes nothing.",
+    )
+    recheck_parser.add_argument(
+        "--geocode",
+        action="store_true",
+        help="assign block centroids after the recheck, as `cpd --geocode` does (a --recent "
+        "refresh's rows are unmapped until then); refused with --dry-run",
     )
     recheck_parser.set_defaults(func=cmd_recheck)
 

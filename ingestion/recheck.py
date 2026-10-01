@@ -21,6 +21,13 @@ This module re-reads whole date groups inside one such period:
   Anything less is recorded as ``unverified``: the rows are kept, because they are genuine
   source rows, and only the completeness claim is withheld.
 
+* **Past the frontier.** ``--recent`` reads, the same way, the dated rows the traversal never
+  reached. The traversal pauses at the source's dated boundary - the first page with no dated
+  row, found from the latest blank ascending run's last committed page - and every tow dated
+  since is listed ahead of the undated tail, where resuming it never reads. The frontier comes
+  from that run, so ``--recent`` needs one whose last committed page is all undated and is
+  refused otherwise. Rows read this way carry no map position until a geocode pass.
+
 Runs of this tool are private bookkeeping. Their query signature carries ``"mode":
 "recheck"``, which ``db.signature_scope`` maps to a reserved scope, so a recheck run is never
 taken for the blank ascending traversal whose cursor a multi-day crawl depends on, and the
@@ -36,9 +43,10 @@ import calendar
 import json
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from . import CPD_SOURCE_ID, cpd
+from . import CPD_SOURCE_ID, cpd, crimes
 from .crimes import chicago_today
 from .db import (
     RECHECK_MODE,
@@ -137,6 +145,11 @@ STATUS_UNLOCATED = "unlocated"
 STATUS_TOO_LARGE = "too_large"
 STATUS_UNREADABLE = "unreadable"
 STATUS_FAILED = "failed"
+NON_VERIFIED_STATUSES = (
+    STATUS_UNVERIFIED, STATUS_UNLOCATED, STATUS_TOO_LARGE, STATUS_UNREADABLE, STATUS_FAILED,
+)
+# The statuses that are a verdict on the date itself; a failed run is not one.
+DATE_VERDICT_STATUSES = (STATUS_UNVERIFIED, STATUS_UNLOCATED, STATUS_TOO_LARGE, STATUS_UNREADABLE)
 
 # Run reasons. The first three are the shared vocabulary the API publishes; the last is
 # private to this tool and, like any unlisted code, would publish as null - and a recheck run
@@ -145,6 +158,26 @@ REASON_COMPLETE = "traversal_complete"
 REASON_NOTHING_TO_DO = "no_results"
 REASON_INTERRUPTED = "interrupted"
 REASON_UNVERIFIED = "dates_unverified"
+
+# How long a tow date goes on gaining rows after the day itself is not measured yet. The blank
+# traversal read 2026-09-23 to 09-25 one to four days after them, inside the one clear stretch of
+# 07:31:30-07:56:30Z on 2026-09-27 (measured 2026-09-29 from this database), so what a re-read of those dates adds is rows the source
+# listed since, not rows a rebuild cost; the first --recent run measures it. Until then seven
+# days is a judgement, not a measurement.
+DEFAULT_RECENT_LOOKBACK_DAYS = 7
+# Past the frontier the held count says nothing about a date's size, and an estimate that runs
+# short schedules a read into a rebuild, so a refresh sizes each read from at least the largest
+# date this database holds in this many days before the refresh's first date. A fortnight
+# undersized the dates it exists for (measured 2026-09-29 from this database: a 14-day ceiling of
+# 380 against dates of 404 and 484 rows),
+# so the window is a quarter of a year: the ceiling over it is the largest date this database has
+# seen lately, not the largest of a quiet fortnight.
+FLOOR_SAMPLE_DAYS = 90
+# A date past the frontier that has ended without a verification in this many distinct recheck
+# runs, and is older than the lookback, is no longer offered by --recent: every later refresh
+# would otherwise pay for it again, and its cost grows with every day. Three is a judgement, not
+# a measurement. ``--dates`` still reads it.
+RECENT_RETIRE_AFTER_ATTEMPTS = 3
 
 
 class NoCoverageRun(RuntimeError):
@@ -491,6 +524,151 @@ def verified_dates(conn) -> Set[str]:
     return done
 
 
+def day_number(iso: str) -> int:
+    """Whole days since 1970-01-01 for a 'YYYY-MM-DD' date. ValueError if it is not one."""
+    return calendar.timegm(time.strptime(iso, "%Y-%m-%d")) // 86400
+
+
+def day_iso(number: int) -> str:
+    """The 'YYYY-MM-DD' date ``number`` whole days after 1970-01-01."""
+    return time.strftime("%Y-%m-%d", time.gmtime(number * 86400))
+
+
+def chicago_day(timestamp: str) -> str:
+    """The Chicago calendar date a stored 'YYYY-MM-DDTHH:MM:SSZ' instant fell on."""
+    moment = datetime.fromtimestamp(epoch_seconds(timestamp), timezone.utc)
+    return crimes.chicago_today(moment).isoformat()
+
+
+def _recheck_records(conn):
+    """Every stored recheck run's per-date records, oldest run first, as (read_on, records).
+
+    ``read_on`` is the Chicago day number the run started on, or None when its start cannot be
+    read. A run starts before it reads, so a date counted from it errs towards reading again.
+    Malformed anything is passed over: it makes a date look unread, which costs one re-read.
+    """
+    runs = []
+    for row in conn.execute(
+        "SELECT started_at, cursor, query_signature FROM import_runs "
+        "WHERE source_id = ? ORDER BY started_at, rowid",
+        (CPD_SOURCE_ID,),
+    ):
+        if not is_recheck_signature(_json_object(row["query_signature"])):
+            continue
+        try:
+            read_on = day_number(chicago_day(row["started_at"]))
+        except (TypeError, ValueError):
+            read_on = None
+        cursor = _json_object(row["cursor"]) or {}
+        runs.append((read_on, parse_date_results(cursor.get("dates"))))
+    return runs
+
+
+def settled_dates(conn, lookback: int) -> Set[str]:
+    """Dates a recheck verified once they were at least ``lookback`` days old.
+
+    Past the frontier a verified read is a whole read of what the source listed then, and a
+    date goes on gaining rows after its own day, so verified alone does not finish one. The
+    run's start stands for when its reads were made; a run starts before it reads, so this
+    errs towards reading a date again.
+    """
+    done: Set[str] = set()
+    for read_on, records in _recheck_records(conn):
+        if read_on is None:
+            continue
+        for date, record in records.items():
+            if record.get("status") != STATUS_VERIFIED:
+                continue
+            try:
+                if read_on - day_number(date) >= lookback:
+                    done.add(date)
+            except ValueError:
+                continue
+    return done
+
+
+def unverified_attempts(conn) -> Dict[str, int]:
+    """Per date, the distinct recheck runs that ended it with a verdict short of verified.
+
+    Only a verdict on the date counts: unverified, unlocated, too large or unreadable. A
+    ``failed`` run is a transient outcome (bounded retries exhausted by an outage or throttling)
+    and says nothing about the date, so it neither adds to the count nor resets it; a few bad
+    runs must not retire healthy dates. A run counts once however many times it tried the date.
+    A verified read starts the count again, because a date that has since been shown complete is
+    not a date being given up on.
+    A record with no status says nothing about the date (a stop before its first read removes
+    one), so it counts as neither.
+    """
+    counts: Dict[str, int] = {}
+    for _, records in _recheck_records(conn):
+        for date, record in records.items():
+            status = record.get("status")
+            if status == STATUS_VERIFIED:
+                counts[date] = 0
+            elif status in DATE_VERDICT_STATUSES:
+                counts[date] = counts.get(date, 0) + 1
+    return counts
+
+
+def recent_dates(
+    frontier: str, today: str, settled: Set[str], lookback: int,
+    retired: Optional[Set[str]] = None,
+) -> List[str]:
+    """The dates a refresh past the coverage run's frontier reads, oldest first.
+
+    Every date from the frontier through today that no recheck has settled, and every date of
+    the last ``lookback`` days whether or not one has. The first are the dated rows the
+    traversal stopped short of: it paused where the source stops dating its rows, and each tow
+    dated since is listed ahead of that page, where resuming it never reads. The second are
+    rows listed late on dates already read. A refresh that lapses reads every unsettled date
+    since, so no date past the frontier goes unread for being old - except a ``retired`` one,
+    which is older than the lookback by definition and left to ``--dates``.
+    """
+    first_recent = day_number(today) - lookback
+    skip = retired or set()
+    dates: List[str] = []
+    for number in range(min(day_number(frontier), first_recent), day_number(today) + 1):
+        date = day_iso(number)
+        if number >= first_recent or (date not in settled and date not in skip):
+            dates.append(date)
+    return dates
+
+
+def retired_dates(
+    frontier: str, today: str, settled: Set[str], lookback: int, attempts: Dict[str, int],
+) -> Set[str]:
+    """Dates ``recent_dates`` would offer but for ``RECENT_RETIRE_AFTER_ATTEMPTS``."""
+    first_recent = day_number(today) - lookback
+    retired: Set[str] = set()
+    for number in range(min(day_number(frontier), first_recent), first_recent):
+        date = day_iso(number)
+        if date not in settled and attempts.get(date, 0) >= RECENT_RETIRE_AFTER_ATTEMPTS:
+            retired.add(date)
+    return retired
+
+
+def day_rows_ceiling(conn, before: str, days: int = FLOOR_SAMPLE_DAYS) -> int:
+    """The most rows this database holds for any one of the ``days`` dates before ``before``."""
+    row = conn.execute(
+        "SELECT MAX(held) AS ceiling FROM (SELECT COUNT(*) AS held FROM events "
+        "WHERE source_id = ? AND occurred_date >= ? AND occurred_date < ? "
+        "GROUP BY occurred_date)",
+        (CPD_SOURCE_ID, day_iso(day_number(before) - days), before),
+    ).fetchone()
+    return int(row["ceiling"] or 0)
+
+
+def boundary_reached(run: Run) -> bool:
+    """Whether the run's last committed page held rows and not one of them carried a tow date.
+
+    The same question of the same cursor keys as ``traverse.dated_boundary_reached``, which
+    pauses the traversal there.
+    """
+    rows = run.cursor.get("last_page_rows")
+    dated = run.cursor.get("last_page_dated_rows")
+    return isinstance(rows, int) and isinstance(dated, int) and rows > 0 and dated == 0
+
+
 def held_on(conn, date: str) -> int:
     """Rows of this source this database holds for one tow date."""
     return int(
@@ -522,23 +700,28 @@ def held_between(conn, low: str, high: str) -> int:
     )
 
 
-def plan(conn, dates: Sequence[str]) -> Dict[str, Any]:
+def plan(
+    conn, dates: Sequence[str], floor: int = 0, retired: Optional[int] = None
+) -> Dict[str, Any]:
     """What reading these dates is expected to cost, from held counts alone.
 
     No client is built and nothing is written: this is what ``--dry-run`` prints, and it runs
-    against a read-only connection.
+    against a read-only connection. ``floor`` sizes a date this database holds fewer rows of
+    than that, as a refresh past the frontier sizes its reads; at 0 the plan is exactly what it
+    was. ``retired`` is that refresh's count of dates it no longer offers, None for any other.
     """
     entries = []
     pages = 0
     requests = 0
     for date in dates:
         held = held_on(conn, date)
-        date_pages = held // cpd.PAGE_SIZE + 1
-        date_requests = held // cpd.PAGE_SIZE + READ_MARGIN_PAGES + VERIFY_REQUESTS
+        sized = max(held, floor)
+        date_pages = sized // cpd.PAGE_SIZE + 1
+        date_requests = sized // cpd.PAGE_SIZE + READ_MARGIN_PAGES + VERIFY_REQUESTS
         entries.append({"date": date, "held": held, "pages": date_pages})
         pages += date_pages
         requests += date_requests
-    return {
+    report = {
         "dates": entries,
         "totals": {
             "dates": len(entries),
@@ -551,19 +734,57 @@ def plan(conn, dates: Sequence[str]) -> Dict[str, Any]:
             "estimated_seconds": int(requests * SEED_REQUEST_SECONDS),
         },
     }
+    if floor:
+        report["totals"]["floor_rows"] = floor
+    if retired is not None:
+        report["totals"]["retired"] = retired
+    return report
+
+
+def resolve_recent(
+    conn, run_id: Optional[str] = None, limit: Optional[int] = None,
+    lookback: int = DEFAULT_RECENT_LOOKBACK_DAYS, today: Optional[str] = None,
+) -> Tuple[List[str], List[str], str]:
+    """The dates a refresh past the frontier reads, those it has retired, and the coverage run.
+
+    The frontier is the coverage run's own, and a run that has not reached the source's dated
+    boundary has not left anything past it for this to read. ``limit`` keeps the oldest dates;
+    the retired ones are counted before it.
+    """
+    run = coverage_run(conn, run_id)
+    frontier = run.cursor.get("frontier_date")
+    try:
+        day_number(frontier if isinstance(frontier, str) else "")
+    except ValueError:
+        frontier = None
+    if frontier is None or not boundary_reached(run):
+        raise NoCoverageRun(
+            "the coverage run has not reached the source's dated boundary, so the dates "
+            "past its frontier are still its own to read"
+        )
+    through = today or chicago_today().isoformat()
+    settled = settled_dates(conn, lookback)
+    retired = retired_dates(frontier, through, settled, lookback, unverified_attempts(conn))
+    targets = recent_dates(frontier, through, settled, lookback, retired)
+    return (targets[:limit] if limit else targets), sorted(retired), run.id
 
 
 def resolve_dates(
     conn, dates: Optional[Sequence[str]] = None, run_id: Optional[str] = None,
-    limit: Optional[int] = None,
+    limit: Optional[int] = None, recent: bool = False,
+    lookback: int = DEFAULT_RECENT_LOOKBACK_DAYS, today: Optional[str] = None,
 ) -> Tuple[List[str], Optional[str]]:
     """The dates to read, and the coverage run they came from.
 
     An explicit list is always read, even where an earlier recheck verified it: an operator
-    naming a date is asking for that date to be read now.
+    naming a date is asking for that date to be read now. ``recent`` reads past the coverage
+    run's frontier instead; see ``recent_dates``.
     """
     if dates is not None:
         return list(dates[:limit] if limit else dates), None
+    if recent:
+        targets, _, coverage = resolve_recent(conn, run_id, limit, lookback, today)
+        return targets, coverage
     run = coverage_run(conn, run_id)
     frontier = run.cursor.get("frontier_date")
     return (
@@ -621,6 +842,7 @@ class _Reader:
         should_stop: Optional[Callable[[], bool]] = None,
         now: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        window: Optional[Dict[str, Any]] = None,
     ):
         self.conn = conn
         self.run = run
@@ -643,6 +865,10 @@ class _Reader:
         # other outcome; without this flag an invocation stopped on its last target would be
         # reported unverified rather than interrupted.
         self.stopped = False
+        # A refresh past the frontier: its lookback, its last date and the row count its reads
+        # are sized from at least. None for a recheck of torn dates, whose cursor keeps its shape.
+        self.window = dict(window) if window else None
+        self.floor_rows = int(self.window["floor_rows"]) if self.window else 0
 
     # ----- bookkeeping -------------------------------------------------------------
 
@@ -660,7 +886,10 @@ class _Reader:
             totals[status] = sum(
                 1 for record in self.results.values() if record.get("status") == status
             )
-        return {"dates": dict(self.results), "totals": totals}
+        checkpoint = {"dates": dict(self.results), "totals": totals}
+        if self.window:
+            checkpoint["recent"] = dict(self.window)
+        return checkpoint
 
     def record(self, date: str, **fields: Any) -> Dict[str, Any]:
         entry = self.results.setdefault(date, {})
@@ -1131,7 +1360,10 @@ class _Reader:
             self.log("[recheck] {} could not be located within the probe bound".format(date))
             return self.record(date, status=STATUS_UNLOCATED)
 
-        estimate = self.read_budget(before, located)
+        # Past the frontier a date is held thinly or not at all, so its read is sized from the
+        # refresh's floor: built from a held count of nought, a fifteen-page read is estimated
+        # as six requests and scheduled into a rebuild, whose error page ends the invocation.
+        estimate = self.read_budget(max(before, self.floor_rows), located)
         refused = self.refuse_too_wide(date, estimate, 0)
         if refused is not None:
             return refused
@@ -1175,7 +1407,7 @@ class _Reader:
                 # estimate of its own, refused exactly as the first one is: the clock and the
                 # client have both moved since, and ``wait_for_clear_window`` can only clamp a
                 # read too wide for any window, never find one it fits in.
-                estimate = self.read_budget(before, located)
+                estimate = self.read_budget(max(before, self.floor_rows), located)
                 refused = self.refuse_too_wide(date, estimate, attempts)
                 if refused is not None:
                     return refused
@@ -1259,24 +1491,55 @@ def recheck(
     log: Callable[[str], None] = print,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
+    recent: bool = False,
+    lookback: int = DEFAULT_RECENT_LOOKBACK_DAYS,
 ) -> Dict[str, Any]:
     """Re-reads the given (or derived) tow dates, one whole group at a time.
 
     Always a new run: there is no cursor to resume, because a half-read date group is the
     fault this tool exists to repair. Re-invoking ``--auto`` is what continues the work, and
-    what makes that safe is that a verified date is not offered again.
+    what makes that safe is that a verified date is not offered again. ``recent`` derives the
+    dates past the coverage run's frontier instead, and its summary and cursor carry a
+    ``recent`` object saying how they were chosen.
     """
     stop = should_stop or (lambda: False)
-    targets, coverage = resolve_dates(conn, dates, run_id, limit)
-    salt = ensure_salt(conn)
     # One Chicago date for the whole run, so a run spanning local midnight classifies its
-    # future-dated rows consistently, exactly as a collection run does.
+    # future-dated rows consistently, exactly as a collection run does - and so a refresh past
+    # the frontier reads through the date it started on.
     today = chicago_today()
+    retired: List[str] = []
+    if recent and dates is None:
+        targets, retired, coverage = resolve_recent(
+            conn, run_id, limit, lookback, today.isoformat()
+        )
+    else:
+        targets, coverage = resolve_dates(conn, dates, run_id, limit)
+    salt = ensure_salt(conn)
+    window = None
+    if recent:
+        window = {
+            "lookback": lookback,
+            "through": today.isoformat(),
+            "floor_rows": day_rows_ceiling(conn, targets[0]) if targets else 0,
+            "retired": len(retired),
+        }
     run = start_run(conn, CPD_SOURCE_ID, recheck_signature(), page_budget=None)
     reader = _Reader(
-        conn, run, salt, today, client_factory, max_attempts, log, stop, now, sleep
+        conn, run, salt, today, client_factory, max_attempts, log, stop, now, sleep,
+        window=window,
     )
     log("[recheck] {} date(s) to read".format(len(targets)))
+    if window and targets:
+        log(
+            "[recheck] past the frontier: {} through {}, lookback {} day(s), reads sized from "
+            "at least {} rows".format(targets[0], window["through"], lookback, window["floor_rows"])
+        )
+    if retired:
+        log(
+            "[recheck] retired, not offered again (read each with --dates): {}".format(
+                ", ".join(retired)
+            )
+        )
 
     stopped = False
     consecutive_failures = 0
@@ -1338,7 +1601,7 @@ def recheck(
     else:
         status, reason = "partial", REASON_UNVERIFIED
     finish_run(conn, run, status, reason)
-    return {
+    summary = {
         "run_id": run.id,
         "source": CPD_SOURCE_ID,
         "mode": RECHECK_MODE,
@@ -1353,3 +1616,6 @@ def recheck(
         "rows_written": run.rows_written,
         "finished_at": utcnow(),
     }
+    if window:
+        summary["recent"] = dict(window)
+    return summary
