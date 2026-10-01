@@ -6,7 +6,25 @@ import type { FocusRequest } from '../types/ui';
 import type { ResolvedTheme } from '../hooks/useTheme';
 import type { TypeCatalogEntry } from '../lib/typeCatalog';
 import { typeColor, typeStyle, heatBuckets, heatBucketIndex, heatRamp, heatLegend, PRIMARY_TYPE_CODES } from '../lib/palette';
-import { CHICAGO_CENTER, DEFAULT_ZOOM, boundsOf, cellBounds, cellCenter, describeCellSize, locationMethodLabel } from '../lib/geo';
+import {
+  CHICAGO_CENTER,
+  DEFAULT_ZOOM,
+  UNMAPPED_REASONS,
+  boundsOf,
+  cellBounds,
+  cellCenter,
+  describeCellSize,
+  groupByPosition,
+  locationMethodLabel,
+  markerRadius,
+} from '../lib/geo';
+import {
+  describePointSample,
+  groupPopupRows,
+  groupPopupTitle,
+  isMixedGroup,
+  positionIsDrawn,
+} from '../lib/mapSample';
 import { formatCount, formatEventDate } from '../lib/format';
 import { sourceName } from '../lib/sources';
 import { typeLabel } from '../lib/typeCatalog';
@@ -31,7 +49,8 @@ interface MapPanelProps {
 
 const SURFACE: Record<ResolvedTheme, string> = { light: '#fcfcfb', dark: '#1a1a19' };
 const CELL_CHOICES = [0.002, 0.005, 0.01, 0.02, 0.05];
-const POINT_CAP_NOTE = 'server point cap';
+/** Mirrors --ink-2: the hollow ring that marks a position holding several record types. */
+const MIXED_RING: Record<ResolvedTheme, string> = { light: '#52514e', dark: '#c3c2b7' };
 
 /** Popups are built as DOM nodes: block text and source names are untrusted data. */
 function buildPopup(title: string, rows: [string, string][]): HTMLElement {
@@ -87,6 +106,18 @@ export default function MapPanel({
   );
   const legend = useMemo(() => heatLegend(maxCellCount, theme), [maxCellCount, theme]);
 
+  // Records on one exact coordinate become one marker (see the points effect below).
+  const groups = useMemo(
+    () => (data && data.mode === 'points' ? groupByPosition(data.points) : []),
+    [data],
+  );
+  const hasMixedGroup = useMemo(() => groups.some((group) => isMixedGroup(group.items)), [groups]);
+  // The focus effect reads the drawn positions without re-running (and re-centring) when they change.
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+  const modeRef = useRef<string | null>(null);
+  modeRef.current = data ? data.mode : null;
+
   // --- map instance -------------------------------------------------------
   useEffect(() => {
     const element = containerRef.current;
@@ -130,32 +161,43 @@ export default function MapPanel({
   }, []);
 
   // --- points -------------------------------------------------------------
+  // One marker per position, not per record: Find My Car rows all sit on block centroids, so
+  // the records of one block share a coordinate exactly and would otherwise stack, leaving a
+  // click to open only the top one. Larger groups are drawn first so smaller ones stay on top.
   useEffect(() => {
     const layer = pointsLayer.current;
     if (!layer) return;
     layer.clearLayers();
     if (!data || data.mode !== 'points') return;
 
-    for (const point of data.points) {
-      const marker = L.circleMarker([point.latitude, point.longitude], {
-        radius: 5,
-        weight: 2,
-        color: SURFACE[theme],
+    const ordered = [...groups].sort((a, b) => b.items.length - a.items.length);
+    for (const group of ordered) {
+      const first = group.items[0];
+      const mixed = isMixedGroup(group.items);
+      const marker = L.circleMarker([group.latitude, group.longitude], {
+        radius: markerRadius(group.items.length),
+        weight: mixed ? 3 : 2,
+        color: mixed ? MIXED_RING[theme] : SURFACE[theme],
         opacity: 1,
-        fillColor: typeColor(point.recordType, theme),
+        fillColor: mixed ? SURFACE[theme] : typeColor(first.recordType, theme),
         fillOpacity: 0.9,
       });
       marker.bindPopup(() =>
-        buildPopup(`${typeLabel(point.recordType, catalog)} (${point.recordType})`, [
-          ['Event date', formatEventDate(point.occurredAt)],
-          ['Block', point.block ?? 'Not published'],
-          ['Source', sourceName(point.source, sourceNames)],
-          ['Location', locationMethodLabel(point.locationMethod)],
-        ]),
+        group.items.length === 1
+          ? buildPopup(`${typeLabel(first.recordType, catalog)} (${first.recordType})`, [
+              ['Event date', formatEventDate(first.occurredAt)],
+              ['Block', first.block ?? 'Not published'],
+              ['Source', sourceName(first.source, sourceNames)],
+              ['Location', locationMethodLabel(first.locationMethod)],
+            ])
+          : buildPopup(
+              groupPopupTitle(group.items.length, data.truncated),
+              groupPopupRows(group.items, catalog, sourceNames),
+            ),
       );
       layer.addLayer(marker);
     }
-  }, [data, theme, catalog, sourceNames]);
+  }, [data, groups, theme, catalog, sourceNames]);
 
   // --- heat grid ----------------------------------------------------------
   useEffect(() => {
@@ -212,6 +254,19 @@ export default function MapPanel({
       fill: false,
       className: 'focus-ring',
     });
+    // A sampled map does not draw every record, so the ringed record may have no marker of its
+    // own: say so, rather than leave a ring round empty ground.
+    // Only in points mode with data loaded: in heatmap mode no markers exist, so the note would mislead.
+    if (
+      modeRef.current === 'points' &&
+      !positionIsDrawn(groupsRef.current, focus.latitude, focus.longitude)
+    ) {
+      marker.bindTooltip('This record is not among the markers drawn; the ring marks its position.', {
+        permanent: true,
+        direction: 'top',
+        opacity: 1,
+      });
+    }
     layer.addLayer(marker);
     map.setView([focus.latitude, focus.longitude], Math.max(map.getZoom(), 16), {
       animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -242,7 +297,7 @@ export default function MapPanel({
           </h2>
           <p className="panel__sub">
             {mode === 'points'
-              ? 'One marker per mapped source record, at block-level or block-centroid accuracy.'
+              ? 'Mapped source records at block-level or block-centroid accuracy; records at the same position share one marker.'
               : 'Aggregated counts per approximate degree cell, over every mapped record that matches the filters.'}
           </p>
         </div>
@@ -322,7 +377,7 @@ export default function MapPanel({
               title="No mapped records match these filters"
               detail={
                 unmapped > 0
-                  ? `${formatCount(unmapped)} matching ${unmapped === 1 ? 'record has' : 'records have'} no usable location and cannot be drawn. They are still counted and listed below.`
+                  ? `${formatCount(unmapped)} matching ${unmapped === 1 ? 'record is' : 'records are'} not mapped, so there is nothing to draw. ${UNMAPPED_REASONS} They are still counted and listed below.`
                   : 'Widen the filters, or check the coverage panel to see what has been imported.'
               }
             />
@@ -351,13 +406,16 @@ export default function MapPanel({
                   </span>
                 );
               })}
+              {hasMixedGroup ? (
+                <span className="legend__item">
+                  <span className="swatch swatch--dot swatch--ring" aria-hidden="true" />
+                  <span className="legend__label">Several record types at one position</span>
+                </span>
+              ) : null}
             </div>
             <p className="footnote">
-              {data?.truncated
-                ? `Showing ${formatCount(data.points.length)} of ${formatCount(mappedTotal)} mapped matching records (${POINT_CAP_NOTE}). Switch to the heatmap to see every mapped record.`
-                : `Showing all ${formatCount(data?.points.length ?? 0)} mapped matching records.`}{' '}
-              Colour repeats the record type shown in every popup and in the table; it is never the
-              only cue.
+              {describePointSample(data, groups.length)} Colour repeats the record type shown in
+              every popup and in the table; it is never the only cue.
             </p>
           </>
         ) : (
@@ -377,16 +435,18 @@ export default function MapPanel({
               {formatCount(data?.cells.length ?? 0)} cells covering {formatCount(mappedTotal)} mapped
               records. {describeCellSize(activeCellSize)}. Cells are a plain degree grid, not census tracts
               or beats, and they are aggregated from every matching mapped record — not just the
-              capped sample drawn in points mode. Counts are raw record counts: they are not adjusted
+              sample drawn in points mode. Counts are raw record counts: they are not adjusted
               for population, parked-vehicle density or reporting rates, and they do not show where
               vehicles are now.
             </p>
           </>
         )}
         <p className="footnote">
-          Positions are approximate. Official crime rows use the publisher's block-level
-          coordinates; Find My Car rows are placed at a locally derived hundred-block centroid. The
-          Atlas never maps pound or storage addresses.
+          Positions are approximate. Official crime rows sit at the publisher's block-level
+          coordinates or, where the publisher gives none, at a hundred-block centroid derived
+          locally from other official reports on the same block; Find My Car rows always sit at
+          such a centroid. Each popup and the table say which. The Atlas never maps pound or
+          storage addresses.
         </p>
       </div>
     </section>

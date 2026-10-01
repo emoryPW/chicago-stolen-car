@@ -1,8 +1,10 @@
 import { ExternalLink } from 'lucide-react';
 import type { MetaResponse, MetaSource } from '../types/api';
-import { backfillRunNote, pendingFront } from '../lib/backfill';
+import { backfillRunNote, pendingFront, runScopeLabel } from '../lib/backfill';
 import { formatCount, formatDateRange, formatEventDate, formatUtcTimestamp } from '../lib/format';
+import { UNMAPPED_REASONS } from '../lib/geo';
 import { statusPresentation } from '../lib/sources';
+import { undatedTailExplanation, unreadUndatedTail } from '../lib/undated';
 import StateBlock from './StateBlock';
 
 interface MethodologyPanelProps {
@@ -37,6 +39,8 @@ const OFFICIAL_SOURCES: { name: string; url: string; note: string }[] = [
 ];
 
 export default function MethodologyPanel({ meta, loading, error, onRetry }: MethodologyPanelProps) {
+  // Only while an oldest-first traversal has not read its undated end (backfill.stage).
+  const undatedTail = unreadUndatedTail(meta?.sources ?? [], null);
   return (
     <section className="panel methodology" aria-labelledby="methodology-title">
       <div className="panel__head">
@@ -108,10 +112,12 @@ export default function MethodologyPanel({ meta, loading, error, onRetry }: Meth
           timestamps are shown separately and always labelled as import or observation times.
         </li>
         <li>
-          <strong>Geography is approximate.</strong> Official crime rows use the publisher's own
-          block-level coordinates. Find My Car rows are normalised to a hundred-block and placed at
-          a locally derived block centroid; blocks that cannot be matched stay unmapped rather than
-          being guessed. Pound and storage addresses are never mapped.
+          <strong>Geography is approximate.</strong> Official crime rows sit at the publisher's own
+          block-level coordinates or, where the publisher gives none, at a hundred-block centroid
+          derived locally from other official reports on the same block, labelled as such. Find My
+          Car rows are normalised to a hundred-block and always placed at such a centroid.{' '}
+          {UNMAPPED_REASONS} No position is guessed, and pound and storage addresses are never
+          mapped.
         </li>
         <li>
           <strong>A record is not a current status.</strong> A theft report or a recent observation
@@ -134,6 +140,12 @@ export default function MethodologyPanel({ meta, loading, error, onRetry }: Meth
           budget, so a run can stop before the end of a source. Each source above reports its own
           status, loaded range and latest run.
         </li>
+        {undatedTail ? (
+          <li>
+            <strong>Records without a tow date are not fully collected.</strong>{' '}
+            {undatedTailExplanation(meta?.types ?? [])}
+          </li>
+        ) : null}
         <li>
           <strong>The official crime feed lags.</strong> It is preliminary, refreshed daily, and
           withholds the most recent seven days, so the newest weeks are always thin.
@@ -237,9 +249,16 @@ function WhyTowsLookLow({ meta }: { meta: MetaResponse | null }) {
 
 function SourceCard({ source }: { source: MetaSource }) {
   const status = statusPresentation(source.status);
-  // `latestRun` is the latest run of any scope; the status badge above describes the
-  // broad coverage run, so the two can legitimately disagree.
-  const run = source.latestRun;
+  // The status badge describes the coverage run, so that is the run shown first. `latestRun` is
+  // the latest run of any scope and is shown separately, only when it is a different run.
+  // An API older than `coverageRun` falls back to `latestRun` alone.
+  const coverage = source.coverageRun ?? source.latestRun;
+  const coverageLabel = source.coverageRun ? 'Coverage run' : 'Latest run';
+  const other =
+    source.coverageRun && source.latestRun && source.latestRun.id !== source.coverageRun.id
+      ? source.latestRun
+      : null;
+  const completedScope = runScopeLabel(source.lastCompletedRun);
   const backfillNote = backfillRunNote(source);
 
   return (
@@ -297,7 +316,10 @@ function SourceCard({ source }: { source: MetaSource }) {
         </div>
         <div>
           <dt>Last completed run</dt>
-          <dd>{formatUtcTimestamp(source.lastCompletedAt)}</dd>
+          <dd>
+            {formatUtcTimestamp(source.lastCompletedAt)}
+            {completedScope ? ` (${completedScope})` : ''}
+          </dd>
         </div>
       </dl>
 
@@ -305,17 +327,24 @@ function SourceCard({ source }: { source: MetaSource }) {
 
       {backfillNote ? <p className="source-card__note">{backfillNote}</p> : null}
 
-      {run ? (
-        <p className="source-card__note">
-          Latest attempt: {run.status}
-          {run.reason ? ` (${run.reason.replace(/_/g, ' ')})` : ''} · started{' '}
-          {formatUtcTimestamp(run.startedAt)}
-          {run.pagesCommitted !== null ? ` · ${formatCount(run.pagesCommitted)} pages committed` : ''}
-          {run.rowsSeen !== null ? ` · ${formatCount(run.rowsSeen)} rows processed` : ''}
-          {run.pageBudget !== null ? ` · budget ${formatCount(run.pageBudget)} pages` : ''}. Rows
-          processed count work done, not additional unique events.
-        </p>
+      {coverage ? <RunNote label={coverageLabel} run={coverage} /> : null}
+      {other ? (
+        <RunNote label={`Most recently started run${runScopeLabel(other) ? ` (${runScopeLabel(other)})` : ''}`} run={other} />
       ) : null}
     </li>
+  );
+}
+
+function RunNote({ label, run }: { label: string; run: NonNullable<MetaSource['latestRun']> }) {
+  return (
+    <p className="source-card__note">
+      {label}: {run.status}
+      {run.reason ? ` (${run.reason.replace(/_/g, ' ')})` : ''} · started{' '}
+      {formatUtcTimestamp(run.startedAt)}
+      {run.pagesCommitted !== null ? ` · ${formatCount(run.pagesCommitted)} pages committed` : ''}
+      {run.rowsSeen !== null ? ` · ${formatCount(run.rowsSeen)} rows processed` : ''}
+      {run.pageBudget !== null ? ` · budget ${formatCount(run.pageBudget)} pages` : ''}. Rows
+      processed count work done, not additional unique events.
+    </p>
   );
 }

@@ -683,6 +683,12 @@ input[type='checkbox'] {
   border-radius: 2px;
 }
 
+/* A map position holding several record types: hollow, so it never reads as a type colour. */
+.swatch--ring {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 2px var(--ink-2);
+}
+
 .date-row {
   display: grid;
   grid-template-columns: 1fr 1fr;

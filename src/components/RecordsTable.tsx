@@ -223,14 +223,14 @@ export default function RecordsTable({
                         title={
                           mappable
                             ? 'Centre the map on this record'
-                            : 'This record has no usable location'
+                            : 'This record is not mapped'
                         }
                       >
                         <Crosshair size={14} aria-hidden="true" />
                         <span className="visually-hidden">
                           {mappable
                             ? `Show record on map: ${event.block ?? 'unnamed block'}`
-                            : 'No location for this record'}
+                            : 'This record is not mapped'}
                         </span>
                       </button>
                     </td>

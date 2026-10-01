@@ -83,9 +83,52 @@ export function isMappable(latitude: number | null, longitude: number | null): b
 export const LOCATION_METHOD_LABELS: Record<string, string> = {
   source: 'Official block-level coordinates',
   'block-centroid': 'Approximate block centroid',
-  unmapped: 'No usable location',
+  // Not "no usable location": some unmapped rows have a block that the next matching pass
+  // will place. Which case applies is not public per record, so the label states the fact.
+  unmapped: 'Not mapped',
 };
 
 export function locationMethodLabel(method: string): string {
   return LOCATION_METHOD_LABELS[method] ?? method;
+}
+
+/**
+ * Why a record can be off the map. True of every unmapped record without saying which case
+ * applies, because the API tells only the first apart (its `block` is null). The third case
+ * includes records changed since the pass because a re-read whose block changes resets the
+ * stored position.
+ */
+export const UNMAPPED_REASONS =
+  'A record stays off the map when it has no recognisable hundred-block, when no official crime report with coordinates shares its block, or when it was collected or changed after the last local matching pass.';
+
+export interface PositionGroup<T extends LatLngLike> {
+  latitude: number;
+  longitude: number;
+  /** Every supplied item at exactly this coordinate, in input order. */
+  items: T[];
+}
+
+/**
+ * Items on exactly the same coordinate, one group per position in first-seen order.
+ *
+ * Find My Car rows all sit on a block centroid, so every record on one block shares one
+ * stored coordinate. Drawn one marker per record they stack, and a click opens only the top
+ * one. Matching is exact, so nearby records are never merged and no position moves.
+ */
+export function groupByPosition<T extends LatLngLike>(items: readonly T[]): PositionGroup<T>[] {
+  const groups = new Map<string, PositionGroup<T>>();
+  for (const item of items) {
+    if (!Number.isFinite(item.latitude) || !Number.isFinite(item.longitude)) continue;
+    const key = `${item.latitude},${item.longitude}`;
+    const group = groups.get(key);
+    if (group) group.items.push(item);
+    else groups.set(key, { latitude: item.latitude, longitude: item.longitude, items: [item] });
+  }
+  return Array.from(groups.values());
+}
+
+/** Marker radius in pixels: 5 for one record, growing with the log of the count, capped at 12. */
+export function markerRadius(count: number): number {
+  if (!Number.isFinite(count) || count <= 1) return 5;
+  return Math.min(12, 5 + 1.5 * Math.log2(count));
 }

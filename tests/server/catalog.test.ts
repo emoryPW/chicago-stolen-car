@@ -4,6 +4,7 @@ import {
   crimeLagWarning,
   rereadDatesWarning,
   staleObservationWarning,
+  WARNINGS,
 } from '../../server/catalog';
 
 /** Exact wording of the public sentences. Every input is synthetic. */
@@ -23,7 +24,7 @@ describe('cpdBackfillWarning', () => {
       'The Find My Car historical backfill reads the source oldest record first. This traversal read dated records through 2025-03-14 ' +
         'and has moved on to the records the source lists without a tow date, which are only partly collected, ' +
         'so counts of record types that carry no tow date are provisional. ' +
-        'Find My Car records dated after 2025-03-14 have not been collected, continuing this backfill will not reliably collect them, ' +
+        'Find My Car records dated after 2025-03-14 have not been collected, and continuing this backfill will not reliably collect them, ' +
         'because the source lists newly dated records ahead of its undated ones.',
     );
     expect(text).not.toMatch(/separate pass|only partially|underrepresented/);
@@ -92,5 +93,12 @@ describe('staleObservationWarning', () => {
         'A record is observed again only when a collection pass reads it, and a pass over particular record types or dates refreshes only those records, ' +
         'so which records count as recent follows what was read most recently, not which vehicles are still listed or held.',
     );
+  });
+});
+
+describe('WARNINGS.cpdUndated', () => {
+  it('says almost only tows carry a tow date, without a quantifier such as many', () => {
+    expect(WARNINGS.cpdUndated).toContain('almost only tows');
+    expect(WARNINGS.cpdUndated).not.toMatch(/\bmany\b/i);
   });
 });

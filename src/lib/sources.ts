@@ -14,8 +14,9 @@ export interface StatusPresentation {
  * These describe the *coverage* run (the latest source-wide run), which is what `status` is
  * derived from, not `latestRun` (the latest run of any scope). A record-type-only pass can be
  * newer than the coverage run, so the older "last run" wording put "Last run failed" on the
- * badge beside "Latest attempt: running" on the same card — one card contradicting itself
- * during exactly the TOW-only pass this milestone exists to allow.
+ * badge beside a "Latest attempt: running" line on the same card — one card contradicting itself
+ * during exactly the TOW-only pass this milestone exists to allow. The card now shows the
+ * coverage run as the badge's run and a different, newer run only under its own label.
  */
 export const STATUS_PRESENTATION: Record<SourceStatus, StatusPresentation> = {
   not_imported: {

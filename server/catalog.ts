@@ -101,7 +101,7 @@ export const WARNINGS = {
   cpdOffsetPagination:
     'Find My Car uses offset pagination over changing operational results. Even a completed traversal is not a consistent snapshot or a complete historical archive.',
   cpdUndated:
-    'Many Find My Car stolen-vehicle rows have no tow date. Undated records are excluded whenever a date filter is applied.',
+    'In Find My Car almost only tows (TOW, PVTTOW) carry a tow date; its stolen-vehicle rows usually have none, and the undated part of that source may not be fully collected. Undated records are excluded whenever a date filter is applied.',
   cpdStatusUnknown:
     'Find My Car observations describe when a record was last seen in search results, not whether a vehicle is currently missing or held.',
   // Fallback wording for an oldest-first backfill whose cursor carries no usable frontier
@@ -200,13 +200,13 @@ function pastDatedRecordsWarning(frontierDate: string | null, loadedTo: string |
     'so counts of record types that carry no tow date are provisional. ';
   let later: string;
   if (frontierDate !== null && (loadedTo === null || loadedTo <= frontierDate)) {
-    later = `Find My Car records dated after ${after} have not been collected, `;
+    later = `Find My Car records dated after ${after} have not been collected, and `;
   } else if (frontierDate !== null) {
     later =
       `Find My Car records dated after ${after} were loaded by separate whole-date refresh reads (this copy holds dated records through ${loadedTo}), ` +
-      'not by this traversal, and the newest day is always incomplete; ';
+      'not by this traversal, and the newest day is always incomplete; and ';
   } else {
-    later = `Whether Find My Car records dated after ${after} are held depends on reads other than this traversal; `;
+    later = `Whether Find My Car records dated after ${after} are held depends on reads other than this traversal; and `;
   }
   return (
     `${head}${later}continuing this backfill will not reliably collect them, because the source lists newly dated records ahead of its undated ones.`

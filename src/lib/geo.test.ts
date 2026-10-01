@@ -5,8 +5,11 @@ import {
   cellCenter,
   cellSizeMeters,
   describeCellSize,
+  groupByPosition,
   isMappable,
   locationMethodLabel,
+  markerRadius,
+  UNMAPPED_REASONS,
 } from './geo';
 
 const CELL = { latitude: 41.88, longitude: -87.63, count: 25 };
@@ -84,10 +87,55 @@ describe('isMappable', () => {
 describe('locationMethodLabel', () => {
   it('spells out that block centroids are approximate', () => {
     expect(locationMethodLabel('block-centroid')).toBe('Approximate block centroid');
-    expect(locationMethodLabel('unmapped')).toBe('No usable location');
+    expect(locationMethodLabel('unmapped')).toBe('Not mapped');
   });
 
   it('passes unknown methods through unchanged', () => {
     expect(locationMethodLabel('future-method')).toBe('future-method');
+  });
+});
+
+describe('UNMAPPED_REASONS', () => {
+  it('names all three cases without claiming which applies', () => {
+    expect(UNMAPPED_REASONS).toMatch(/no recognisable hundred-block/);
+    expect(UNMAPPED_REASONS).toMatch(/no official crime report with coordinates shares its block/);
+    expect(UNMAPPED_REASONS).toMatch(/after the last local matching pass/);
+    expect(UNMAPPED_REASONS).not.toMatch(/usable/);
+  });
+});
+
+describe('groupByPosition', () => {
+  it('groups items on one exact coordinate, in first-seen order', () => {
+    const a = { latitude: 41.88, longitude: -87.63 };
+    const b = { latitude: 41.9, longitude: -87.7 };
+    const c = { latitude: 41.88, longitude: -87.63 };
+    const groups = groupByPosition([a, b, c]);
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toMatchObject({ latitude: 41.88, longitude: -87.63 });
+    expect(groups[0].items).toEqual([a, c]);
+    expect(groups[1].items).toEqual([b]);
+  });
+  it('never merges nearby coordinates', () => {
+    const groups = groupByPosition([
+      { latitude: 41.88, longitude: -87.63 },
+      { latitude: 41.880000001, longitude: -87.63 },
+    ]);
+    expect(groups).toHaveLength(2);
+  });
+  it('skips a non-finite coordinate', () => {
+    expect(groupByPosition([{ latitude: Number.NaN, longitude: -87.63 }])).toEqual([]);
+  });
+});
+
+describe('markerRadius', () => {
+  it('is 5 for one record or none', () => {
+    expect(markerRadius(1)).toBe(5);
+    expect(markerRadius(0)).toBe(5);
+  });
+  it('grows with the log of the count, capped at 12, never shrinking', () => {
+    expect(markerRadius(2)).toBeCloseTo(6.5, 5);
+    expect(markerRadius(4)).toBeCloseTo(8, 5);
+    expect(markerRadius(1000)).toBe(12);
+    for (let n = 1; n < 200; n += 1) expect(markerRadius(n + 1)).toBeGreaterThanOrEqual(markerRadius(n));
   });
 });

@@ -15,6 +15,14 @@ import type { TypeCatalogEntry } from '../lib/typeCatalog';
 import { typeStyle } from '../lib/palette';
 import { formatCount } from '../lib/format';
 import { statusPresentation } from '../lib/sources';
+import {
+  DATED_TYPES_NOTE,
+  UNDATED_TAIL_COUNT_NOTE,
+  UNDATED_TAIL_MARKER,
+  UNDATED_TAIL_TYPE_NOTE,
+  undatedTailTypes,
+  unreadUndatedTail,
+} from '../lib/undated';
 
 interface FilterPanelProps {
   filters: Filters;
@@ -57,6 +65,12 @@ export default function FilterPanel({
   const datePreset = activeDatePresetId(filters.from, filters.to, today);
   const emptySelection = isEmptyTypeSelection(filters.types);
   const dateFilterActive = Boolean(filters.from || filters.to);
+  // Find My Car's undated end is read last; until it is, the types that live there read as
+  // rare when they are only unread (lib/undated.ts).
+  const tailTypes = new Set(
+    undatedTailTypes(knownCodes, unreadUndatedTail(sources, filters.source), filters.source),
+  );
+  const undatedTailUnread = unreadUndatedTail(sources, null) !== null;
 
   const [query, setQuery] = useState(filters.q);
   const commit = useRef(onChange);
@@ -152,6 +166,7 @@ export default function FilterPanel({
                     <span className="type-option__code">
                       {entry.code}
                       {entry.unknown ? ' · unrecognised code, preserved' : ''}
+                      {tailTypes.has(entry.code) ? ` · ${UNDATED_TAIL_MARKER}` : ''}
                     </span>
                   </span>
                   <span className="type-option__count" aria-hidden={entry.selectedCount === null}>
@@ -166,6 +181,7 @@ export default function FilterPanel({
           Counts apply your date, source and search filters but ignore this selection, so an
           unchecked type shows what ticking it would add.{' '}
           {emptySelection ? 'No types are selected, so no records match.' : null}
+          {tailTypes.size > 0 ? ` ${UNDATED_TAIL_TYPE_NOTE}` : null}
         </p>
       </section>
 
@@ -216,7 +232,7 @@ export default function FilterPanel({
           {dateFilterActive
             ? `A date filter excludes every record with no known event date${
                 undatedTotal > 0 ? ` — ${formatCount(undatedTotal)} loaded ${undatedTotal === 1 ? 'record has' : 'records have'} none` : ''
-              }. Find My Car stolen-vehicle rows usually have no tow date.`
+              }. ${DATED_TYPES_NOTE}${undatedTailUnread ? ` ${UNDATED_TAIL_COUNT_NOTE}` : ''}`
             : 'No date bounds: records without an event date stay visible. This is the default so undated rows are never hidden.'}
         </p>
       </section>

@@ -35,7 +35,7 @@ INSERT OR IGNORE INTO sources (id, name, url, coverage, freshness_ttl_seconds) V
   ('cpd-find-my-car',
    'Chicago Police Find My Car vehicle search',
    'https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Search',
-   'Operational tow / stolen-vehicle search results collected in bounded page budgets. Offset pagination shifts during collection, retention is unverified, and many stolen-vehicle rows carry no tow date. Never a complete historical tow archive.',
+   'Operational tow / stolen-vehicle search results collected in bounded page budgets. Offset pagination shifts during collection, retention is unverified, and almost only tows carry a tow date, so the other record types are usually undated. Never a complete historical tow archive.',
    172800);
 
 -- One row per distinct source record. Source rows are preserved; cross-source links
