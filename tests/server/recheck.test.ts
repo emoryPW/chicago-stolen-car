@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CPD_SOURCE,
+  CRIME_SOURCE,
   createTestDb,
   getJson,
   insertEvent,
@@ -269,6 +270,7 @@ describe('a recheck run is not a run of the source', () => {
       inProgress: false,
       order: null,
       frontierDate: null,
+      stage: null,
       coveredTypes: [],
     });
   });
@@ -299,9 +301,11 @@ describe('a recheck run is not a run of the source', () => {
         'backfill',
         'count',
         'coverage',
+        'coverageRun',
         'freshnessTtlSeconds',
         'id',
         'lastCompletedAt',
+        'lastCompletedRun',
         'lastUpdated',
         'latestRun',
         'loadedDateRange',
@@ -356,5 +360,79 @@ describe('only a genuine recheck marker excludes a run', () => {
     const { source } = await cpdMeta();
     expect(source.status).toBe('importing');
     expect(source.backfill.frontierDate).toBe('2024-12-01');
+  });
+});
+
+describe('dates a re-read could not verify are disclosed, in aggregate', () => {
+  const record = (extra: Record<string, unknown>) => ({ attempts: 1, ...extra });
+
+  it('lists every attempted date no re-read verified', async () => {
+    broadRun({ id: 'SYNTH-RUN-ASC-REREAD' });
+    recheckRun({
+      id: 'SYNTH-RUN-RECHECK-OPEN',
+      cursor: recheckCursor({
+        dates: {
+          '2023-05-13': record({ status: 'verified' }),
+          '2023-06-02': record({ status: 'unreadable', attempts: 2 }),
+          '2023-07-19': record({}),
+        },
+      }),
+    });
+    const { warnings, text } = await cpdMeta();
+    expect(warnings).toContain('Of the 3 tow dates re-read to check for that, 2 have not been verified: 2023-06-02 and 2023-07-19.');
+    for (const key of ['SYNTH-RUN-RECHECK-OPEN', 'recheck', 'first_page', 'held_before', 'held_after']) {
+      expect(warnings, `warning leaked ${key}`).not.toContain(key);
+    }
+    expect(text).not.toContain('SYNTH-RUN-RECHECK-OPEN');
+  });
+
+  for (const order of ['unreadable first', 'verified first'] as const) {
+    it(`closes a date any run verified (${order})`, async () => {
+      const bad = { dates: { '2023-06-02': record({ status: 'unreadable' }) } };
+      const good = { dates: { '2023-06-02': record({ status: 'verified' }) } };
+      const [first, second] = order === 'unreadable first' ? [bad, good] : [good, bad];
+      recheckRun({ id: 'SYNTH-RUN-RECHECK-A', startedAt: '2026-09-25T10:00:00Z', cursor: first });
+      recheckRun({ id: 'SYNTH-RUN-RECHECK-B', startedAt: '2026-09-26T10:00:00Z', cursor: second });
+      const { warnings } = await cpdMeta();
+      expect(warnings).not.toMatch(/have not been verified|has not been verified/);
+    });
+  }
+
+  it('says nothing for the default fixture', async () => {
+    recheckRun({ id: 'SYNTH-RUN-RECHECK-DEFAULT' });
+    const { warnings } = await cpdMeta();
+    expect(warnings).not.toMatch(/not been verified/);
+  });
+
+  it('ignores junk and still answers', async () => {
+    recheckRun({ id: 'SYNTH-RUN-RECHECK-ARRAY', cursor: { dates: ['2023-06-02'] } });
+    recheckRun({ id: 'SYNTH-RUN-RECHECK-STRING', cursor: { dates: { '2023-06-03': 'unreadable' } } });
+    recheckRun({ id: 'SYNTH-RUN-RECHECK-BADKEY', cursor: { dates: { '2023-02-30': record({ status: 'unreadable' }) } } });
+    recheckRun({ id: 'SYNTH-RUN-RECHECK-TRUNC', cursor: '{"dates": ' });
+    const first = await cpdMeta();
+    expect(first.warnings).not.toMatch(/not been verified/);
+    await server!.close();
+    server = null;
+    recheckRun({
+      id: 'SYNTH-RUN-RECHECK-GOOD',
+      startedAt: '2026-09-27T10:00:00Z',
+      cursor: { dates: { '2023-06-02': record({ status: 'unreadable' }) } },
+    });
+    const { warnings } = await cpdMeta();
+    expect(warnings).toContain('Of the 1 tow date re-read to check for that, 1 has not been verified: 2023-06-02.');
+  });
+
+  it('does not parse a run that is not a re-read', async () => {
+    // A broad run whose cursor happens to hold a `dates` map is not a re-read.
+    broadRun({ id: 'SYNTH-RUN-ASC-DATES', cursor: liveCursor({ dates: { '2023-06-02': record({ status: 'unreadable' }) } }) });
+    const { warnings } = await cpdMeta();
+    expect(warnings).not.toMatch(/not been verified/);
+  });
+
+  it('stays out of another source\'s warnings', async () => {
+    recheckRun({ id: 'SYNTH-RUN-RECHECK-OPEN2', cursor: { dates: { '2023-06-02': record({ status: 'unreadable' }) } } });
+    server = await startServer(handle.db, testConfig(handle.file));
+    const { body } = await getJson(server, `/api/summary?source=${CRIME_SOURCE}`);
+    expect(body.warnings.join(' ')).not.toMatch(/not been verified/);
   });
 });

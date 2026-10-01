@@ -24,11 +24,13 @@ CREATE TABLE IF NOT EXISTS sources (
   freshness_ttl_seconds INTEGER
 );
 
+-- Seeded once: INSERT OR IGNORE never rewrites an existing row, so an edit here reaches new
+-- databases only; a live database keeps the text it was first seeded with.
 INSERT OR IGNORE INTO sources (id, name, url, coverage, freshness_ttl_seconds) VALUES
   ('chicago-crimes',
    'Chicago crime reports (Crimes — 2001 to Present)',
    'https://data.cityofchicago.org/Public-Safety/Crimes-2001-to-Present/ijzp-q8t2',
-   'Official reported motor vehicle theft incidents, block-level geography. Daily refresh excluding the most recent seven days. Preliminary reports; the category can include attempts. City of Chicago only, not surrounding suburbs.',
+   'Official reported motor vehicle theft incidents, block-level geography. The publisher describes a daily refresh that withholds the most recent seven days; this copy is only as current as its last load. Preliminary reports; the category can include attempts. City of Chicago only, not surrounding suburbs.',
    NULL),
   ('cpd-find-my-car',
    'Chicago Police Find My Car vehicle search',
@@ -109,11 +111,14 @@ CREATE TABLE IF NOT EXISTS import_runs (
   pages_committed  INTEGER NOT NULL DEFAULT 0,
   rows_seen        INTEGER NOT NULL DEFAULT 0,
   rows_written     INTEGER NOT NULL DEFAULT 0,
-  -- Safe short code only: budget_reached, schema_changed, access_denied, interrupted,
-  -- request_failed, source_fault, traversal_complete.
+  -- Safe short code only. Collection runs: budget_reached, schema_changed, access_denied,
+  -- interrupted, request_failed, source_fault, no_results, traversal_complete. Targeted re-read
+  -- runs also write dates_unverified; those runs are never published as runs.
   reason           TEXT,
   schema_version   TEXT NOT NULL DEFAULT '1',
-  -- PRIVATE replay material (JSON): query signature and pagination cursor.
+  -- PRIVATE replay material (JSON): query signature and pagination cursor. The API derives
+  -- aggregates from a few cursor values (frontier date, dated stage, unreadable pages, re-read
+  -- dates) and publishes none raw.
   query_signature  TEXT NOT NULL,
   cursor           TEXT
 );

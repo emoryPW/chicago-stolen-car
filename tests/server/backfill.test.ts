@@ -218,6 +218,7 @@ describe('the frontier date is published only when the cursor really holds one',
       inProgress: false,
       order: null,
       frontierDate: null,
+      stage: null,
       coveredTypes: [],
     });
   });
@@ -394,6 +395,7 @@ describe('other traversal shapes make no oldest-first claim', () => {
       inProgress: false,
       order: null,
       frontierDate: null,
+      stage: null,
       coveredTypes: [],
     });
   });
@@ -405,6 +407,7 @@ describe('other traversal shapes make no oldest-first claim', () => {
       inProgress: false,
       order: null,
       frontierDate: null,
+      stage: null,
       coveredTypes: [],
     });
   });
@@ -465,5 +468,257 @@ describe('run reasons and cursor privacy', () => {
     ]) {
       expect(text, `meta leaked ${key}`).not.toContain(key);
     }
+  });
+});
+
+const pastDatedCursor = () =>
+  liveCursor({ committed_page: 9104, frontier_date: '2025-03-14', last_page_rows: 20, last_page_dated_rows: 0 });
+
+describe('the dated stage', () => {
+  it('is dated while the last page still held a dated row', async () => {
+    broadRun({ id: 'SYNTH-RUN-STAGE-DATED', status: 'running', cursor: liveCursor() });
+    const { source } = await cpdMeta();
+    expect(source.backfill.stage).toBe('dated');
+  });
+
+  it('is undated once the last page held rows and none dated, and inProgress is unchanged', async () => {
+    broadRun({ id: 'SYNTH-RUN-STAGE-UNDATED', status: 'running', cursor: pastDatedCursor() });
+    const { source, warnings } = await cpdMeta();
+    expect(source.backfill).toMatchObject({
+      inProgress: true,
+      stage: 'undated',
+      frontierDate: '2025-03-14',
+    });
+    expect(warnings).toMatch(/This traversal read dated records through 2025-03-14/);
+    expect(warnings).not.toMatch(/underrepresented|only partially collected/);
+  });
+
+  const unknown: Array<[string, Record<string, unknown>]> = [
+    ['no counts', { committed_page: 9104, frontier_date: '2025-03-14' }],
+    ['an empty last page', liveCursor({ last_page_rows: 0, last_page_dated_rows: 0 })],
+    ['more dated rows than rows', liveCursor({ last_page_rows: 20, last_page_dated_rows: 21 })],
+    ['a string row count', liveCursor({ last_page_rows: '20', last_page_dated_rows: 0 })],
+    ['a fractional dated count', liveCursor({ last_page_rows: 20, last_page_dated_rows: 0.5 })],
+    ['a null dated count', liveCursor({ last_page_rows: 20, last_page_dated_rows: null })],
+  ];
+  for (const [label, cursor] of unknown) {
+    it(`is null for ${label}`, async () => {
+      broadRun({ id: 'SYNTH-RUN-STAGE-NULL', status: 'running', cursor });
+      const { source } = await cpdMeta();
+      expect(source.backfill.stage).toBeNull();
+    });
+  }
+
+  it('is null for a descending run', async () => {
+    broadRun({ id: 'SYNTH-RUN-STAGE-DESC', status: 'running', sortdir: 'DESC', cursor: pastDatedCursor() });
+    const { source } = await cpdMeta();
+    expect(source.backfill.stage).toBeNull();
+  });
+
+  it('is null, and failed stays failed, for a typed-only ledger', async () => {
+    insertRun(handle.db, {
+      id: 'SYNTH-RUN-STAGE-TYPED',
+      sourceId: CPD_SOURCE,
+      status: 'failed',
+      startedAt: NOW(),
+      finishedAt: NOW(),
+      reason: 'source_fault',
+      querySignature: scopedSignature('STLVEH', 'ASC'),
+      cursor: pastDatedCursor(),
+    });
+    const { source } = await cpdMeta();
+    expect(source.backfill.stage).toBeNull();
+    expect(source.status).toBe('failed');
+  });
+
+  it('keeps the legacy-cursor fallback hedged while it is in progress', async () => {
+    broadRun({ id: 'SYNTH-RUN-STAGE-LEGACY', status: 'running', cursor: { committed_page: 9104 } });
+    const { source, warnings } = await cpdMeta();
+    expect(source.backfill).toMatchObject({ inProgress: true, stage: null, frontierDate: null });
+    expect(warnings).toMatch(/has not recorded its position/);
+    expect(warnings).not.toMatch(/has passed|read dated records/);
+  });
+});
+
+describe('a transient fault past the dated records is partial coverage', () => {
+  function failed(reason: string | null, cursor: Record<string, unknown> | string | null = pastDatedCursor()): void {
+    broadRun({
+      id: 'SYNTH-RUN-FAULT',
+      status: 'failed',
+      reason,
+      startedAt: '2026-09-20T00:00:00Z',
+      finishedAt: '2026-09-27T07:57:24Z',
+      cursor,
+    });
+  }
+
+  it('reads source_fault as partial and publishes the run as it is', async () => {
+    failed('source_fault');
+    const { source, warnings, text } = await cpdMeta();
+    expect(source.status).toBe('partial');
+    expect(source.coverageRun).toMatchObject({
+      status: 'failed',
+      reason: 'source_fault',
+      scope: 'broad',
+      recordType: null,
+      order: 'oldest_first',
+      finishedAt: '2026-09-27T07:57:24Z',
+    });
+    expect(warnings).toMatch(/did not finish its requested scope/);
+    expect(warnings).toMatch(/This traversal read dated records through 2025-03-14/);
+    expect(warnings).not.toMatch(/only partially collected|underrepresented/);
+    expect(text).not.toContain('9104');
+    expect(text).not.toContain('last_page_dated_rows');
+  });
+
+  it('says when and how the coverage run last ended, so partial cannot hide a stall', async () => {
+    failed('source_fault');
+    const { source } = await cpdMeta();
+    expect(source.coverage).toContain('The coverage run last ended 2026-09-27, failed/source_fault.');
+  });
+
+  it('adds nothing to the coverage note when the status is not softened', async () => {
+    failed('schema_changed');
+    const { source } = await cpdMeta();
+    expect(source.coverage).not.toContain('last ended');
+  });
+
+  it('reads request_failed as partial', async () => {
+    failed('request_failed');
+    expect((await cpdMeta()).source.status).toBe('partial');
+  });
+
+  it('keeps schema_changed failed', async () => {
+    failed('schema_changed');
+    expect((await cpdMeta()).source.status).toBe('failed');
+  });
+
+  it('keeps a failure inside the dated range failed', async () => {
+    failed('source_fault', liveCursor());
+    expect((await cpdMeta()).source.status).toBe('failed');
+  });
+
+  it('keeps a failure with an unpublished reason failed', async () => {
+    failed('Traceback: synthetic');
+    const { source } = await cpdMeta();
+    expect(source.coverageRun.reason).toBeNull();
+    expect(source.status).toBe('failed');
+  });
+
+  it('keeps access_denied unavailable', async () => {
+    broadRun({ id: 'SYNTH-RUN-DENIED', status: 'unavailable', reason: 'access_denied', cursor: pastDatedCursor() });
+    expect((await cpdMeta()).source.status).toBe('unavailable');
+  });
+
+  it('keeps running importing and budget_reached partial', async () => {
+    broadRun({ id: 'SYNTH-RUN-RUNNING', status: 'running', cursor: pastDatedCursor() });
+    expect((await cpdMeta()).source.status).toBe('importing');
+    handle.db.exec('DELETE FROM import_runs');
+    broadRun({ id: 'SYNTH-RUN-BUDGET', status: 'partial', reason: 'budget_reached', cursor: pastDatedCursor() });
+    server && (await server.close());
+    server = null;
+    expect((await cpdMeta()).source.status).toBe('partial');
+  });
+
+  it('still decides from the coverage run when a later typed run is the latest', async () => {
+    failed('source_fault');
+    insertRun(handle.db, {
+      id: 'SYNTH-RUN-TYPED-LATER',
+      sourceId: CPD_SOURCE,
+      status: 'complete',
+      startedAt: '2026-09-28T00:00:00Z',
+      finishedAt: '2026-09-28T06:00:00Z',
+      reason: 'traversal_complete',
+      querySignature: scopedSignature('TOW', 'DESC'),
+      cursor: liveCursor(),
+    });
+    const { source, warnings } = await cpdMeta();
+    expect(source.latestRun.id).toBe('SYNTH-RUN-TYPED-LATER');
+    expect(source.status).toBe('partial');
+    expect(warnings).toMatch(/did not finish its requested scope/);
+  });
+});
+
+describe('runs carry their scope', () => {
+  it('separates the latest, coverage and last completed runs', async () => {
+    broadRun({
+      id: 'SYNTH-RUN-BROAD',
+      status: 'failed',
+      reason: 'source_fault',
+      startedAt: '2026-09-01T00:00:00Z',
+      finishedAt: '2026-09-01T05:00:00Z',
+    });
+    insertRun(handle.db, {
+      id: 'SYNTH-RUN-TOW',
+      sourceId: CPD_SOURCE,
+      status: 'complete',
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T06:00:00Z',
+      reason: 'traversal_complete',
+      querySignature: scopedSignature('TOW', 'DESC'),
+      cursor: liveCursor(),
+    });
+    const { source } = await cpdMeta();
+    expect(source.latestRun).toMatchObject({ id: 'SYNTH-RUN-TOW', scope: 'typed', recordType: 'TOW', order: 'newest_first' });
+    expect(source.coverageRun).toMatchObject({ id: 'SYNTH-RUN-BROAD', scope: 'broad', recordType: null, order: 'oldest_first' });
+    expect(source.lastCompletedRun.id).toBe('SYNTH-RUN-TOW');
+    expect(source.lastCompletedAt).toBe('2026-09-22T06:00:00Z');
+    expect(source.lastCompletedRun.finishedAt).toBe(source.lastCompletedAt);
+  });
+
+  it('has no last completed run before one completes', async () => {
+    broadRun({ id: 'SYNTH-RUN-ONLY', status: 'running' });
+    const { source } = await cpdMeta();
+    expect(source.lastCompletedRun).toBeNull();
+    expect(source.lastCompletedAt).toBeNull();
+  });
+
+  it('publishes no code that fails the allowlist', async () => {
+    insertRun(handle.db, {
+      id: 'SYNTH-RUN-ODD',
+      sourceId: CPD_SOURCE,
+      status: 'partial',
+      startedAt: NOW(),
+      querySignature: { ...scopedSignature('TOW'), record_type: 'tow; DROP' },
+      cursor: liveCursor(),
+    });
+    const { source } = await cpdMeta();
+    expect(source.latestRun).toMatchObject({ scope: 'typed', recordType: null });
+  });
+
+  it('reads an unparseable signature as broad with no order', async () => {
+    insertRun(handle.db, {
+      id: 'SYNTH-RUN-BAD-SIG',
+      sourceId: CPD_SOURCE,
+      status: 'running',
+      startedAt: NOW(),
+      heartbeatAt: NOW(),
+      querySignature: 'not json at all',
+      cursor: liveCursor(),
+    });
+    const { source } = await cpdMeta();
+    expect(source.latestRun).toMatchObject({ scope: 'broad', recordType: null, order: null });
+  });
+});
+
+describe('the undated-stage warning follows what has been loaded', () => {
+  it('says later dated rows were loaded by separate reads once the range passes the frontier', async () => {
+    insertEvent(handle.db, {
+      sourceId: CPD_SOURCE,
+      rowKey: 'SYNTH-CPD-PAST-FRONTIER',
+      recordType: 'TOW',
+      occurredAt: '2025-03-20',
+      block: '088XX S INVENTED ST',
+    });
+    broadRun({ id: 'SYNTH-RUN-PAST', status: 'running', cursor: pastDatedCursor() });
+    const { warnings } = await cpdMeta();
+    expect(warnings).toMatch(/were loaded by separate whole-date refresh reads \(this copy holds dated records through 2025-03-20\)/);
+    expect(warnings).not.toMatch(/have not been collected/);
+  });
+
+  it('says they have not been collected while the range ends at the frontier', async () => {
+    broadRun({ id: 'SYNTH-RUN-NOT-PAST', status: 'running', cursor: pastDatedCursor() });
+    const { warnings } = await cpdMeta();
+    expect(warnings).toMatch(/dated after 2025-03-14 have not been collected/);
   });
 });

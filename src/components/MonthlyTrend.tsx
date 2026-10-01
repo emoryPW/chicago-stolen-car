@@ -44,6 +44,11 @@ const HATCH_ID = 'cva-uncollected-hatch';
  * is otherwise invisible — the chart's own shape ("tows collapse after 2023") is an
  * artefact of where the traversal has got to, not of Chicago.
  *
+ * Once the traversal has passed the source's last dated record the months after it are no
+ * longer "still rising", they are not collected at all, and an empty column there would read
+ * as "nothing happened". They stay shaded, past the later of the frontier and the loaded
+ * range, and say "not collected" instead of a zero (see `pendingCount`).
+ *
  * The chart is drawn at the measured width of its own container (never at a fixed or
  * minimum pixel width), and the SVG additionally carries a viewBox with
  * `max-width: 100%`, so a stale measurement can only scale the drawing down — it can
@@ -145,7 +150,9 @@ export default function MonthlyTrend({
                 {uncollected
                   ? ` The collection column marks the months after ${formatMonthLabel(
                       uncollected.frontierMonth,
-                    )} that the Find My Car backfill has not reached yet; their counts are still rising.`
+                    )} that the Find My Car backfill has not reached yet; ${
+                      uncollected.pastDated ? 'nothing has been collected for them' : 'their counts are still rising'
+                    }.`
                   : ''}
               </caption>
               <thead>
@@ -161,10 +168,16 @@ export default function MonthlyTrend({
                 {monthly.map((bucket, index) => (
                   <tr key={bucket.month}>
                     <th scope="row">{formatMonthLabel(bucket.month)}</th>
-                    <td className="num">{formatCount(bucket.count)}</td>
+                    <td className="num">
+                      {pendingCount(bucket.count, uncollected !== null && index >= uncollected.fromIndex, uncollected)}
+                    </td>
                     {uncollected ? (
                       <td>
-                        {index >= uncollected.fromIndex ? 'Not yet collected' : 'Collected'}
+                        {index >= uncollected.fromIndex
+                          ? uncollected.pastDated
+                            ? 'Not collected'
+                            : 'Not yet collected'
+                          : 'Collected'}
                       </td>
                     ) : null}
                   </tr>
@@ -195,7 +208,11 @@ export default function MonthlyTrend({
                 uncollected
                   ? ` Months after ${formatMonthLabel(
                       uncollected.frontierMonth,
-                    )} are shaded as not yet collected: the Find My Car backfill has not reached them, so those counts are still rising.`
+                    )} are shaded as not yet collected: the Find My Car backfill has not reached them, ${
+                      uncollected.pastDated
+                        ? 'so nothing has been collected for them and an empty column means no data, not no records'
+                        : 'so those counts are still rising'
+                    }.`
                   : ''
               } The same numbers are available in the table view.`}
             >
@@ -265,9 +282,13 @@ export default function MonthlyTrend({
                   const height = scaleMax === 0 ? 0 : (bucket.count / scaleMax) * innerHeight;
                   const y = innerHeight - height;
                   const pending = uncollected !== null && index >= uncollected.fromIndex;
-                  const label = `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records${
-                    pending ? ', not yet fully collected' : ''
-                  }`;
+                  const label = !pending
+                    ? `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records`
+                    : uncollected.pastDated
+                      ? bucket.count === 0
+                        ? `${formatMonthLabel(bucket.month)}: not collected`
+                        : `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records, not collected by the backfill`
+                      : `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records, not yet fully collected`;
                   return (
                     <g
                       key={bucket.month}
@@ -317,13 +338,21 @@ export default function MonthlyTrend({
 
           <p className="chart-readout" role="status">
             {active ? (
-              <>
-                <strong>{formatCount(active.count)}</strong> records ·{' '}
-                {formatMonthLabel(active.month)}
-                {uncollected && hovered !== null && hovered >= uncollected.fromIndex
-                  ? ' · not yet fully collected'
-                  : ''}
-              </>
+              uncollected && hovered !== null && hovered >= uncollected.fromIndex && uncollected.pastDated && active.count === 0 ? (
+                <>
+                  <strong>Not collected</strong> · {formatMonthLabel(active.month)}
+                </>
+              ) : (
+                <>
+                  <strong>{formatCount(active.count)}</strong> records ·{' '}
+                  {formatMonthLabel(active.month)}
+                  {uncollected && hovered !== null && hovered >= uncollected.fromIndex
+                    ? uncollected.pastDated
+                      ? ' · not collected by the backfill'
+                      : ' · not yet fully collected'
+                    : ''}
+                </>
+              )
             ) : (
               <span className="chart-readout__idle">
                 Hover or tab through the columns for monthly values, or switch to the table view.
@@ -338,17 +367,38 @@ export default function MonthlyTrend({
   );
 }
 
+type Uncollected = NonNullable<ReturnType<typeof uncollectedMonths>>;
+
+/**
+ * What a month's count column shows. A month after a traversal that has passed the dated
+ * records and has no collected record is "Not collected", never a zero: zero is a claim.
+ */
+export function pendingCount(count: number, pending: boolean, uncollected: Uncollected | null): string {
+  if (pending && uncollected?.pastDated && count === 0) return 'Not collected';
+  return formatCount(count);
+}
+
 /**
  * The shading's text equivalent, shown in both the chart and the table view. It names the
  * front as a date rather than leaving the reader to infer it from a hatch, and names the
  * types it applies to, because the same shaded months are already covered for the types a
- * separate scoped pass has already read across every date.
+ * separate scoped pass has already read across every date. Once the traversal is past the
+ * dated records it does not promise the counts will rise, only that nothing is collected.
  */
-function UncollectedNote({
-  uncollected,
-}: {
-  uncollected: NonNullable<ReturnType<typeof uncollectedMonths>>;
-}) {
+export function UncollectedNote({ uncollected }: { uncollected: Uncollected }) {
+  if (uncollected.pastDated) {
+    return (
+      <p className="chart-note">
+        <span className="chart-note__swatch" aria-hidden="true" />
+        <span>
+          <strong>Not collected.</strong> Find My Car records collected so far end at{' '}
+          {formatEventDate(uncollected.frontierDate)}. Months after {formatMonthLabel(uncollected.frontierMonth)}{' '}
+          hold no collected {typeLabelList(uncollected.types)} records, so an empty column there means nothing was
+          collected, not that nothing happened.
+        </span>
+      </p>
+    );
+  }
   return (
     <p className="chart-note">
       <span className="chart-note__swatch" aria-hidden="true" />

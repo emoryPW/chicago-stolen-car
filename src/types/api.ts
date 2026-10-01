@@ -57,6 +57,11 @@ export interface LatestRun {
   pagesCommitted: number | null;
   rowsSeen: number | null;
   reason: string | null;
+  /** `broad` searched every record type, `typed` one. Absent from an API older than this field. */
+  scope?: 'broad' | 'typed';
+  /** The typed run's code when it is a safe short code; null for a broad run. */
+  recordType?: string | null;
+  order?: 'oldest_first' | 'newest_first' | null;
 }
 
 /**
@@ -69,11 +74,16 @@ export interface LatestRun {
  * ever exposes. `coveredTypes` are record types a separate scoped pass has read across
  * every date, so they are *not* underrepresented behind the front. That is date coverage,
  * not proven completeness: the pass shares the offset-pagination caveat.
+ *
+ * `stage` is `undated` once the traversal has passed the source's last dated record; every
+ * dated claim downstream is keyed on it. Absent from an API older than this field, which reads
+ * as the old behaviour.
  */
 export interface SourceBackfill {
   inProgress: boolean;
   order: 'oldest_first' | 'newest_first' | null;
   frontierDate: string | null;
+  stage?: 'dated' | 'undated' | null;
   coveredTypes: string[];
 }
 
@@ -96,6 +106,10 @@ export interface MetaSource {
   staleCount: number;
   /** Latest run of **any** scope — not necessarily the run `status` describes. */
   latestRun: LatestRun | null;
+  /** The run `status` describes: the coverage run. */
+  coverageRun?: LatestRun | null;
+  /** The run whose finish `lastCompletedAt` reports. */
+  lastCompletedRun?: LatestRun | null;
   backfill: SourceBackfill;
 }
 

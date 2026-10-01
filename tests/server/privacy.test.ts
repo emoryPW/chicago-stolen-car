@@ -149,7 +149,15 @@ describe('public output allowlist', () => {
         'pagesCommitted',
         'rowsSeen',
         'reason',
+        'scope',
+        'recordType',
+        'order',
       ].sort(),
     );
+    // The fixture's only run is partial/budget_reached: it is the coverage run, and nothing
+    // has completed, so no last-completed run exists.
+    expect(Object.keys(cpd.coverageRun).sort()).toEqual(Object.keys(cpd.latestRun).sort());
+    expect(cpd.latestRun.status).toBe('partial');
+    expect(cpd.lastCompletedRun).toBeNull();
   });
 });

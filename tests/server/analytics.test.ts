@@ -220,6 +220,33 @@ describe('coverage metadata', () => {
     expect(body.warnings.join(' ')).toMatch(/partial/i);
   });
 
+  it('keeps the crimes publisher claim apart from what this copy holds', async () => {
+    insertEvent(handle.db, { sourceId: CRIME_SOURCE, rowKey: 'SYNTH-CRIME-LAG-1', recordType: 'STLVEH', occurredAt: '2026-02-01T00:00:00' });
+    insertEvent(handle.db, { sourceId: CRIME_SOURCE, rowKey: 'SYNTH-CRIME-LAG-2', recordType: 'STLVEH', occurredAt: '2025-12-30T00:00:00' });
+    insertRun(handle.db, {
+      id: 'run-lag-complete',
+      sourceId: CRIME_SOURCE,
+      status: 'complete',
+      startedAt: '2026-09-01T00:00:00Z',
+      finishedAt: '2026-09-01T01:00:00Z',
+      reason: 'traversal_complete',
+    });
+    const api = await start();
+    const warnings = (await getJson(api, '/api/meta')).body.warnings.join(' ');
+    expect(warnings).toContain('This copy holds reports dated through 2026-02-01, from a load that finished on 2026-09-01 (UTC)');
+    expect(warnings).toMatch(/describes the dataset as refreshed daily/);
+    expect(warnings).toContain('Crime rows have no freshness window');
+    expect(warnings).not.toMatch(/exclude the most recent seven days/);
+  });
+
+  it('drops the load clause while no crimes run has completed', async () => {
+    insertEvent(handle.db, { sourceId: CRIME_SOURCE, rowKey: 'SYNTH-CRIME-LAG-3', recordType: 'STLVEH', occurredAt: '2026-02-01T00:00:00' });
+    const api = await start();
+    const warnings = (await getJson(api, '/api/meta')).body.warnings.join(' ');
+    expect(warnings).toContain('This copy holds reports dated through 2026-02-01;');
+    expect(warnings).not.toContain('from a load');
+  });
+
   it('reports an abandoned running run as an interrupted partial', async () => {
     insertRun(handle.db, {
       id: 'run-abandoned',
@@ -322,5 +349,6 @@ describe('observation freshness', () => {
     expect(cpd.freshnessTtlSeconds).toBe(3600);
     expect(cpd.staleCount).toBe(1);
     expect(meta.body.warnings.join(' ')).toMatch(/stale/i);
+    expect(meta.body.warnings.join(' ')).toMatch(/observed again only when a collection pass reads it/);
   });
 });

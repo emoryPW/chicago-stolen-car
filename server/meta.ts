@@ -7,12 +7,15 @@ import {
   KNOWN_TYPES,
   WARNINGS,
   cpdBackfillWarning,
+  crimeLagWarning,
   describeType,
   importingCoverageWarning,
   partialCoverageWarning,
   publicRunReason,
+  rereadDatesWarning,
   staleObservationWarning,
   unreadablePagesWarning,
+  type BackfillStage,
 } from './catalog';
 import {
   buildWhere,
@@ -62,6 +65,9 @@ export function serializeContext(sources: SourceRow[], now: Date = new Date()): 
 
 export type RunStatus = 'running' | 'partial' | 'complete' | 'failed' | 'unavailable';
 
+/** 'broad' searched every record type, as the historical traversal and every crimes run do. */
+export type RunScope = 'broad' | 'typed';
+
 export interface PublicRun {
   id: string;
   status: RunStatus;
@@ -72,6 +78,23 @@ export interface PublicRun {
   pagesCommitted: number;
   rowsSeen: number;
   reason: string | null;
+  /** The run's scope; an unparseable signature reads as broad, as everywhere else. */
+  scope: RunScope;
+  /** The one record type a typed run searched, when it is a safe short code; otherwise null. */
+  recordType: string | null;
+  /** The run's own order, in `backfill.order`'s vocabulary; null when its signature has none. */
+  order: BackfillOrder | null;
+}
+
+/** What a run's private signature says about the population it read, already parsed. */
+interface RunShape {
+  scope: string;
+  sortdir: string | null;
+}
+
+/** One reading of a normalized sort direction, shared by every run's projection and `backfill`. */
+function orderOf(sortdir: string | null): BackfillOrder | null {
+  return sortdir === 'ASC' ? 'oldest_first' : sortdir === 'DESC' ? 'newest_first' : null;
 }
 
 function utc(value: string | null): string | null {
@@ -84,8 +107,10 @@ function utc(value: string | null): string | null {
  * `reason` passes through a short-code allowlist, so stored free text can never surface.
  * A `running` run whose heartbeat has gone quiet is reported as an interrupted partial run
  * rather than leaving a source permanently "importing".
+ * Scope and order travel as a two-value scope, an allowlisted code and an order word; the
+ * signature itself never does.
  */
-function publicRun(row: Row, config: Config, now: Date): PublicRun {
+function publicRun(row: Row, config: Config, now: Date, shape: RunShape): PublicRun {
   let status = String(row.status) as RunStatus;
   let reason = publicRunReason(str(row.reason));
   if (status === 'running') {
@@ -106,6 +131,9 @@ function publicRun(row: Row, config: Config, now: Date): PublicRun {
     pagesCommitted: num(row.pages_committed),
     rowsSeen: num(row.rows_seen),
     reason,
+    scope: shape.scope === '' ? 'broad' : 'typed',
+    recordType: shape.scope !== '' && COVERED_TYPE_PATTERN.test(shape.scope) ? shape.scope : null,
+    order: orderOf(shape.sortdir),
   };
 }
 
@@ -121,6 +149,8 @@ interface LedgerEntry {
   /** 'ASC' | 'DESC' as the collector normalizes them; null when the signature carries no order. */
   sortdir: string | null;
   frontierDate: string | null;
+  /** Whether the blank ascending traversal has passed the source's dated records; null otherwise. */
+  stage: BackfillStage | null;
   /** How many pages this run could not read, and the dates they sat near. Never their numbers. */
   unreadable: UnreadablePages;
 }
@@ -195,6 +225,24 @@ function unreadablePages(cursor: Record<string, unknown> | null): UnreadablePage
   return { count, nearDates: Array.from(dates).sort() };
 }
 
+/**
+ * Where a blank ascending traversal stands against the source's own boundary between its
+ * dated records and the undated ones it lists after them, read off the last committed page.
+ * `undated` is the predicate the traverse driver pauses on (`dated_boundary_reached` in
+ * ingestion/traverse.py): a page that held rows and not one tow date among them, which in an
+ * ascending tow-date listing can only lie past every dated record. Only the verdict leaves this
+ * function; the counts are cursor values like any other. A cursor written before the counts
+ * existed, or holding anything but whole numbers that fit together, answers null, as it does
+ * for the driver. Change both together.
+ */
+function datedStage(cursor: Record<string, unknown> | null): BackfillStage | null {
+  const rows = cursor?.last_page_rows;
+  const dated = cursor?.last_page_dated_rows;
+  if (typeof rows !== 'number' || !Number.isInteger(rows) || rows < 1) return null;
+  if (typeof dated !== 'number' || !Number.isInteger(dated) || dated < 0 || dated > rows) return null;
+  return dated === 0 ? 'undated' : 'dated';
+}
+
 function ledgerEntry(row: Row, config: Config, now: Date): LedgerEntry {
   const signature = jsonObject(str(row.query_signature));
   const scope = typeof signature?.record_type === 'string' ? signature.record_type : '';
@@ -209,10 +257,13 @@ function ledgerEntry(row: Row, config: Config, now: Date): LedgerEntry {
     typeof frontier === 'string' && isValidDate(frontier) ? frontier : null;
 
   return {
-    run: publicRun(row, config, now),
+    run: publicRun(row, config, now, { scope, sortdir }),
     scope,
     sortdir,
     frontierDate,
+    // Only the blank ascending traversal has a dated end to pass: a typed pass over an undated
+    // type would read as past it from its first page.
+    stage: scope === '' && sortdir === 'ASC' ? datedStage(cursor) : null,
     unreadable: unreadablePages(cursor),
   };
 }
@@ -230,7 +281,7 @@ function ledgerEntry(row: Row, config: Config, now: Date): LedgerEntry {
  *
  * Read as defensively as everything else here: an unparseable signature is not a recheck, so
  * it goes on reading as the broad scope, which understates coverage rather than overstating
- * it.
+ * it. Its per-date verdicts travel only as the aggregate in `rereadDates`: dates, never a run.
  */
 function isRecheck(signature: Record<string, unknown> | null): boolean {
   return signature?.mode === 'recheck';
@@ -257,16 +308,65 @@ function runLedger(db: DatabaseSync, sourceId: string, config: Config, now: Date
  * The newest finish among the runs that collected the source. Read off the ledger rather than
  * from a `MAX(finished_at)` over `import_runs`, so that a recheck run is excluded here for the
  * same reason it is excluded everywhere else, and so that only one query decides what a run is.
+ * The entry, not only its time, so `lastCompletedAt` can be published beside the run it names: a
+ * TOW-only pass finishing last otherwise read as the whole source's last completion (coverage
+ * audit, 2026-09-29). On a tie the newer-started run is kept (entries arrive newest first).
  */
-function lastCompleted(entries: LedgerEntry[]): string | null {
-  return (
-    entries
-      .filter((entry) => entry.run.status === 'complete')
-      .map((entry) => entry.run.finishedAt)
-      .filter((value): value is string => value !== null)
-      .sort()
-      .pop() ?? null
+function lastCompletedEntry(entries: LedgerEntry[]): LedgerEntry | null {
+  let newest: LedgerEntry | null = null;
+  for (const entry of entries) {
+    const finished = entry.run.finishedAt;
+    if (entry.run.status !== 'complete' || finished === null) continue;
+    if (newest === null || finished > (newest.run.finishedAt as string)) newest = entry;
+  }
+  return newest;
+}
+
+/** The dates targeted re-reads attempted, and those of them no re-read has verified. */
+interface RereadDates {
+  attempted: number;
+  open: string[];
+}
+
+/**
+ * What the targeted re-reads found, in aggregate: the one thing about them that is published.
+ * A re-read is never a run of the source (see isRecheck), but its per-date verdicts are the only
+ * record of which tow dates a listing rebuild may have cost, so a date it tried and could not
+ * verify is a possible hole like an unreadable page, and was undisclosed until the coverage
+ * audit of 2026-09-29. The rule mirrors the collector's own (`verified_dates` in
+ * ingestion/recheck.py): a date any re-read verified is settled, and every other date one
+ * recorded stays open, whatever it recorded. It additionally ignores keys that are not strictly
+ * valid calendar dates and records that are not objects, as every private record is read
+ * defensively, so the published list can be a subset of what `recheck --auto` would re-read.
+ *
+ * Cost: one pass over this source's runs, parsing only recheck cursors, once per
+ * buildWarnings call (never per source row). It is bounded by the number of re-read dates,
+ * which are calendar days.
+ */
+function rereadDates(db: DatabaseSync, sourceId: string): RereadDates {
+  const attempted = new Set<string>();
+  const verified = new Set<string>();
+  // A cheap superset filter (isRecheck below is the real test), so the common case parses nothing.
+  const rows = all(
+    db,
+    "SELECT query_signature, cursor FROM import_runs WHERE source_id = ? AND query_signature LIKE '%recheck%'",
+    [sourceId],
   );
+  for (const row of rows) {
+    if (!isRecheck(jsonObject(str(row.query_signature)))) continue;
+    const dates = jsonObject(str(row.cursor))?.dates;
+    if (dates === null || typeof dates !== 'object' || Array.isArray(dates)) continue;
+    for (const [date, record] of Object.entries(dates as Record<string, unknown>)) {
+      if (!isValidDate(date)) continue;
+      if (record === null || typeof record !== 'object' || Array.isArray(record)) continue;
+      attempted.add(date);
+      if ((record as Record<string, unknown>).status === 'verified') verified.add(date);
+    }
+  }
+  return {
+    attempted: attempted.size,
+    open: Array.from(attempted).filter((date) => !verified.has(date)).sort(),
+  };
 }
 
 export function latestRun(db: DatabaseSync, sourceId: string, config: Config, now: Date): PublicRun | null {
@@ -283,6 +383,13 @@ export interface SourceBackfill {
   order: BackfillOrder | null;
   /** Oldest-first: the newest date the traversal has committed. Newest-first: the oldest. */
   frontierDate: string | null;
+  /**
+   * Where the coverage run stands against the source's split between dated and undated records:
+   * `dated` while its last committed page still held a dated row, `undated` once one held rows
+   * and none dated. Null unless the coverage run is the blank ascending traversal and its cursor
+   * can answer.
+   */
+  stage: BackfillStage | null;
   /** Record types a separate scoped traversal has covered over every date, not every row. */
   coveredTypes: string[];
 }
@@ -382,8 +489,7 @@ function unreadablePagesAcrossScopes(entries: LedgerEntry[]): UnreadablePages {
 
 function backfillFor(entries: LedgerEntry[]): SourceBackfill {
   const coverage = coverageEntry(entries);
-  const order: BackfillOrder | null =
-    coverage?.sortdir === 'ASC' ? 'oldest_first' : coverage?.sortdir === 'DESC' ? 'newest_first' : null;
+  const order = orderOf(coverage?.sortdir ?? null);
   const unfinished = coverage !== null && UNFINISHED_STATUSES.has(coverage.run.status);
 
   return {
@@ -392,6 +498,7 @@ function backfillFor(entries: LedgerEntry[]): SourceBackfill {
     inProgress: order === 'oldest_first' && unfinished,
     order,
     frontierDate: order === null ? null : (coverage?.frontierDate ?? null),
+    stage: coverage?.stage ?? null,
     coveredTypes: coveredTypes(entries),
   };
 }
@@ -414,6 +521,10 @@ export interface SourceMeta {
   staleCount: number;
   /** Latest run of any scope, which is not necessarily the run `status` is derived from. */
   latestRun: PublicRun | null;
+  /** The run `status` and `backfill` describe: see coverageEntry. */
+  coverageRun: PublicRun | null;
+  /** The run whose finish `lastCompletedAt` reports, so that time can carry its scope. */
+  lastCompletedRun: PublicRun | null;
   backfill: SourceBackfill;
 }
 
@@ -421,7 +532,40 @@ function sourceFilters(sourceId: string): Filters {
   return { types: null, from: null, to: null, q: null, source: sourceId, view: 'analytics' };
 }
 
-function statusFor(run: PublicRun | null, rawCount: number): SourceStatus {
+/**
+ * The failures the traverse driver retries as transient: both reach it as exit 5
+ * (ingestion/cli.py), where a schema change is 3 and an access refusal 4.
+ */
+const TRANSIENT_FAILURE_REASONS: ReadonlySet<string> = new Set(['source_fault', 'request_failed']);
+
+/**
+ * A coverage run that failed on a transient fault after it had passed the source's last dated
+ * record. Past that point the traversal has read past every dated record it will reach, so
+ * whether the driver paused there, as it does by default, or carried on through the undated
+ * remainder, the fault leaves the coverage a clean stop leaves: the undated remainder is not
+ * collected, which is what `partial` says. Reported as `failed`, it put a critical "Coverage run
+ * failed" badge on the blank traversal for faulting in a rebuild band on the page after the one
+ * where it passed the end, on 2026-09-27 (coverage audit, 2026-09-29). `coverageRun` still
+ * publishes the run's own `failed` and its reason. Everything else stays `failed`: a schema
+ * change at any stage, any failure before the dated records were passed or at a position the
+ * cursor cannot tell, and a reason that is not a published code.
+ *
+ * The downgrade has no time bound, so it can hide a long-stalled tail (a resume with
+ * --continue-undated that keeps faulting reads the same). The staleness signal is
+ * `coverageRun.finishedAt`, and sourceMeta states it in the coverage note.
+ */
+function faultedPastDatedRecords(coverage: LedgerEntry): boolean {
+  const reason = coverage.run.reason;
+  return (
+    coverage.run.status === 'failed' &&
+    coverage.stage === 'undated' &&
+    reason !== null &&
+    TRANSIENT_FAILURE_REASONS.has(reason)
+  );
+}
+
+function statusFor(coverage: LedgerEntry | null, rawCount: number): SourceStatus {
+  const run = coverage?.run ?? null;
   if (!run) return rawCount > 0 ? 'partial' : 'not_imported';
   switch (run.status) {
     case 'running':
@@ -429,12 +573,23 @@ function statusFor(run: PublicRun | null, rawCount: number): SourceStatus {
     case 'complete':
       return 'ready';
     case 'failed':
-      return 'failed';
+      return coverage !== null && faultedPastDatedRecords(coverage) ? 'partial' : 'failed';
     case 'unavailable':
       return 'unavailable';
     default:
       return 'partial';
   }
+}
+
+/**
+ * The source's coverage note. When a failed coverage run reads as `partial` (see
+ * faultedPastDatedRecords) the note says when and how that run last ended, so the softer badge
+ * cannot hide how long ago the collector stopped. Dates and published codes only.
+ */
+function coverageNote(coverage: string, entry: LedgerEntry | null): string {
+  if (entry === null || !faultedPastDatedRecords(entry)) return coverage;
+  const ended = entry.run.finishedAt === null ? 'at an unrecorded time' : entry.run.finishedAt.slice(0, 10);
+  return `${coverage} The coverage run last ended ${ended}, ${entry.run.status}/${entry.run.reason}.`;
 }
 
 export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, now: Date): SourceMeta {
@@ -464,26 +619,29 @@ export function sourceMeta(db: DatabaseSync, source: SourceRow, config: Config, 
   const entries = runLedger(db, source.id, config, now);
   const run = entries[0]?.run ?? null;
   const coverage = coverageEntry(entries);
+  const completed = lastCompletedEntry(entries);
 
   return {
     id: source.id,
     name: source.name,
     url: source.url,
     // Status follows the coverage run, not the latest run: see coverageEntry.
-    status: statusFor(coverage?.run ?? null, rawTotals.total),
+    status: statusFor(coverage, rawTotals.total),
     count: rawTotals.total,
     analyticsCount,
     lastUpdated: utc(lastUpdated),
     // Already in UTC form: the ledger applies `utc` to every timestamp it publishes.
-    lastCompletedAt: lastCompleted(entries),
+    lastCompletedAt: completed?.run.finishedAt ?? null,
     loadedDateRange: dateBounds(db, raw),
     undated: rawTotals.undated,
     mapped: rawTotals.mapped,
     unmapped: rawTotals.unmapped,
-    coverage: source.coverage,
+    coverage: coverageNote(source.coverage, coverage),
     freshnessTtlSeconds: source.freshnessTtlSeconds,
     staleCount,
     latestRun: run,
+    coverageRun: coverage?.run ?? null,
+    lastCompletedRun: completed?.run ?? null,
     backfill: backfillFor(entries),
   };
 }
@@ -509,14 +667,29 @@ export function buildWarnings(
   for (const source of sources) {
     const meta = sourceMeta(db, source, config, now);
     if (meta.count === 0 && meta.status === 'not_imported') continue;
-    if (source.id === CRIME_SOURCE_ID) warnings.push(WARNINGS.crimeLag);
+    if (source.id === CRIME_SOURCE_ID) {
+      warnings.push(
+        crimeLagWarning(
+          meta.loadedDateRange.to,
+          meta.lastCompletedAt === null ? null : meta.lastCompletedAt.slice(0, 10),
+          meta.freshnessTtlSeconds,
+        ),
+      );
+    }
     if (source.id === CPD_SOURCE_ID) {
       warnings.push(WARNINGS.cpdOffsetPagination, WARNINGS.cpdStatusUnknown);
       if (meta.undated > 0) warnings.push(WARNINGS.cpdUndated);
       // Keyed on the backfill itself, not on `importing`: a chunk that ended failed, or a
       // heartbeat that went stale between chunks, does not mean the later records arrived.
       if (meta.backfill.inProgress) {
-        warnings.push(cpdBackfillWarning(meta.backfill.frontierDate, meta.backfill.coveredTypes));
+        warnings.push(
+          cpdBackfillWarning(
+            meta.backfill.frontierDate,
+            meta.backfill.coveredTypes,
+            meta.backfill.stage,
+            meta.loadedDateRange.to,
+          ),
+        );
       }
       // Pages the source answered with HTTP 500 and the collector could not read. This is a
       // hole in the data, so it is disclosed whatever the run's status — including after the
@@ -526,6 +699,10 @@ export function buildWarnings(
       if (unreadable.count > 0) {
         warnings.push(unreadablePagesWarning(unreadable.count, unreadable.nearDates));
       }
+      // Tow dates a targeted re-read tried and has not verified: like the unreadable pages, a
+      // possible hole whatever the run status, and aggregate only.
+      const reread = rereadDates(db, source.id);
+      if (reread.open.length > 0) warnings.push(rereadDatesWarning(reread.attempted, reread.open));
       if (meta.staleCount > 0) warnings.push(staleObservationWarning(source.name, meta.staleCount));
     }
     if (meta.status === 'partial' || meta.status === 'failed' || meta.status === 'unavailable') {
