@@ -2546,3 +2546,135 @@ Next (each needs the operator's approval unless marked otherwise):
 7. Then the undated tail through `--continue-undated`: about 15,700 pages and about 70 awake hours,
    on mains power.
 8. Later: decide whether to target the 33 untargeted skip dates. Most such reads end unreadable.
+
+## 2026-10-01: data operations, honest public status, `recheck --recent`, a representative map (05:10Z)
+
+The operator approved three operations (deploy the locate fixes, a geocode pass, a crimes refresh)
+and declined none; they did not approve the 17-date recheck, a server restart or a deploy of what
+is below. Everything below the "Operations" heading is committed on `feat/d1-recheck` and pushed,
+and **none of it is deployed**.
+
+### Operations (all done, all verified)
+
+- **Deploy of `167a3df` + `88d86f2`** (about 04:20Z): `git merge --ff-only origin/feat/d1-recheck`
+  and `git push origin build/initial-platform` moved the main checkout `5a54d95` to `cceea27`.
+  No collector ran, nothing under `server/`, `src/` or `shared/` changed, so no restart. 572 tests OK.
+- **Database backups** (`data/backups/`, ignored; SQLite backup API, `integrity_check` ok):
+  `vehicles-pre-geocode-20261001.sqlite` (689,647 events) and `vehicles-verify-20261001.sqlite`
+  (690,212 events, taken after the operations below). Disk was at 94% with 12 GB free; delete with
+  `rm data/backups/vehicles-*-20261001.sqlite*` once they are no longer wanted.
+- **Geocode pass #1** (04:21Z): assigned **706** Find My Car rows, 0 invalidated; unmapped Find My Car
+  4,990 to 4,284.
+- **Crimes refresh** (`python3 -u -B -s -m ingestion crimes --since 2001-01-01 --max-pages 100 --refresh`,
+  04:22:39Z to 04:39:08Z, 90 pages, exit 0, run `36d198ad`): 448,171 rows seen; the table now holds
+  **448,174** rows dated 2001-01-01..**2026-09-21** (was 447,609, to 2026-09-11). The three extra rows
+  were held already and not served this time; nothing is ever expired by a run.
+- **The refresh reset derived centroids**: `chicago-crimes` unmapped went 260 to 3,651 until
+  **geocode pass #2** (about 04:41Z) restored it to 260 (mapped 447,914). Always pass `--geocode` or
+  run `geocode` right after a crimes import. Four new block centroids (33,081 to 33,085) also mapped
+  four more Find My Car rows (4,284 to 4,280).
+- State now: Find My Car 242,038 rows, 237,758 mapped, 4,280 unmapped (3,792 have a block and no
+  centroid, 488 no usable block, none waiting only on a pass), 562 undated.
+
+### Design and verification of the code work
+
+- Four read-only designs (Opus 5.5, xhigh) each went to a skeptic (Sonnet 5.5, medium) that tried to
+  refute its facts; **all four came back `needs_changes`** (5, 3, 5 and 8 confirmed corrections), and the
+  corrections were written into the implementers' instructions. Models were checked in the agent
+  transcripts: 4 designers `claude-opus-5-5`, 4 skeptics `claude-sonnet-5-5`. Effort is as requested; the
+  transcripts do not record it.
+- Implementation, adversarial review and fixes ran on Sonnet 5.5, medium, in the sibling worktree
+  `/Users/qaxlaptop567423/Documents/chicago_stolen_car-frontier`. I re-ran every suite myself after each
+  stage; the figures below are mine, not the agents'.
+
+### What was built (commits on `feat/d1-recheck`)
+
+- `c84aadb` **public status**: `backfill.stage` (`dated`/`undated`/`null`) read from the coverage run's
+  cursor with the traverse driver's own pause test; a coverage run that faulted after passing the dated
+  records reads `partial` instead of `failed`, and its coverage note says when it last ended; `PublicRun`
+  gains `scope`/`recordType`/`order`; `SourceMeta` gains `coverageRun`/`lastCompletedRun`; new warnings for
+  the crimes lag, tow dates no re-read verified, and what freshness reflects; MonthlyTrend shows a
+  "not collected" band instead of zeros. Every sentence is derived from run state and stays true after a
+  `--recent` refresh. Checked on the real data (port 3101 server, verify copy): CPD `status: partial`,
+  `stage: undated`, the warnings read as designed.
+- `e7913ea` **`recheck --recent [--lookback N] [--geocode]`** (Change A of the frontier design): derives the
+  dates from the frontier through today that no recheck settled, reads each whole inside a clear window,
+  sizes reads from a 90-day row ceiling, retires a date after three verdicts against it (a transient
+  failure counts as nothing: I narrowed this rule after review), and leaves `--auto`/`--dates` untouched.
+  **`recheck --auto --dry-run` output is byte-identical to the deployed commit** (cmp, 1,519 bytes).
+  Read-only dry run on the live database: 8 dates 2026-09-23..09-30, 200 pages, 240 requests, estimated
+  3,600 s, floor 484 rows, 0 retired. **It has not run against the source.**
+- `4d806a5` **map sample**: above 3,000 matches the points are an evenly spaced, id-ranked sample of
+  exactly 3,000 instead of the newest 3,000 (which on the default selection were all Find My Car tows
+  dated 2026-09-16..27, so the default map showed no theft report). Heatmap and response shape unchanged.
+  The first version ranked by the events order; it was about twice as slow, so id order is used and the
+  newest matching row is no longer guaranteed to be drawn.
+- `b25d06a` **client wording**: records at one exact position share one marker; the footnote states shown
+  and total counts from the response and that the colour mix is not a ratio between two sources; a record
+  picked in the table is ringed even if the sample does not draw it; "No usable location" is now "Not
+  mapped" with a three-case reason; undated-type hints gated on `backfill.stage`; crime rows described
+  as sitting at published coordinates or at a derived block centroid; the badge describes the coverage run.
+- `59b2986` **docs**: the boundary facts (first all-undated page **12,184**; **12,205** is the last committed
+  page after a 22-page overshoot), measured and dated README figures, the `recheck --recent` design in
+  SOURCES.md, the declined undated tail, and the 2026-10-01 operations above.
+
+### Verification (mine, on the final tree)
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py' -q`: **616 OK** (572 at the start of the day).
+- `npm test`: **349 passed in 22 files** (252 at the start of the day). `npx tsc --noEmit -p .` clean.
+  `npm run build` passes.
+- Chrome (Playwright, headless) at 1440x900 and 390x844, light and dark, against the worktree server on
+  the verify copy: 0 console errors, 0 page errors, no horizontal overflow, header not overlapping. The
+  default map returned 3,000 points of 685,611 spread across 2001-2026 and both sources. Screenshots are
+  in `data/research/shots/` (ignored); I looked at the desktop, mobile-dark, methodology and unmapped views.
+  Not verified on real data: the monthly "not collected" band (it cannot appear until data passes the
+  frontier month; seen only on an intercepted response).
+- Review defects fixed after the first pass include: a retire rule that a source outage could trip; a
+  public sentence claiming the sample spans every period; five factual errors in the new docs (for
+  example "only 76 undated rows carry a block", which is 81).
+
+### Measured performance (a finding, not caused by this work)
+
+Warm, five runs, quiet machine, 2026-10-01: production (old code, live database) `/api/meta` 837 ms,
+`/api/summary` 810 ms, `/api/map` points 542 ms, `/api/events` 489 ms. The worktree HEAD on the verify
+copy: 851, 803, **614**, 482 ms. Only the map request moved (+72 ms, the sampling). The server is
+single-threaded and synchronous, so one page load blocks it for about 2.7 s. An agent-run timing that
+disagreed by 3x was taken while three agents ran test suites; it is not used.
+
+### Not deployed, and what each deploy needs
+
+Production (PID 76148, port 3001) still runs `62146b0` code from the main checkout at `cceea27`.
+Deploying the five commits above needs the operator's approval of all of:
+
+1. The default map's point set changes meaning (`docs/API.md` map-points sentence).
+2. A server restart and a client rebuild, together (an older client against the new server shows the
+   new status next to the old pending-type text; `docs/API.md` has the compatibility note).
+3. Optionally updating the live `sources.coverage` text of `chicago-crimes` (still "Daily refresh
+   excluding the most recent seven days") and of `cpd-find-my-car` ("many stolen-vehicle rows carry no tow
+   date"): the schema seed is `INSERT OR IGNORE`, so only fresh databases get the new text. The computed
+   warnings are already correct; only the source card's static blurb is stale.
+
+Commands, only while nothing collects (check `ps -axo pid,command | grep 'ingestion'` first):
+
+```
+cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+git fetch origin && git merge --ff-only origin/feat/d1-recheck && git push origin build/initial-platform
+python3 -B -m unittest discover -s tests -p 'test_*.py' -q && npm test && npm run build
+kill 76148        # the listener from lsof -tiTCP:3001 -sTCP:LISTEN; by PID, never by pattern
+nohup npm start >> data/server.log 2>&1 < /dev/null &
+```
+
+### Next (each needs the operator)
+
+1. Approve the deploy above.
+2. Run the frontier refresh, on mains power with the lid open: `python3 -B -s -m ingestion recheck --recent --dry-run`
+   then `caffeinate -is python3 -u -B -s -m ingestion recheck --recent --geocode >> data/research/recheck.log 2>&1`
+   (about 1 h; exit 1 is expected if 2026-09-26 ends unreadable). Its first run measures the lookback
+   assumption (rows added late to 2026-09-24 and 09-25) that the design left open.
+3. The 17 still-open recheck dates (`recheck --auto`, about 1.1 h); the audit expects only about three to verify.
+4. The undated tail stays declined. `tail-probe` (at most 15 requests; spec in `data/research/specs/frontier-pass.spec.md`
+   Change B) is designed but **not built**; only a `stable` verdict would reopen the tail.
+5. Performance: the four page-load requests cost 0.5 to 0.85 s each on 690k rows. Profile with EXPLAIN and add
+   indexes or per-request caching before any wider hosting.
+6. Refresh crimes again when the publisher's window has moved (loaded through 2026-09-21): same command,
+   always with `--geocode`.
