@@ -2674,7 +2674,45 @@ nohup npm start >> data/server.log 2>&1 < /dev/null &
 3. The 17 still-open recheck dates (`recheck --auto`, about 1.1 h); the audit expects only about three to verify.
 4. The undated tail stays declined. `tail-probe` (at most 15 requests; spec in `data/research/specs/frontier-pass.spec.md`
    Change B) is designed but **not built**; only a `stable` verdict would reopen the tail.
-5. Performance: the four page-load requests cost 0.5 to 0.85 s each on 690k rows. Profile with EXPLAIN and add
-   indexes or per-request caching before any wider hosting.
+5. ~~Performance~~ Done on the branch, see the 2026-10-01 entry below (`269c33f`); it deploys with the rest.
 6. Refresh crimes again when the publisher's window has moved (loaded through 2026-09-21): same command,
    always with `--geocode`.
+
+## 2026-10-01: the page-load cost was repeated scans; a data-version memo fixes it (`269c33f`, not deployed)
+
+**Cause (profiled, not guessed).** An instrumented run of the real app on the 690,212-event copy
+(`data/research/specs/perf-profile.ts`) showed about 100% of every request was SQL: each response
+recomputed per-source totals (40-80 ms), type counts (~117 ms), date bounds (50-75 ms) and, for the
+chart, monthly counts (~168 ms) for its `warnings` block, 19 to 30 statements before its own query. A page
+load (meta, summary, map points, events) blocked the single-threaded server for about 2.7 s, and the data
+changes only when a collector commits.
+
+**Fix.** A per-connection memo of pure `SELECT` results, valid for one database state: the key is
+`data_version`, `schema_version` and `total_changes()`, read as the first statement inside each request's own
+read transaction. A commit from any other process moves `data_version` and drops every entry. Clock-derived
+values (freshness labels, `staleCount`, the Chicago month cap) are still computed per request, so no field is
+stale. Bounded LRU (2048 entries, an estimated 48 MiB, which measured 0.7-1.4x the real heap). Design by Opus
+5.5 (xhigh) with its own experiments, checked by a Sonnet 5.5 skeptic who reproduced the cross-process
+`data_version` result, implemented and reviewed by Sonnet 5.5 (medium). **No index was added**: a covering
+index measured 30-60% faster only on the cold path and is a production-database write.
+
+**Verification (mine, on a /tmp copy; HEAD served by a `git archive` of `1cf4fd8` on another port):**
+
+- `npm test` 363 passed (349 + 14 new), `npx tsc --noEmit -p .` clean, `npm run build` passes.
+- **26 URLs byte-identical** between HEAD, the new server cold and the new server warm (views, types, source,
+  date ranges, search, paging, both map modes).
+- **A commit from a separate process is visible on the very next request**, with the cache warm: moving one
+  crime row STLVEH to REPOSS gave REPOSS 325 to 326 and STLVEH 448,189 to 448,188 immediately, and the restore
+  came back the same way. (The uncached server agreed.) The copy was scratch and has been deleted.
+- Full four-request page load, five runs, quiet machine: **HEAD 2,719-2,804 ms; new 24-26 ms warm**; the first
+  load after a collector commit is about **1.2 s** (1,195, 1,197, 1,206). Each commit costs the next visitor
+  that 1.2 s once; nothing is warmed eagerly, because that would block the server on every collector commit
+  whether or not anyone is looking.
+- Residual risks, both guarded by tests and comments: a clock-derived parameter must go through the
+  non-memoizing helpers (a source scan test fails on `now`/`Date`/`cutoff` in a memoized call), and a
+  `readSnapshot` callback must be synchronous (it throws on a thenable).
+
+**Deploy.** Same as the five commits above, and it needs the same restart; it changes no response. Nothing
+else is required. State of the branch: `feat/d1-recheck` at the commit after this entry, pushed. Production
+(PID 76148, port 3001) still runs `62146b0` code and is untouched; the machine is on battery or mains as it
+was; nothing collects.
