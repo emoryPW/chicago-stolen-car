@@ -2716,3 +2716,37 @@ index measured 30-60% faster only on the cold path and is a production-database 
 else is required. State of the branch: `feat/d1-recheck` at the commit after this entry, pushed. Production
 (PID 76148, port 3001) still runs `62146b0` code and is untouched; the machine is on battery or mains as it
 was; nothing collects.
+
+## 2026-10-01: deployed `956d814` (operator-approved, 17:55Z)
+
+The operator approved the full deploy of the five commits and the page-load memo, and approved a recheck
+**dry run only**. Nothing collected; no source was contacted.
+
+- **Merge and push.** Nothing under `ingestion` was running. `git merge --ff-only origin/feat/d1-recheck`
+  moved the main checkout `cceea27` to `956d814`, and `git push origin build/initial-platform` published it.
+  `feat/d1-recheck` and `build/initial-platform` now point at the same commit.
+- **Verification on the main checkout (mine):** 616 Python tests OK, 363 frontend/API tests passed in 23
+  files, `npx tsc --noEmit -p .` clean, `npm run build` passes.
+- **Restart.** The listener (PID 76148, started 2026-09-25, cwd the main checkout) was stopped by PID and
+  `npm start` relaunched it as PID 70366 on port 3001. `/api/meta`, `/summary`, `/map` points and `/events`
+  returned HTTP 200 and the UI returned 200. CPD reads `status: partial`, `backfill.stage: undated`;
+  crimes reads `ready`.
+- **Timings, warm, two page loads:** 1-8 ms per request (was 0.5-0.8 s each). The first request after the
+  restart took 1.98 s for `/api/meta` (cold), as expected for the memo.
+- **Not done:** the live `sources.coverage` text for `chicago-crimes` and `cpd-find-my-car` is still the old
+  seeded blurb (`INSERT OR IGNORE`, and the operator did not approve a database write). The computed warnings
+  are correct. The geocode and `recheck --recent` live run were not started.
+- **Dry run** (`recheck --recent --dry-run`, read-only): 8 dates 2026-09-23..10-01, 200 pages, 240 requests,
+  estimated 3,600 s, floor 484 rows, 1,073 held, 0 retired.
+
+State (17:55Z): nothing collects; the machine is on battery (about 62%); production is PID 70366 running
+`956d814` code.
+
+Next (each needs the operator; the first two need mains power with the lid open):
+
+1. Frontier refresh: `caffeinate -is python3 -u -B -s -m ingestion recheck --recent --geocode >> data/research/recheck.log 2>&1`
+   (about 1 h; exit 1 is expected if 2026-09-26 ends unreadable).
+2. The 17 still-open recheck dates: `recheck --auto` (about 1.1 h; expect about three to verify).
+3. Refresh crimes (loaded through 2026-09-21), always with `--geocode`.
+4. Optionally update the two live `sources.coverage` blurbs (a database write).
+5. Final docs and a pull request into `main`; `main` is still at `656b4a6`.
