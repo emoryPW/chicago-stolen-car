@@ -59,7 +59,7 @@ Map Find My Car Tow Block Occurence, NOT Pound Location. For historical crime ro
 
 ## Implemented import and data-quality observations
 
-The validated local snapshot contains 447,609 official theft reports from 2001-01-01 through 2026-09-11, plus 174 normalized CPD sample records across eight codes represented in the local sample. Subsequent aggregate research observed two additional codes, FLNYVEH and FRGNREC, not loaded in that sample. The CPD sample is explicitly partial, not a three-year tow archive. A read-only database check on 2026-09-21 found only 54 dated CPD rows (36 TOW, 18 PVTTOW), **all dated 2026-09-20**; the other 120 CPD rows are undated. Old records accessible upstream do not establish old records loaded locally. Identical derived identities collapsed six of the 180 processed CPD rows; the source does not expose a verified unique row ID, so counts are not guaranteed unique vehicles/incidents.
+The validated local snapshot contains 447,609 official theft reports from 2001-01-01 through 2026-09-11, plus 174 normalized CPD sample records across eight codes represented in the local sample. Subsequent aggregate research observed two additional codes, FLNYVEH and FRGNREC, not loaded in that sample. The CPD sample is explicitly partial, not a three-year tow archive. A read-only database check on 2026-09-21 found only 54 dated CPD rows (36 TOW, 18 PVTTOW), **all dated 2026-09-20**; the other 120 CPD rows are undated. Old records accessible upstream do not establish old records loaded locally. Identical derived identities collapsed six of the 180 processed CPD rows; the source does not expose a verified unique row ID, so counts are not guaranteed unique vehicles/incidents. That was the first-release snapshot of 2026-09-21. The blank ascending traversal has since read the whole dated listing; the current figures are in *2026-09-30: where the dated pass ended, and what it still lacks* at the end of this file and in the README.
 
 Five sampled TOW/PVTTOW rows reported future dates in 2032, 2091 and 2093. Those records are retained, but their event dates are treated as unverified/null; the exact reported date is preserved with a warning in the description. No historical replacement date was invented. `repair-future-dates` applies this policy idempotently to earlier imports (verified: 5 rows on first pass, 0 on second).
 
@@ -139,7 +139,7 @@ The crime aggregate check, skipped by the first run's abort, succeeded in place 
 
 ## Outstanding limits
 
-Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and the cause is now known rather than feared: the source rebuilds its listing about every 30 minutes and reorders rows that share a tow date, so a date whose pages are read across a rebuild loses some of its rows (see *2026-09-25: the re-serves come from a 30-minute rebuild* below). A live re-read of five such dates found 158 rows the traversal had missed; 97 dates in pages 1–5,252 were read across a rebuild and still need the same re-read. That 97 is a measurement taken at that depth, not a total: the candidate set grows with every further date the traversal passes, so quote the current figure and its frontier from *Targeted recheck* below. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search.
+Operational retention is unknown in the sense that no rule is published — but it is no longer unmeasured, and the measurement is unflattering: the 2026-09-24 audit below finds 252 TOW records held for 2023 against 80,976 City impoundments that year, so municipal-tow retention is demonstrably partial rather than merely unverified. Completeness likewise remains unproven. Offset pagination does shift during long collection, and the cause is now known rather than feared: the source rebuilds its listing about every 30 minutes and reorders rows that share a tow date, so a date whose pages are read across a rebuild loses some of its rows (see *2026-09-25: the re-serves come from a 30-minute rebuild* below). A live re-read of five such dates found 158 rows the traversal had missed; 97 dates in pages 1–5,252 were read across a rebuild and still need the same re-read. That 97 is a measurement taken at that depth, not a total: the candidate set grows with every further date the traversal passes, so quote the current figure and its frontier from *Targeted recheck* below. First-seen snapshots still cannot prove every past record. Missing event dates prevent exact 3-year selection of many CPD rows. Municipal/private towing backfill is incomplete until explicitly crawled and validated. An official archival export or records request is preferable to claiming that all historical tows are recoverable from today's public search. Where collection stands now (the dated boundary, the open dates, the skipped pages not yet re-read, the dated rows past the frontier and the uncollected undated tail) is in *2026-09-30: where the dated pass ended, and what it still lacks* and in *Reading past the frontier: `recheck --recent`* at the end of this file.
 
 ## 2026-09-21 — depth probe and the decision to traverse ascending
 
@@ -156,7 +156,7 @@ Eight read-only probe requests (`data/research/depth_probe.py`, ignored) fetched
 
 **Two rows of that table were wrong, corrected in place 2026-09-24.** `data/research/depth_probe.py` (and `asc_probe.py`) computed each page's range by sorting `'Mon DD, YYYY'` strings alphabetically, so any page carrying more than one date reported alphabetical month order rather than chronology. Those two rows originally read `Aug 01, 2002 – Sep 22, 2007` and `Aug 05, 2020 – Sep 22, 2021`; both are artefacts of that sort, not observed extremes, and the true extremes on those pages remain unverified. The single-date anchors — `TOW` pages 1, 500 and 1,500, and `PVTTOW` page 4,000 — are unaffected. Separately, collected TOW event dates in the local database do reach back to **2000-01-06**.
 
-**Find My Car is a historical archive, not only a list of vehicles currently held.** The blank search reaches back to **1991-08-29**. An earlier working note in this session described it as an operational snapshot of the current pound; that was wrong and contradicted this file's own first-session finding of tow dates in 2000 and 2002. A complete traversal therefore does yield decades of tow history.
+**Find My Car is a historical archive, not only a list of vehicles currently held.** The blank search reaches back to **1991-08-29**. An earlier working note in this session described it as an operational snapshot of the current pound; that was wrong and contradicted this file's own first-session finding of tow dates in 2000 and 2002. A complete traversal therefore reaches back decades, but only thinly. **Corrected 2026-09-30:** the traversal of the whole dated listing holds 1,326 rows dated before 2022-11-12, on 1,021 of those 11,398 days, and its daily coverage is continuous only from 2022-11-12 for PVTTOW and from 2024-07-19 for TOW (measured 2026-10-01). The 1991-08-29 bound is one CTYTAG row; the earliest TOW is 2000-01-06 and the earliest PVTTOW 2013-12-28. This sentence first read "does yield decades of tow history".
 
 Results are sorted `TOW_DATE DESC` by default, so page 1 is always the newest day. That alone explains why a two-page sample contained a single date, and it was mistaken for the archive having no history.
 
@@ -164,7 +164,11 @@ Results are sorted `TOW_DATE DESC` by default, so page 1 is always the newest da
 
 Offset pagination runs over a live table. Sorted **DESC**, every newly towed vehicle is inserted at page 1 and pushes every later row one position down, so a traversal lasting days continuously re-reads rows it already holds and steps over rows it never saw. Sorted **ASC**, new rows append past the end and pages already traversed keep their contents.
 
-`sortdir=ASC` is the source's own documented sort link, verified working on the blank search: page 1 ascending returns Aug 2002 rows and the advertised count is unchanged. The collector now takes `--sortdir`, defaulting to `DESC` for short recent-activity samples, and records the direction in the run's query signature so resuming an ascending run as a descending one is a rejected `ResumeMismatch` (exit 2) rather than a silent hole in coverage. Neither order makes offset pagination a consistent snapshot; residual skips are still reported, not hidden.
+`sortdir=ASC` is the source's own documented sort link, verified working on the blank search: page 1 ascending returns the oldest rows and the advertised count is unchanged. (Corrected 2026-09-30: this first read "returns Aug 2002 rows", the same alphabetical-sort artefact as the depth table above; the traversal's own first page, read 2026-09-21T16:46:47Z, held 20 rows dated 1991-08-29 to 2008-08-14.) The collector now takes `--sortdir`, defaulting to `DESC` for short recent-activity samples, and records the direction in the run's query signature so resuming an ascending run as a descending one is a rejected `ResumeMismatch` (exit 2) rather than a silent hole in coverage. Neither order makes offset pagination a consistent snapshot; residual skips are still reported, not hidden.
+
+**Corrected 2026-09-30: "new rows append past the end" holds only inside the dated range.** The source lists its undated rows after every dated one, so a new dated row goes in at the end of the *dated* rows, which is past an ascending traversal only while the traversal is still among them. In the undated tail every dated row the source adds lands ahead of the traversal and moves the tail on by one position, which re-serves a row and loses none. The database holds a median of 256 rows per tow date over 2026-08-01 to 2026-09-26 (10th-90th percentile 201-405), so if the source went on adding about that many a day the tail would move 10 to 20 pages a day. That is a forecast from rows held per tow date, not a measured rate of drift. A dated row the source drops moves the tail back one position instead, and the traversal never sees the undated row that slips behind it. Releases did the same inside the dated range, which is what the replay of the last committed page is for (see *2026-09-24* below).
+
+**Not measured: whether the rebuild reorders the undated tail.** The 30-minute rebuild reorders the rows that share a tow date (see *2026-09-25* below), and every undated row shares a blank one. If the rebuild treats them as one group, the tail is a single group of about 15,700 pages (at the 2026-09-21 advertised counts), and no stable period comes close to holding it.
 
 ### Page size is fixed at 20
 
@@ -221,6 +225,8 @@ The practical rule: **use probes to diagnose behaviour, never to estimate throug
 Confirmed on the live traversal, not just the earlier 20-row samples: of 18,878 rows collected by the blank ascending run, **18,758 are dated**, and all but one of those are TOW or PVTTOW. Because the traversal sorts `TOW_DATE ASC`, the dated rows are collected first — the 242,509 TOW + PVTTOW rows occupy the first **12,126 pages**, and the remaining 15,755 pages hold only undated records.
 
 Those undated records cannot be placed on a time axis, and the largest type among them, STLVEH at 178,530, is covered more fully by the 447,609 official motor-vehicle-theft rows already imported. Page 12,126 is therefore the point at which a tow-focused traversal has what it came for.
+
+**Corrected 2026-09-30.** The 12,126 is the dated rows' advertised count divided by 20, a forecast made from the 2026-09-21 counts, not a place the traversal reached. The first page with no dated row was 12,184, and the dated rows ended on page 12,183; the traversal's "12,205" is the last page its chunk committed, after a 22-page overshoot into the tail, and the source had gone on listing dated rows for six more days. The undated tail is about 15,700 pages at the 2026-09-21 advertised counts, not a fixed 15,755, and it moves while it is read. Dated rows listed after that morning sort before the tail, so resuming the traversal does not read them; `recheck --recent` does (see *Reading past the frontier: `recheck --recent`* at the end of this file). See also *2026-09-30: where the dated pass ended, and what it still lacks*.
 
 ### The advertised total is not a reliable completion target (2026-09-21)
 
@@ -743,9 +749,11 @@ way to continue. `--dates` reads an explicit list instead, always. The count gro
 traversal advances, because every further date it passes is one more date a rebuild could have
 torn: on the live database the derivation yielded 99 dates, 13,747 held rows and about 737
 pages at frontier 2024-12-03; 103 dates, 14,462 held rows and about 775 pages at frontier
-2024-12-30; and, in the latest dry run, **108 dates (2022-11-15 to 2025-02-01), 15,401 held
-rows, about 825 pages and 1,365 requests at frontier 2025-02-09**, an estimated 5.7 hours at
-the pessimistic 15 s seed pace. Those page and request counts are a lower bound: they are
+2024-12-30; 108 dates (2022-11-15 to 2025-02-01), 15,401 held rows, about 825 pages and 1,365
+requests at frontier 2025-02-09, an estimated 5.7 hours at the pessimistic 15 s seed pace; and,
+in the latest `--auto` dry run recorded (2026-10-01), after recheck runs had verified 192 of
+the 209 dates offered, **17 dates, 3,645 held rows, about 190 pages and 275 requests at
+frontier 2026-09-27**, an estimated 4,125 s (1.1 hours) at that pace. Those page and request counts are a lower bound: they are
 derived from the rows this database already holds, and the rows a band date is missing are
 exactly the point. The hours are awake time, so a machine that sleeps takes longer by however
 long it slept. Quote any of these with the frontier it was taken at, never on its own.
@@ -781,8 +789,9 @@ after a read keeps that attempt's record.
 **A probe says nothing about the date it is looking for**, which is why a page it cannot read
 no longer decides one. Run 09cb1149 recorded 2026-06-29 `unreadable` on page 10,931 — a page of
 the 2026-06-18 area, and exactly the first guess, which over that run's 52 verified dates fell
-73 to 113 pages short of the date's own first page (median 105), because the source holds rows
-this database does not. No page of 2026-06-29 itself was ever read. A probe that meets an
+73 to 113 pages short of the date's own first page (median 105), for a reason not yet
+established (see *What the first guess misses* at the end of this file). No page of 2026-06-29
+itself was ever read. A probe that meets an
 unrenderable page now carries on from another page inside its bracket: page + 1 first, which
 the neighbour read has just shown renders, page − 1 where the bracket has no room for it, and
 where nothing unread is left between the two bounds the search hands the upper bound on rather
@@ -920,7 +929,10 @@ PROGRESS.md). `--dry-run` prints the dates and the estimate from a read-only con
 lock, no HTTP client, nothing written. A WAL database needs its `-shm` sidecar for that
 read-only open and a read-only connection may not create one, so a bare `sqlite3` backup copy —
 which has no sidecar — cannot be dry-run against until something opens it read-write once. The
-command says exactly that instead of reporting the file as unopenable.
+command says exactly that instead of reporting the file as unopenable. A recheck assigns no map
+positions unless it is run with `--geocode`; otherwise run `python3 -B -s -m ingestion geocode`
+after it (see *A recheck's rows have no map position until a geocode pass* at the end of this
+file).
 
 **Precondition: deploy this code before the first real recheck.** `--dry-run` is safe against
 any checkout, but before the first non-`--dry-run` run the recheck code must be merged, the
@@ -936,3 +948,264 @@ to resume, which raises `ResumeMismatch` and exits 2 — fatal to the driver. On
 the older `runLedger` keeps the run, so `coverageEntry` takes the recheck as the blank-scope
 coverage run and `latestRun` publishes it: a complete recheck would report Find My Car as
 `ready`.
+
+## 2026-09-30: where the dated pass ended, and what it still lacks
+
+Measured read-only on 2026-10-01: the database opened `mode=ro` with aggregate queries only (an
+immutable copy of the database taken after that day's crimes re-import and geocode pass), and
+`recheck --auto --dry-run`. Every figure in this section is a measurement from that date. It
+describes the traversal's frontier, which a later `recheck --recent` leaves where it is, so it
+stays true after a refresh; only the lines that say what the database holds can move, and they
+say "as measured".
+
+### The dated boundary is a stop condition
+
+The blank ascending run (`979e18b8`) stopped on 2026-09-27 with `DATED BOUNDARY REACHED at page
+12205`. That number is the last page its chunk committed, not the boundary. The first page with
+no dated row was **12,184** (first seen 07:51:45Z); the chunk then committed 22 undated pages
+(435 rows) before it met the next rebuild band, the overshoot the driver allows because it
+checks the boundary only between chunks. Page 12,183 held 8 rows of 2026-09-27, 7 undated rows
+and the 5 future-dated rows already held, so the dated rows ended on page 12,183 and the tail's
+loaded head is 442 rows. The forecast of 12,126 dated pages came from the 2026-09-21 advertised
+counts, and the source went on listing new dated rows for six more days.
+
+The stop says the dated listing lies behind the run. It does not say every dated record was
+served. The recheck runs of 2026-09-28 then added 710 rows dated 2025-06-14 to 2026-09-21, and
+the dated range still has the open dates and skipped pages listed below. The driver's line used
+to say "every dated record is collected"; it now says it is a stop condition.
+
+### Coverage by day
+
+Measured 2026-10-01: from each start date below through 2026-09-27, every day has at least one
+row of that type. Earlier days are sparse. A day with rows is not a day with all of its rows.
+
+| Type | Continuous from | Days with rows | Rows from then on | Rows before |
+| --- | --- | ---: | ---: | --- |
+| PVTTOW | 2022-11-12 | 1,416 of 1,416 | 183,610 | 35, on 35 days from 2013-12-28 |
+| TOW | 2024-07-19 | 801 of 801 | 56,006 | 1,824, on 1,321 days from 2000-01-06 |
+
+Over all types, 1,326 rows are dated before 2022-11-12, on 1,021 of those 11,398 days. The
+1991-08-29 lower bound is one CTYTAG row. In 2024 up to 07-18, TOW has rows on 133 of the 200
+days.
+
+### What is not collected
+
+- **Dated records after the frontier, by the traversal.** The traversal read dated rows oldest
+  first through 2026-09-27, and that day's 64 rows were all read 07:50:37-07:51:27Z, about 02:51
+  CDT, so it was partial too. As measured 2026-10-01 no row was dated after 2026-09-27. The
+  source lists its undated rows after every dated one, so each dated record it lists from then
+  on sorts before the tail. `traverse --continue-undated` resumes at the last committed page and
+  does not read them, and `recheck --auto` offers only dates before the recorded frontier
+  (`candidate_dates`). Whole-date refresh reads of those dates are `recheck --recent`, described
+  in the next section; before one has run, nothing past the frontier is held.
+
+- **The undated tail.** The six other record types hold 558 rows, all undated but one CTYTAG
+  row: REPOSS 325, STLPLT 101, STLVEH 76, SIRVEH 20, LSTPLT 20 and CTYTAG 16; FLNYVEH and
+  FRGNREC hold none. On 2026-09-21 the source advertised about 313,688 rows for the eight
+  undated types, about 15,700 pages. That is the advertised count then, not what the source
+  holds now, and the tail also moves while it is read; see *Why collection now runs ascending*
+  above. The loaded rows are a sample, not holdings.
+
+### Repair status of the dated range
+
+- **Dates read across a rebuild.** Recheck runs offered 209 dates and verified 192. 17 are open:
+  15 `unreadable`, 2025-11-23 `failed` and 2026-09-06 `unlocated`. The dry run puts them at
+  3,645 held rows, about 190 pages, 275 requests and 4,125 s. 14 of the 15 unreadable dates
+  failed on a page of their own date, and 2025-05-10 and 2025-06-14 failed in all 3 runs that
+  reached them. `88d86f2` changes the locating search, not the reading of a date's own pages, so
+  a re-run is expected to verify few of those 14. That is a prediction, not a measurement.
+- **Pages the blank pass skipped: 49**, from its cursor. 2 were read in full inside a verified
+  re-read: page 7,224 within 2025-06-15's pages 7,212-7,224, and page 9,358 within 2026-01-02's
+  pages 9,347-9,358. 14 are near the 17 open dates. 33 are near 33 dates that `recheck --auto`
+  never offers, because a date is offered only if its read span held a rebuild instant, and
+  theirs did not; they include 2025-05-13, 2025-08-09, 2025-12-11, 2026-02-25, 2026-07-18 and
+  2026-09-26. So 47 skipped pages are not yet re-read. Only `recheck --dates` would read the 33,
+  and the record that will not render is probably still on them, as on the 14.
+- **Unreadable replays.** The blank pass counted 1 and the TOW pass (`61e59c40`) 3. The counter
+  records no date.
+- **Pages the TOW pass skipped: 10.** The blank pass read those dates later, so their TOW rows
+  are held, except where the same record would not render for it either (see *the blank pass
+  skips on four of the five stall dates* above).
+- **The public warning's figure.** "Up to 1260 records" is 63 pages x 20: 49 + 1 + 10 + 3. It
+  still holds as an upper bound on what those pages cost, and it overstates that cost: two of
+  the pages were later read in full, and the TOW pass's pages lie on dates the blank pass read
+  again. It does not cover rows lost to rebuilds on the open dates.
+- **An estimate of the cost.** TOW is 39.5% of the rows held on 2025-26 dates, and the TOW pass
+  read those dates before the blank pass did. So a blank-pass page skipped there lost about 12
+  rows net: roughly 400 near the 33 dates and 570 over the 47 pages. This is an estimate from
+  shares, not a count.
+
+### What the first guess misses
+
+A locating search begins at `held_before(date) // 20 + 1`. Over run `09cb1149`'s 52 verified
+dates, that page fell 73 to 113 pages short of the date's first page (median 105). The cause is
+not established. The likeliest one is duplicate listings, which this database stores once:
+
+- The 192 verified recheck reads served 246 repeated positions: 2.0 a date in 2023 and 1.0-1.1 a
+  date in 2024-26. A verified read met no rebuild, so these are the source's own duplicates, not
+  re-serves.
+- At those rates, the dates before each of the 52 hold roughly 69 to 91 pages of duplicates.
+- The shortfall grows with the date the same way: 73 pages at 2025-08-14 and 110 at 2026-09-22,
+  a correlation of 0.9 between a date's order and its shortfall.
+- Rows this database lacks, from skipped pages and rebuilds not yet re-read, add to it. Rows the
+  source has released since they were collected take away from it.
+
+These are estimates from the dates that were read, not a count.
+
+### A recheck's rows have no map position until a geocode pass
+
+`recheck` stores rows and never maps them by itself: `upsert_event` assigns no block centroid.
+Since `e7913ea` a real run (`--auto`, `--dates` or `--recent`) accepts `--geocode`, which runs
+the local geocode pass inside the source lock after the summary prints; it is skipped if the run
+raises, and a dry run refuses it. Without it, the rows stay unmapped until `python3 -B -s -m
+ingestion geocode` runs. That pass is local SQL and asks no source for anything, but it writes
+the database, so run it while nothing collects. The traverse driver's own pass after each chunk
+that advanced is the only automatic one.
+
+- Measured 2026-10-01: the first geocode pass of that day assigned 706 Find My Car rows, which
+  took the unmapped Find My Car rows from 4,990 to 4,284. The crimes re-import later that day
+  created four more block centroids (33,081 to 33,085), and the second pass mapped four more
+  Find My Car rows (4,284 to 4,280). After both, the copy held 4,280 unmapped Find My Car rows:
+  3,792 with a block and no centroid, 488 with no usable block, and none waiting only on a pass.
+  A pass maps neither of those two kinds. How many of the 706 were rows the 2026-09-28 rechecks
+  added (they added 710 rows in all) was not measured separately.
+
+### The crimes re-import of 2026-10-01
+
+Official crimes were re-imported in full on 2026-10-01 (`--since 2001-01-01`): 90 pages, 448,171
+rows seen, loaded dates 2001-01-01 to 2026-09-21. Three previously held rows were not served
+that time; they are kept, because a partial or complete run never expires a row. The importer is
+not incremental: a new run reads its whole `--since`..`--until` range again from the first page,
+so there is no cheap refresh of a recent window. A re-import also clears the derived block
+centroids of the rows that have no published coordinates (3,391 rows when measured), and the
+geocode pass puts them back, so `crimes --geocode` (or `geocode` afterwards) must follow it. The
+publisher says it withholds its latest seven days; this copy's loaded maximum was 2026-09-21
+when measured, which is a measurement of this copy and not the publisher's rule.
+
+## Reading past the frontier: `recheck --recent`
+
+Written 2026-10-01 from the design and review of the frontier pass and the behaviour notes of
+its implementation (`e7913ea`). Figures marked measured come from read-only queries on
+2026-09-30 and 2026-10-01; anything not marked is unmeasured and says so.
+
+### Why resuming never reads the new dated rows
+
+The traversal's first all-undated page was **12,184**. Its recorded "12,205" is the last page
+committed after a 22-page overshoot into the tail (see *The dated boundary is a stop condition*
+above); the 12,126 in *The advertised total is not a reliable completion target* is a separate,
+stale forecast. The source lists its undated rows after every dated one, so a dated row it adds
+later is inserted at the end of the dated rows, at about page 12,184, and pushes the tail
+further on. Resuming the run replays page 12,205 and reads forward from there. It would skip the
+pages between about 12,184 and 12,205 that the new dated rows now occupy, and read the newest
+dated pages that landed beyond 12,205 as if they were the frontier. That leaves a silent hole
+and mislabels coverage, which is why run `979e18b8` must not be resumed to collect them. How
+many pages the new rows occupy was not measured.
+
+Measured 2026-09-30: new dated rows arrive at a median of 265.5 a day over 2026-09-13 to 09-26
+(range 177-404, mean 273.6), about 13 pages a day (8.9-20.2).
+
+### What the pass does
+
+`python3 -B -s -m ingestion recheck --recent [--lookback N] [--geocode]` re-reads whole tow
+dates from the coverage run's frontier through today's Chicago date, oldest first, with the
+machinery a rebuild repair uses: each date is located from the rows held before it, read whole
+inside one clear window between rebuilds, and verified by re-reading its edges. It writes a
+private run of mode `recheck`, which the API never reports, so the coverage run's cursor, its
+resumability and the public frontier stay as they are. The frontier comes from the latest blank
+ascending run, whose last committed page must be all undated; otherwise the command exits 2. If
+a later blank ascending run replaces that run, `--recent` follows the new run's frontier.
+
+If run `979e18b8` were ever resumed after a refresh, the stretch the refresh filled is recorded
+as a dormant gap, and the resume counts those rows as already held rather than as repeats
+(tested on synthetic data).
+
+### The settled rule, the lookback and the floor
+
+- **Settled.** A date is settled when a recheck verified it in a run that started at least
+  `--lookback` Chicago days after the date. Every date inside the lookback is read again by each
+  refresh, and so is every older date that is not settled. A date read while it was still
+  gaining rows is therefore never final.
+- **Lookback.** The default is 7 days and the command accepts 0 to 60. Seven is a judgement, not
+  a measurement: how long a tow date goes on gaining rows after its own day has not been
+  measured. The first run's new-row counts for 2026-09-24 and 2026-09-25 are the intended
+  measurement; 2026-09-22 and 09-23 mix late listing with possible loss and 2026-09-26 will
+  probably end unreadable, so they say little.
+- **Floor.** Past the frontier the held count says nothing about a date's size, and an estimate
+  that runs short schedules a read into a rebuild. Each read is therefore sized from at least
+  the largest per-date row count in the 90 days before the first target. Measured 2026-09-30, a
+  14-day window gave 380 against dates of 404 and 484 rows, which is why the window is 90 days.
+  The 2026-09-30 dry run reported a floor of 484 rows, 8 dates, 200 pages, 240 requests and
+  3,600 s at the 15 s seed; that is an estimate, not a pace measurement.
+- **Pace.** A recheck launch measured about 10.3 dates an hour. The first refresh is expected to
+  take under an hour awake; that figure is a forecast from that pace, and a recurring daily or
+  weekly refresh is the operator's call.
+- **Always partial.** The newest date, today, is partial whenever it is read, and the pass says
+  nothing different. A refresh moves the loaded range past the frontier and leaves
+  `backfill.frontierDate` where it is.
+
+### The retire rule
+
+A date after the frontier that is older than the lookback and has ended without a verification
+in 3 distinct recheck runs is no longer offered by `--recent`. The count includes only verdicts
+on the date: `unverified`, `unlocated`, `too_large` and `unreadable`. A run whose date ended
+`failed`, a transient outage or throttling after bounded retries, counts as nothing and neither
+adds to the count nor resets it, and neither does a record with no status. A verified read
+starts the count again. The dry run and the run summary report the number retired and the
+retired dates are logged; `--dates` still reads them. `RECENT_RETIRE_AFTER_ATTEMPTS = 3` is a
+judgement, not a measurement. Without it, a date that can never verify (2026-09-26 is the
+expected first case) would be offered by every later refresh.
+
+### The undated tail is declined, for now
+
+`--continue-undated` is not recommended yet, and run `979e18b8` is left resumable and untouched.
+Estimated cost, from the 2026-09-21 advertised counts: about 15,700 pages, which at a measured
+224 pages per awake hour is about 70 awake hours, a week or more of wall time. Nothing has been
+measured past page 12,205. The advertised total is a single unreliable read. The value is small:
+among the 562 loaded undated rows (measured 2026-10-01) only 81 carry a block: the 76 STLVEH rows
+and five tow rows whose future dates were set to unknown. 61 of the STLVEH rows match an official
+theft case and are suppressed in the default analytics view; the other types add counts
+and table rows and cannot be placed in time or on the map.
+
+The decisive risk is unmeasured: every tail row shares one blank sort key, and the rebuild
+reorders rows that share a key. If it reorders the tail, an offset pass reads a fresh random
+slice each period, and coverage would approach 1 - e^(-pages read / tail pages), about 63% for
+the full read, with no way to verify it. Against that, the tail's first 435 rows were REPOSS
+302, STLPLT 80 and STLVEH 53 while STLVEH is about 57% of the advertised mix, which a uniform
+shuffle cannot produce; so whether a rebuild preserves the tail's order is unknown, not settled.
+Two probes could reopen the question:
+
+- **The first `--recent` run** (built). It measures late arrivals on dates read days after their
+  own, the boundary page B from the newest date's last page, and the net change ahead of the
+  tail since 2026-09-27, whose difference from the new dated rows counted gives removals. If
+  2026-09-23 gains at least 2% of its held rows the lookback should rise to 14; if B moves far
+  less than the additions imply, purges ahead of the tail are real and the claim that the dated
+  range is continuous needs re-checking.
+- **`tail-probe`** (PROPOSED, NOT BUILT). A read-only command of at most 15 requests, about 35
+  minutes, that reads tail pages B to B+2 and a deep page B+2,000 in one clear period and again
+  after the next rebuild, and compares the rows. Only a verdict of `stable` (at least 90%
+  overlap at both places and at least 90% of matches sharing one shift), with the head's order
+  kept since 2026-09-27 and removals ahead of the tail under about 400 a day, would make
+  `--continue-undated` coherent as it stands. `reshuffled` would mean declining the tail
+  permanently for tow-date paging, and `inconclusive` means one repeat at another hour. Nothing
+  here has been run, and the thresholds are proposals.
+
+### Restart commands
+
+Nothing here starts on its own. Run only on mains power with the lid open, while no collector
+holds the Find My Car lock (a held lock exits 6). The dry run opens the database read-only and
+writes nothing. `recheck --recent` exists only on branch `feat/d1-recheck` until it is
+fast-forwarded into the checkout that holds the database (`git fetch origin && git merge
+--ff-only origin/feat/d1-recheck` from the main checkout, only while nothing collects). Until
+then run these from the sibling worktree `/Users/qaxlaptop567423/Documents/chicago_stolen_car-frontier`
+and add `--db /Users/qaxlaptop567423/Documents/chicago_stolen_car/data/vehicles.sqlite` to each.
+
+    cd /Users/qaxlaptop567423/Documents/chicago_stolen_car
+    python3 -B -s -m ingestion recheck --recent --dry-run
+    caffeinate -is python3 -u -B -s -m ingestion recheck --recent --geocode >> data/research/recheck.log 2>&1
+
+
+Exit 0 is complete and exit 1 partial, which is the expected outcome if 2026-09-26 ends
+unreadable. `--geocode` runs after the summary and is skipped if the run raises, so after any
+other exit run `python3 -B -s -m ingestion geocode`. Rows stay unmapped until a geocode pass.
+The open dates from the `--auto` list are a separate run (`recheck --auto --dry-run`, then
+`recheck --auto --geocode`).

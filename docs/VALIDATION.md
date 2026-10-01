@@ -1,6 +1,6 @@
 # Validation record
 
-Snapshot date: September 20, 2026 (Chicago calendar). Final local verification completed September 21, 2026. All local checks and screenshot inspections passed. GitHub Actions also passed on Node24/Python3.12: [run35563354552](https://github.com/emoryPW/chicago-stolen-car/actions/runs/35563354552), commit213dcfe.
+Snapshot date: September 20, 2026 (Chicago calendar). Final local verification completed September 21, 2026. All local checks and screenshot inspections passed. GitHub Actions also passed on Node24/Python3.12: [run35563354552](https://github.com/emoryPW/chicago-stolen-car/actions/runs/35563354552), commit213dcfe. Every figure in this file describes that first-release snapshot and is not updated; the current local snapshot is in the README, and collection since is recorded in docs/PROGRESS.md and docs/SOURCES.md.
 
 ## Automated verification
 
@@ -88,7 +88,7 @@ Upstream advertised counts, locally retained rows, and the app's overlap-adjuste
 
 Checked against the live source before committing to a multi-day run:
 
-- `sortdir=ASC` is honored on the blank search. Ascending page 1 returns August 2002 rows; the advertised total is unchanged from descending. The deepest TOW page returned Aug 2002 – Sep 2007 dates, confirming the archive is historical rather than a current-pound listing.
+- `sortdir=ASC` is honored on the blank search. The advertised total is unchanged from descending. The probes then reported ascending page 1 as August 2002 rows and the deepest TOW page as Aug 2002 – Sep 2007; both were artefacts of sorting date strings alphabetically (corrected in SOURCES.md). The traversal's own first page held rows dated 1991-08-29 to 2008-08-14, and collected TOW dates reach back to 2000-01-06, so the archive does hold old records.
 - Sort direction is part of the run's query signature. Resuming an ascending run with `--sortdir DESC` is refused as a `ResumeMismatch` with **exit 2**, verified end to end; it does not silently continue and leave a coverage hole.
 - Resume was verified against the live source before the long run started: a second invocation reuses the same `run_id`, replays the committed boundary page idempotently and advances the cursor.
 - Four new `SortDirectionTests` cover the default, verbatim ascending requests, case-insensitive-but-not-free-text parsing (unset and blank both mean "not specified" and yield DESC), and direction's presence in the run identity.

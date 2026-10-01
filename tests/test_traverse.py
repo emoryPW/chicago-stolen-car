@@ -425,6 +425,18 @@ class DatedBoundaryTests(unittest.TestCase):
         # The pages it did collect are still put on the map before it stops.
         self.assertTrue(decision.geocode)
 
+    def test_the_boundary_line_is_a_stop_condition_and_claims_no_completeness(self):
+        # It used to say "every dated record is collected", and the recheck runs after the
+        # 2026-09-27 boundary added rows dated 2025-06-14 to 2026-09-21. One undated page says
+        # the dated listing lies behind the run, not that every dated row was served, and
+        # dated rows listed later sort before that page, where the undated tail never reads.
+        message = decide(12125, self.boundary, 0, Strikes(), self.options).message
+        self.assertNotIn("every dated record is collected", message)
+        self.assertIn("a stop condition, not a check that every dated record was served", message)
+        self.assertIn("sort before this page", message)
+        # Operators and the boundary wrapper match the line by its opening words.
+        self.assertTrue(message.startswith("DATED BOUNDARY REACHED at page 12126: "))
+
     def test_the_operator_can_ask_for_the_undated_tail(self):
         options = Options(db="ignored.sqlite", continue_undated=True)
         self.assertEqual(

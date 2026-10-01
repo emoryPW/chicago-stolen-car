@@ -4,8 +4,11 @@ Runs `ingestion cpd` in bounded chunks until the run reports traversal_complete.
 checkpointed by the collector itself, so a killed chunk loses at most the page in flight and
 the next chunk replays it idempotently.
 
-Ascending order is deliberate: new tows append past the end instead of shifting every page
-already collected, which is the only way a multi-day offset traversal stays coherent.
+Ascending order is deliberate: new tows join the end of the dated rows instead of shifting
+every page already collected, which is the only way a multi-day offset traversal of the dated
+range stays coherent. Past them it no longer helps. The source lists its undated rows after
+every dated one, so in the undated tail each new dated tow lands ahead of the traversal and
+moves the tail on (docs/SOURCES.md).
 
 Stops for good on a schema change, an access denial or a refused resume rather than retrying
 into a wall, and gives up after MAX_CONSECUTIVE_FAILURES transient failures *that made no
@@ -485,12 +488,24 @@ def decide(
         # Checked between chunks, so the collector may already have collected up to one
         # chunk's worth of undated pages before the pause: an overshoot of at most
         # chunk_pages, which the next run's replay makes harmless.
+        # A stop condition, not a completeness check: one undated page says the dated listing
+        # lies behind this run, not that every dated row was served. Pages it skipped and
+        # dates it read across a rebuild still lack rows (ingestion recheck), and every dated
+        # row the source lists from now on sorts before this page, where --continue-undated
+        # never reads. The page number is the last committed page, which may sit up to a
+        # chunk past the first undated one.
         return Decision(
             ACTION_PAUSE,
             strikes,
-            message="DATED BOUNDARY REACHED at page {}: every dated record is collected; the "
-            "remaining pages are undated. Stopping so the operator can decide; rerun with "
-            "--continue-undated to collect the undated tail.".format(state["committed_page"]),
+            message="DATED BOUNDARY REACHED at page {}: it held rows and none of them dated, "
+            "so the dated listing lies behind this pass. That is a stop condition, not a check "
+            "that every dated record was served, and dated records the source lists from now on "
+            "sort before this page. The page is the last one committed, and the first undated "
+            "page can lie up to a chunk earlier. The remaining pages are undated. Stopping so "
+            "the operator can decide; rerun with --continue-undated to collect the undated "
+            "tail.".format(
+                state["committed_page"]
+            ),
             geocode=geocode,
             advanced=advanced,
         )
