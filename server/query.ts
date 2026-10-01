@@ -347,16 +347,54 @@ export function countMapped(db: DatabaseSync, where: WhereClause): number {
   return num(row?.c);
 }
 
+/**
+ * Up to MAP_POINT_LIMIT points, returned in the events ordering. When more mapped rows match,
+ * the points are an evenly spaced sample of them, not their newest end: the matching rows are
+ * ranked from 0 in table (id) order and rank r is kept when (r × limit) mod total < limit. That
+ * keeps exactly `limit` rows, with gaps between kept ranks that differ by at most one, so the
+ * sample follows the selection in proportion to its records. The newest matching row is not
+ * guaranteed to be in it.
+ *
+ * Ranking is by id on purpose. Ranking in the events ordering needs a sort of every matching
+ * row and was measured to block the event loop for much longer than the 400 ms this synchronous
+ * call may take; ranking by id walks the table once with no sort. Timings are measurements, not
+ * guarantees: see the dated figures in the project docs.
+ *
+ * The newest 3000 used to be drawn instead, and on the default selection they could all come from
+ * the most recent Find My Car tows, so the default map showed no official theft reports. The
+ * heatmap is unaffected: listMapCells still aggregates every matching row.
+ *
+ * The sample is not guaranteed to cover every period or source: a period or source with few
+ * matching records may have few points or none.
+ *
+ * `total` must be countMapped under the same clause, in the same read snapshot. SQLite's %
+ * casts both operands to INTEGER, so the REAL that node:sqlite binds for a JS number is safe.
+ */
 export function listMapPoints(
   db: DatabaseSync,
   where: WhereClause,
   ctx: SerializeContext,
+  total: number,
 ): MapPoint[] {
-  const rows = all(
-    db,
-    `SELECT ${EVENT_COLUMNS} FROM events e WHERE ${where.sql} AND ${MAPPED_SQL} ${EVENT_ORDER} LIMIT ?`,
-    [...where.params, MAP_POINT_LIMIT],
-  );
+  const rows =
+    total <= MAP_POINT_LIMIT
+      ? all(
+          db,
+          `SELECT ${EVENT_COLUMNS} FROM events e WHERE ${where.sql} AND ${MAPPED_SQL} ${EVENT_ORDER} LIMIT ?`,
+          [...where.params, MAP_POINT_LIMIT],
+        )
+      : all(
+          db,
+          `SELECT ${EVENT_COLUMNS}
+             FROM (SELECT e.id AS id, ROW_NUMBER() OVER (ORDER BY e.id) - 1 AS rn
+                     FROM events e
+                    WHERE ${where.sql} AND ${MAPPED_SQL}) ranked
+             JOIN events e ON e.id = ranked.id
+            WHERE (ranked.rn * ?) % ? < ?
+            ${EVENT_ORDER}
+            LIMIT ?`,
+          [...where.params, MAP_POINT_LIMIT, total, MAP_POINT_LIMIT, MAP_POINT_LIMIT],
+        );
   return rows.map((row) => {
     const event = toPublicEvent(row, ctx);
     return {
@@ -381,7 +419,7 @@ export interface MapCell {
 }
 
 /**
- * Grid aggregation over every matching mapped row, not just the first 3000 points.
+ * Grid aggregation over every matching mapped row, not just the 3000 sampled points.
  * FLOOR() is emulated so the query works on SQLite builds without math functions.
  */
 function floorDiv(column: string): string {

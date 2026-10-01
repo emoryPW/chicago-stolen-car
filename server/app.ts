@@ -118,7 +118,8 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
         const now = new Date();
         const where = buildWhere(filters, filters.view);
         const ctx = serializeContext(listSources(db, config), now);
-        // `total` is every matching mapped row; points are capped, cells are not.
+        // `total` is every matching mapped row; points are an evenly spaced sample of at most
+        // MAP_POINT_LIMIT of them, cells are not sampled.
         const total = countMapped(db, where);
         const shared = {
           total,
@@ -139,7 +140,7 @@ export function createApp(db: DatabaseSync, config: Config): express.Express {
           mode,
           ...shared,
           truncated: total > MAP_POINT_LIMIT,
-          points: listMapPoints(db, where, ctx),
+          points: listMapPoints(db, where, ctx, total),
           cells: [],
         };
       });
