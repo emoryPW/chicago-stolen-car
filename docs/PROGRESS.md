@@ -2855,4 +2855,12 @@ A final color-space-aware deployed text check found light muted text at 4.41:1 a
 
 **Final combined local verification after both follow-ups:** 369 TypeScript tests, 643 Python tests, production/typecheck build and all four synthetic browser scenarios against port 3001 passed. The deployed color-space-aware scan reported **no below-threshold application text** in either light or dark, including opened disclosures, links, active controls and chart SVG labels; disabled controls/visually hidden text/third-party map content were excluded. This is scoped computed contrast verification, not universal accessibility certification. `git diff --check` is clean. Existing API PID 70366 and retained data are unchanged by these code fixes.
 
-The scoped follow-up is ready for its authorized commit/push. GitHub outcome will be recorded after the new run finishes; the earlier failed run is not treated as a passing release.
+### Final publication and successful CI
+
+Follow-up commit **`d4e7eb2`** was successfully pushed to `origin/build/initial-platform` after milestone commit `e6635a3`. GitHub **Verify run 37857749358** completed **success** for full SHA `d4e7eb2d0eaf41b963e96a0aa98fb892ed532e73`: https://github.com/emoryPW/chicago-stolen-car/actions/runs/37857749358. This is the actual Ubuntu/Node 24/Python 3.12 result, not an inference from local tests or the earlier failed run.
+
+The reviewed client build with final contrast corrections is deployed at `http://127.0.0.1:3001`, on the existing API process without restart. Code/tests/docs are pushed; real data, consistent backups, reports and screenshots remain private/ignored. Temporary Vite was stopped; no collector or verification server remains running. The milestone's final state is **369 TypeScript tests, 643 Python tests, successful production build, four passing deployed-browser scenarios, nine passing live quality invariants with honest coverage/staleness/location warnings, and successful GitHub CI**.
+
+Model routing was applied through the discovered requested gateway entries: GPT 6.1 Sol-labelled planning at xhigh and review at low; Gemini 3.8 Flash-labelled coding at xhigh. Transcript metadata reports `gpt-6.1-sol` and `gdm-safety-le`/`gdm-safety-le2`; underlying provider/version identities are not independently verified. The coordinator remains Fable 5, and no global model/profile setting was changed.
+
+For restart or local verification, use the explicit port-3001 build/browser/audit commands above. Remaining external source work and coverage limitations are unchanged by a passing CI run; do not start the long CPD or undated work as part of reopening the app.
