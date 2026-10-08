@@ -2,14 +2,20 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { uncollectedMonths } from '../lib/backfill';
 import type { MetaSource } from '../types/api';
-import { UncollectedNote, pendingCount } from './MonthlyTrend';
+import { UncollectedNote, describeMonthBucket, pendingCount } from './MonthlyTrend';
 
 // Synthetic fixtures only.
 function past(loadedTo: string | null = null): MetaSource {
   return {
     id: 'synthetic-vehicle-search',
     loadedDateRange: { from: null, to: loadedTo },
-    backfill: { inProgress: true, order: 'oldest_first', frontierDate: '2024-01-17', stage: 'undated', coveredTypes: ['TOW'] },
+    backfill: {
+      inProgress: true,
+      order: 'oldest_first',
+      frontierDate: '2024-01-17',
+      stage: 'undated',
+      coveredTypes: ['TOW'],
+    },
   } as unknown as MetaSource;
 }
 
@@ -23,6 +29,12 @@ describe('months after a traversal that has passed the dated records', () => {
     expect(pendingCount(0, true, band)).toBe('Not collected');
     expect(pendingCount(0, false, band)).toBe('0');
     expect(pendingCount(12, true, band)).toBe('12');
+    expect(describeMonthBucket({ month: '2024-02', count: 0 }, true, band)).toBe(
+      'Feb 2024: not collected',
+    );
+    expect(describeMonthBucket({ month: '2024-02', count: 5 }, true, band)).toBe(
+      'Feb 2024: 5 records, not collected by the backfill',
+    );
   });
 
   it('say nothing was collected, not that counts will rise', () => {
@@ -38,5 +50,8 @@ describe('months after a traversal that has passed the dated records', () => {
     const band = uncollectedMonths(MONTHS, [source], { source: null, types: null })!;
     expect(renderToStaticMarkup(<UncollectedNote uncollected={band} />)).toContain('will rise');
     expect(pendingCount(0, true, band)).toBe('0');
+    expect(describeMonthBucket({ month: '2024-02', count: 7 }, true, band)).toBe(
+      'Feb 2024: 7 records, not yet fully collected',
+    );
   });
 });

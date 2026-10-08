@@ -1,4 +1,5 @@
-import { Monitor, Moon, Navigation, SlidersHorizontal, Sun } from 'lucide-react';
+import type { RefObject } from 'react';
+import { Monitor, Moon, SlidersHorizontal, Sun } from 'lucide-react';
 import type { ThemeMode } from '../hooks/useTheme';
 
 interface AppHeaderProps {
@@ -7,6 +8,7 @@ interface AppHeaderProps {
   filtersOpen: boolean;
   onToggleFilters: () => void;
   activeFilterCount: number;
+  filterTriggerRef?: RefObject<HTMLButtonElement>;
 }
 
 const THEME_OPTIONS: { mode: ThemeMode; label: string; Icon: typeof Sun }[] = [
@@ -21,33 +23,35 @@ export default function AppHeader({
   filtersOpen,
   onToggleFilters,
   activeFilterCount,
+  filterTriggerRef,
 }: AppHeaderProps) {
   return (
     <header className="masthead">
       <div className="masthead__brand">
-        <span className="wordmark__glyph" aria-hidden="true">
-          <Navigation size={18} />
+        <span className="wordmark__grid-mark" aria-hidden="true">
+          <span className="wordmark__grid-line wordmark__grid-line--blue" />
+          <span className="wordmark__grid-line wordmark__grid-line--red" />
         </span>
-        <span className="wordmark">
-          <span className="wordmark__name">
-            Chicago <strong>Vehicle Atlas</strong>
-          </span>
-          <span className="wordmark__tag">
-            Independent map of tow &amp; stolen-vehicle source records
-          </span>
-        </span>
+        <div className="wordmark">
+          <h1 className="wordmark__name">Chicago Vehicle Atlas</h1>
+          <p className="wordmark__tag">
+            Independent street-grid explorer of tow &amp; stolen-vehicle source records
+          </p>
+        </div>
       </div>
 
       <div className="masthead__actions">
         <button
+          ref={filterTriggerRef}
           type="button"
           className="button button--ghost masthead__filters"
           onClick={onToggleFilters}
           aria-expanded={filtersOpen}
+          aria-haspopup="dialog"
           aria-controls="filter-panel"
         >
-          <SlidersHorizontal size={16} aria-hidden="true" />
-          Filters
+          <SlidersHorizontal size={15} aria-hidden="true" />
+          <span>Filters</span>
           {activeFilterCount > 0 ? (
             <span className="pill pill--count" aria-label={`${activeFilterCount} active`}>
               {activeFilterCount}
@@ -69,7 +73,7 @@ export default function AppHeader({
               onClick={() => onThemeModeChange(mode)}
               title={`${label} theme`}
             >
-              <Icon size={15} aria-hidden="true" />
+              <Icon size={14} aria-hidden="true" />
               <span className="visually-hidden">{label} theme</span>
             </button>
           ))}

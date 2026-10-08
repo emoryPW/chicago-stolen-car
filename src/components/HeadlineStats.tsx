@@ -54,6 +54,8 @@ export default function HeadlineStats({
   }
 
   const { total, mapped, unmapped, undated, counting, dateRange } = summary;
+  const viewLabel =
+    counting.view === 'analytics' ? 'Analytics view' : 'All source rows view';
 
   return (
     <section
@@ -65,46 +67,53 @@ export default function HeadlineStats({
         Selection summary
       </h2>
 
-      <div className="headline__hero">
-        <p className="headline__label">Selected source records</p>
-        <p className="hero-figure">{formatCount(total)}</p>
-        <p className="headline__sub">
-          {emptySelection
-            ? 'No record types are selected.'
-            : `Dated records span ${formatDateRange(dateRange.from, dateRange.to)}.`}
-        </p>
+      <div className="headline__bar">
+        <div className="headline__primary">
+          <span className="headline__label">Selected source records</span>
+          <span className="hero-figure">{formatCount(total)}</span>
+          <span className="headline__meta">
+            <span className="headline__view">{viewLabel}</span>
+            <span className="headline__sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="headline__sub">
+              {emptySelection
+                ? 'No record types are selected.'
+                : `Dated ${formatDateRange(dateRange.from, dateRange.to)}`}
+            </span>
+          </span>
+        </div>
+
+        <dl className="stat-grid">
+          <div className="stat" title="Block-level or block-centroid coordinates">
+            <dt>Mapped</dt>
+            <dd>{formatCount(mapped)}</dd>
+          </div>
+          <div className="stat" title="Kept in counts and the table, absent from the map">
+            <dt>Unmapped</dt>
+            <dd>{formatCount(unmapped)}</dd>
+          </div>
+          <div className="stat" title="Never given an import date as a substitute">
+            <dt>No event date</dt>
+            <dd>{formatCount(undated)}</dd>
+          </div>
+          <div
+            className="stat"
+            title={
+              counting.view === 'analytics'
+                ? 'Exact case-number matches with official theft reports'
+                : 'All source rows retained in this view'
+            }
+          >
+            <dt>Suppressed here</dt>
+            <dd>{formatCount(counting.suppressed)}</dd>
+          </div>
+        </dl>
       </div>
 
-      <dl className="stat-grid">
-        <div className="stat">
-          <dt>Mapped</dt>
-          <dd>{formatCount(mapped)}</dd>
-          <p className="stat__note">Block-level or block-centroid coordinates</p>
-        </div>
-        <div className="stat">
-          <dt>Unmapped</dt>
-          <dd>{formatCount(unmapped)}</dd>
-          <p className="stat__note">Kept in counts and the table, absent from the map</p>
-        </div>
-        <div className="stat">
-          <dt>No event date</dt>
-          <dd>{formatCount(undated)}</dd>
-          <p className="stat__note">Never given an import date as a substitute</p>
-        </div>
-        <div className="stat">
-          <dt>Suppressed here</dt>
-          <dd>{formatCount(counting.suppressed)}</dd>
-          <p className="stat__note">
-            {counting.view === 'analytics'
-              ? 'Exact case-number matches with official theft reports'
-              : 'All source rows retained in this view'}
-          </p>
-        </div>
-      </dl>
-
       <p className="headline__caveat">
-        Counts are <strong>source records</strong>, not unique crimes or unique vehicles. One
-        incident can appear as several rows, and one case number can cover several vehicles.
+        Counts are <strong>source records</strong>, not unique crimes, vehicles, or current
+        locations.
       </p>
     </section>
   );

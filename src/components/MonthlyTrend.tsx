@@ -1,15 +1,18 @@
-import { useMemo, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Table2 } from 'lucide-react';
 import type { MetaSource, MonthlyBucket } from '../types/api';
 import { useElementWidth } from '../hooks/useElementWidth';
 import type { TypeSelection } from '../lib/backfill';
 import { typeLabelList, uncollectedMonths } from '../lib/backfill';
 import {
+  clampMonthIndex,
   columnLayout,
   frontierLabelSide,
   monthTickPlan,
   niceTicks,
   roundedTopBarPath,
+  stepMonthIndex,
 } from '../lib/chart';
 import { formatCompact, formatCount, formatEventDate, formatMonthLabel } from '../lib/format';
 import StateBlock from './StateBlock';
@@ -25,35 +28,14 @@ interface MonthlyTrendProps {
   filters: TypeSelection;
 }
 
-const HEIGHT = 240;
+const HEIGHT = 230;
 /** Left gutter holds the value labels; the month labels are pinned inside the plot. */
-const MARGIN = { top: 16, right: 10, bottom: 32, left: 52 };
+const MARGIN = { top: 16, right: 10, bottom: 30, left: 52 };
 /** Narrow screens get a tighter gutter and compact value labels ("12K") to match. */
 const NARROW = 360;
 const NARROW_LEFT = 42;
 const HATCH_ID = 'cva-uncollected-hatch';
 
-/**
- * Monthly record counts. One series, so one hue (a neutral — the column totals every
- * selected type and is not a category) and no legend box; the heading says what is
- * plotted. Every value in the chart is also reachable from the table view and from each
- * column's focusable label.
- *
- * Months the oldest-first backfill has not reached are shaded behind the columns. Their
- * counts are untouched and real; the shading says only that they are still rising, which
- * is otherwise invisible — the chart's own shape ("tows collapse after 2023") is an
- * artefact of where the traversal has got to, not of Chicago.
- *
- * Once the traversal has passed the source's last dated record the months after it are no
- * longer "still rising", they are not collected at all, and an empty column there would read
- * as "nothing happened". They stay shaded, past the later of the frontier and the loaded
- * range, and say "not collected" instead of a zero (see `pendingCount`).
- *
- * The chart is drawn at the measured width of its own container (never at a fixed or
- * minimum pixel width), and the SVG additionally carries a viewBox with
- * `max-width: 100%`, so a stale measurement can only scale the drawing down — it can
- * never widen the document.
- */
 export default function MonthlyTrend({
   monthly,
   undated,
@@ -64,8 +46,17 @@ export default function MonthlyTrend({
   filters,
 }: MonthlyTrendProps) {
   const [asTable, setAsTable] = useState(false);
-  const [hovered, setHovered] = useState<number | null>(null);
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [inputMode, setInputMode] = useState<'keyboard' | 'pointer' | null>(null);
+  const [plotFocused, setPlotFocused] = useState(false);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const { ref: wrapRef, width, measured } = useElementWidth(640);
+
+  // Clamp or reset active index when monthly data changes.
+  useEffect(() => {
+    setActiveIndex((current) => clampMonthIndex(current, monthly.length));
+    if (monthly.length === 0) setInputMode(null);
+  }, [monthly]);
 
   const narrow = width < NARROW;
   const left = narrow ? NARROW_LEFT : MARGIN.left;
@@ -78,7 +69,8 @@ export default function MonthlyTrend({
     monthly.map((bucket) => bucket.month),
     innerWidth,
   );
-  const active = hovered !== null ? monthly[hovered] : undefined;
+  const clampedIndex = clampMonthIndex(activeIndex, monthly.length);
+  const active = clampedIndex !== null ? monthly[clampedIndex] : undefined;
 
   const uncollected = useMemo(
     () =>
@@ -97,6 +89,37 @@ export default function MonthlyTrend({
     ? `Collected to ${formatMonthLabel(uncollected.frontierMonth)}`
     : '';
 
+  const handlePlotFocus = () => {
+    setPlotFocused(true);
+    setInputMode('keyboard');
+    setActiveIndex((current) => clampMonthIndex(current, monthly.length) ?? Math.max(0, monthly.length - 1));
+  };
+
+  const handlePlotBlur = () => {
+    setPlotFocused(false);
+    if (inputMode === 'keyboard') {
+      setActiveIndex(null);
+      setInputMode(null);
+    }
+  };
+
+  const handlePlotKeyDown = (event: ReactKeyboardEvent<SVGSVGElement>) => {
+    const next = stepMonthIndex(clampedIndex, event.key, monthly.length);
+    if (next === null) return;
+    event.preventDefault();
+    setInputMode('keyboard');
+    setActiveIndex(next);
+  };
+
+  const activeDescription =
+    active && clampedIndex !== null
+      ? describeMonthBucket(
+          active,
+          uncollected !== null && clampedIndex >= uncollected.fromIndex,
+          uncollected,
+        )
+      : null;
+
   return (
     <section className="panel chart-panel" aria-labelledby="trend-title">
       <div className="panel__head">
@@ -107,7 +130,9 @@ export default function MonthlyTrend({
           <p className="panel__sub">
             Every dated record matching the filters, mapped or not.
             {undated > 0
-              ? ` ${formatCount(undated)} matching ${undated === 1 ? 'record has' : 'records have'} no event date and appear in no month.`
+              ? ` ${formatCount(undated)} matching ${
+                  undated === 1 ? 'record has' : 'records have'
+                } no event date and appear in no month.`
               : ''}
           </p>
         </div>
@@ -151,7 +176,9 @@ export default function MonthlyTrend({
                   ? ` The collection column marks the months after ${formatMonthLabel(
                       uncollected.frontierMonth,
                     )} that the Find My Car backfill has not reached yet; ${
-                      uncollected.pastDated ? 'nothing has been collected for them' : 'their counts are still rising'
+                      uncollected.pastDated
+                        ? 'nothing has been collected for them'
+                        : 'their counts are still rising'
                     }.`
                   : ''}
               </caption>
@@ -169,7 +196,11 @@ export default function MonthlyTrend({
                   <tr key={bucket.month}>
                     <th scope="row">{formatMonthLabel(bucket.month)}</th>
                     <td className="num">
-                      {pendingCount(bucket.count, uncollected !== null && index >= uncollected.fromIndex, uncollected)}
+                      {pendingCount(
+                        bucket.count,
+                        uncollected !== null && index >= uncollected.fromIndex,
+                        uncollected,
+                      )}
                     </td>
                     {uncollected ? (
                       <td>
@@ -190,19 +221,20 @@ export default function MonthlyTrend({
       ) : (
         <div className={`chart-wrap${stale ? ' is-stale' : ''}`} ref={wrapRef}>
           {!measured ? (
-            // First paint only: the container is measured before the browser paints.
             <div className="chart-placeholder" style={{ height: HEIGHT }} aria-hidden="true" />
           ) : (
             <svg
+              ref={svgRef}
               className="chart-svg"
               width={width}
               height={HEIGHT}
               viewBox={`0 0 ${width} ${HEIGHT}`}
               preserveAspectRatio="xMidYMid meet"
-              role="img"
-              aria-label={`Column chart of matching records per month, from ${formatMonthLabel(
+              tabIndex={0}
+              role="group"
+              aria-label={`Monthly records chart, ${formatMonthLabel(
                 monthly[0].month,
-              )} to ${formatMonthLabel(monthly[monthly.length - 1].month)}. Peak month ${formatCount(
+              )} to ${formatMonthLabel(monthly[monthly.length - 1].month)}, peak ${formatCount(
                 max,
               )} records.${
                 uncollected
@@ -214,11 +246,21 @@ export default function MonthlyTrend({
                         : 'so those counts are still rising'
                     }.`
                   : ''
-              } The same numbers are available in the table view.`}
+              }${
+                activeDescription ? ` Active month: ${activeDescription}.` : ''
+              } Use Left and Right arrow keys to inspect months, Home and End for first and last month, or switch to the table view.`}
+              onFocus={handlePlotFocus}
+              onBlur={handlePlotBlur}
+              onKeyDown={handlePlotKeyDown}
+              onMouseLeave={() => {
+                if (!plotFocused) {
+                  setActiveIndex(null);
+                  setInputMode(null);
+                }
+              }}
             >
               {uncollected ? (
                 <defs>
-                  {/* 45° via patternTransform; the pattern itself draws upright lines. */}
                   <pattern
                     id={HATCH_ID}
                     width={8}
@@ -238,14 +280,19 @@ export default function MonthlyTrend({
                   return (
                     <g key={tick}>
                       <line className="chart-grid" x1={0} x2={innerWidth} y1={y} y2={y} />
-                      <text className="chart-tick" x={-8} y={y} textAnchor="end" dominantBaseline="middle">
+                      <text
+                        className="chart-tick"
+                        x={-8}
+                        y={y}
+                        textAnchor="end"
+                        dominantBaseline="middle"
+                      >
                         {narrow ? formatCompact(tick) : formatCount(tick)}
                       </text>
                     </g>
                   );
                 })}
 
-                {/* Behind the columns: annotation, never a value. */}
                 {uncollected ? (
                   <g aria-hidden="true">
                     <rect
@@ -275,31 +322,28 @@ export default function MonthlyTrend({
                   </g>
                 ) : null}
 
-                <line className="chart-axis" x1={0} x2={innerWidth} y1={innerHeight} y2={innerHeight} />
+                <line
+                  className="chart-axis"
+                  x1={0}
+                  x2={innerWidth}
+                  y1={innerHeight}
+                  y2={innerHeight}
+                />
 
                 {monthly.map((bucket, index) => {
                   const layout = columnLayout(index, monthly.length, innerWidth);
                   const height = scaleMax === 0 ? 0 : (bucket.count / scaleMax) * innerHeight;
                   const y = innerHeight - height;
-                  const pending = uncollected !== null && index >= uncollected.fromIndex;
-                  const label = !pending
-                    ? `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records`
-                    : uncollected.pastDated
-                      ? bucket.count === 0
-                        ? `${formatMonthLabel(bucket.month)}: not collected`
-                        : `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records, not collected by the backfill`
-                      : `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records, not yet fully collected`;
+                  const isActive = clampedIndex === index;
                   return (
                     <g
                       key={bucket.month}
-                      tabIndex={0}
-                      role="button"
-                      aria-label={label}
-                      className={`chart-column${hovered === index ? ' is-active' : ''}`}
-                      onMouseEnter={() => setHovered(index)}
-                      onMouseLeave={() => setHovered((current) => (current === index ? null : current))}
-                      onFocus={() => setHovered(index)}
-                      onBlur={() => setHovered((current) => (current === index ? null : current))}
+                      data-month={bucket.month}
+                      className={`chart-column${isActive ? ' is-active' : ''}`}
+                      onMouseEnter={() => {
+                        setInputMode('pointer');
+                        setActiveIndex(index);
+                      }}
                     >
                       <rect
                         className="chart-hit"
@@ -308,14 +352,26 @@ export default function MonthlyTrend({
                         width={Math.max(1, layout.bandWidth)}
                         height={innerHeight}
                       />
+                      {isActive ? (
+                        <line
+                          className="chart-cursor"
+                          x1={layout.bandX + layout.bandWidth / 2}
+                          x2={layout.bandX + layout.bandWidth / 2}
+                          y1={0}
+                          y2={innerHeight}
+                          aria-hidden="true"
+                        />
+                      ) : null}
                       {bucket.count > 0 ? (
-                        <path className="chart-bar" d={roundedTopBarPath(layout.x, y, layout.width, height)} />
+                        <path
+                          className="chart-bar"
+                          d={roundedTopBarPath(layout.x, y, layout.width, height)}
+                        />
                       ) : null}
                     </g>
                   );
                 })}
 
-                {/* Sparse ticks on a multi-year axis always carry their year. */}
                 {monthTicks.map(({ index, label, anchor }) => {
                   const layout = columnLayout(index, monthly.length, innerWidth);
                   const center = layout.bandX + layout.bandWidth / 2;
@@ -336,9 +392,17 @@ export default function MonthlyTrend({
             </svg>
           )}
 
-          <p className="chart-readout" role="status">
-            {active ? (
-              uncollected && hovered !== null && hovered >= uncollected.fromIndex && uncollected.pastDated && active.count === 0 ? (
+          {/* Pointer movement never sets a live region, avoiding screen-reader announcement floods. */}
+          <p
+            className="chart-readout"
+            aria-live={inputMode === 'keyboard' ? 'polite' : 'off'}
+            aria-atomic="true"
+          >
+            {active && clampedIndex !== null ? (
+              uncollected &&
+              clampedIndex >= uncollected.fromIndex &&
+              uncollected.pastDated &&
+              active.count === 0 ? (
                 <>
                   <strong>Not collected</strong> · {formatMonthLabel(active.month)}
                 </>
@@ -346,7 +410,7 @@ export default function MonthlyTrend({
                 <>
                   <strong>{formatCount(active.count)}</strong> records ·{' '}
                   {formatMonthLabel(active.month)}
-                  {uncollected && hovered !== null && hovered >= uncollected.fromIndex
+                  {uncollected && clampedIndex >= uncollected.fromIndex
                     ? uncollected.pastDated
                       ? ' · not collected by the backfill'
                       : ' · not yet fully collected'
@@ -355,7 +419,8 @@ export default function MonthlyTrend({
               )
             ) : (
               <span className="chart-readout__idle">
-                Hover or tab through the columns for monthly values, or switch to the table view.
+                Hover or focus the chart and use Left/Right arrow keys (Home/End for ends) for
+                monthly values, or switch to the table view.
               </span>
             )}
           </p>
@@ -369,22 +434,31 @@ export default function MonthlyTrend({
 
 type Uncollected = NonNullable<ReturnType<typeof uncollectedMonths>>;
 
-/**
- * What a month's count column shows. A month after a traversal that has passed the dated
- * records and has no collected record is "Not collected", never a zero: zero is a claim.
- */
-export function pendingCount(count: number, pending: boolean, uncollected: Uncollected | null): string {
+export function describeMonthBucket(
+  bucket: MonthlyBucket,
+  pending: boolean,
+  uncollected: Uncollected | null,
+): string {
+  if (!pending || !uncollected) {
+    return `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records`;
+  }
+  if (uncollected.pastDated) {
+    return bucket.count === 0
+      ? `${formatMonthLabel(bucket.month)}: not collected`
+      : `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records, not collected by the backfill`;
+  }
+  return `${formatMonthLabel(bucket.month)}: ${formatCount(bucket.count)} records, not yet fully collected`;
+}
+
+export function pendingCount(
+  count: number,
+  pending: boolean,
+  uncollected: Uncollected | null,
+): string {
   if (pending && uncollected?.pastDated && count === 0) return 'Not collected';
   return formatCount(count);
 }
 
-/**
- * The shading's text equivalent, shown in both the chart and the table view. It names the
- * front as a date rather than leaving the reader to infer it from a hatch, and names the
- * types it applies to, because the same shaded months are already covered for the types a
- * separate scoped pass has already read across every date. Once the traversal is past the
- * dated records it does not promise the counts will rise, only that nothing is collected.
- */
 export function UncollectedNote({ uncollected }: { uncollected: Uncollected }) {
   if (uncollected.pastDated) {
     return (
@@ -392,8 +466,9 @@ export function UncollectedNote({ uncollected }: { uncollected: Uncollected }) {
         <span className="chart-note__swatch" aria-hidden="true" />
         <span>
           <strong>Not collected.</strong> Find My Car records collected so far end at{' '}
-          {formatEventDate(uncollected.frontierDate)}. Months after {formatMonthLabel(uncollected.frontierMonth)}{' '}
-          hold no collected {typeLabelList(uncollected.types)} records, so an empty column there means nothing was
+          {formatEventDate(uncollected.frontierDate)}. Months after{' '}
+          {formatMonthLabel(uncollected.frontierMonth)} hold no collected{' '}
+          {typeLabelList(uncollected.types)} records, so an empty column there means nothing was
           collected, not that nothing happened.
         </span>
       </p>

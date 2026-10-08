@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional
 
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from . import audit as source_audit
+from . import quality as local_quality
 from . import recheck as cpd_recheck
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
 from .cpd import (
@@ -90,6 +91,9 @@ STOP_MESSAGE = "\n[ingest] stop requested: finishing the current page, then reco
 AUDIT_STOP_MESSAGE = (
     "\n[audit] stop requested: finishing the current request, then reporting an incomplete audit"
 )
+QUALITY_STOP_MESSAGE = (
+    "\n[quality] stop requested: finishing the current check, then reporting an incomplete quality check"
+)
 # The driver owns no page and writes no run: the chunk it launched is a separate collector
 # process with its own checkpoint, which a terminal interrupt reaches on its own.
 TRAVERSE_STOP_MESSAGE = (
@@ -130,6 +134,14 @@ def _parse_date_arg(value: str, name: str) -> str:
             "--{} must fall between {} and {}".format(name, MIN_YEAR, MAX_YEAR)
         )
     return value
+
+
+def _parse_as_of_arg(value: str) -> str:
+    try:
+        canonical, _, _ = local_quality.parse_as_of(value)
+        return canonical
+    except ValueError as error:
+        raise SystemExit("--{}".format(error))
 
 
 def _bounded_int(value: int, name: str, minimum: int, maximum: int) -> int:
@@ -492,6 +504,25 @@ def cmd_source_audit(args: argparse.Namespace) -> int:
     return source_audit.exit_code(report)
 
 
+def cmd_quality(args: argparse.Namespace) -> int:
+    """Read-only local database quality check: one aggregate JSON report on stdout, no writes."""
+    max_seconds = _bounded_float(
+        args.max_seconds,
+        "max-seconds",
+        local_quality.MIN_MAX_SECONDS,
+        local_quality.MAX_MAX_SECONDS,
+    )
+    as_of = _parse_as_of_arg(args.as_of) if args.as_of is not None else None
+    report = local_quality.run_quality(
+        db_path=args.db,
+        as_of=as_of,
+        max_seconds=max_seconds,
+        should_stop=_should_stop,
+    )
+    _print_summary(report)
+    return local_quality.exit_code(report)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     conn = connect(args.db)
     try:
@@ -810,6 +841,36 @@ def build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="print loaded coverage and the latest run per source")
     _add_common(status)
     status.set_defaults(func=cmd_status)
+
+    quality_parser = sub.add_parser(
+        "quality",
+        help="read-only local database quality check; emits aggregate JSON without modifying data",
+        description="Opens an existing SQLite database read-only via an encoded URI (mode=ro, "
+        "PRAGMA query_only = ON) inside one explicit read transaction and checks local schema, "
+        "coordinate, location-method, centroid-support, date, observation-timestamp, referential "
+        "and import-run invariants, plus exclusive unmapped-record reasons. Never creates a "
+        "missing database, never writes or recovers runs, and never makes network requests. "
+        "Exit codes: 0 passed invariants (coverage/mapping warnings allowed), 1 invariant "
+        "failure, 2 incomplete checks (missing/unreadable database, schema mismatch or timeout), "
+        "130 interrupted.",
+    )
+    _add_common(quality_parser)
+    quality_parser.add_argument(
+        "--as-of",
+        help="explicit UTC instant in YYYY-MM-DDTHH:MM:SSZ form for Chicago future-date and "
+        "observation-TTL evaluation (default: current UTC instant)",
+    )
+    quality_parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=local_quality.DEFAULT_MAX_SECONDS,
+        help="bounded progress-handler runtime budget in seconds, {:.1f}-{:.0f} (default {:.0f})".format(
+            local_quality.MIN_MAX_SECONDS,
+            local_quality.MAX_MAX_SECONDS,
+            local_quality.DEFAULT_MAX_SECONDS,
+        ),
+    )
+    quality_parser.set_defaults(func=cmd_quality, stop_message=QUALITY_STOP_MESSAGE)
 
     audit = sub.add_parser(
         "source-audit",

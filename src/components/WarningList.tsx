@@ -30,9 +30,9 @@ export default function WarningList({
   return (
     <details className={compact ? 'warnings warnings--compact' : 'warnings'} open={defaultOpen}>
       <summary className="warnings__head">
-        <ChevronRight size={15} aria-hidden="true" className="warnings__chevron" />
-        <AlertTriangle size={16} aria-hidden="true" />
-        <span>{heading}</span>
+        <ChevronRight size={14} aria-hidden="true" className="warnings__chevron" />
+        <AlertTriangle size={14} aria-hidden="true" className="warnings__icon" />
+        <span className="warnings__count">{heading}</span>
         <span className="warnings__hint">about how these records were counted and collected</span>
       </summary>
       <ul className="warnings__list">

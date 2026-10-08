@@ -20,11 +20,10 @@ export default defineConfig({
     sourcemap: false,
   },
   test: {
-    // Frontend unit tests cover pure helpers only; no DOM environment dependency.
-    // Backend suites under tests/ (tests/server/**) run in the same node environment —
-    // they were silently skipped while `include` listed src/ only.
+    // Frontend unit tests cover pure helpers and server-rendered component markup;
+    // backend suites under tests/ (tests/server/**) run in the same node environment.
     environment: 'node',
-    include: ['src/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts'],
-    exclude: ['node_modules/**', 'dist/**', 'tests/e2e/**'],
+    include: ['src/**/*.test.{ts,tsx}', 'tests/**/*.test.{ts,tsx}', 'server/**/*.test.{ts,tsx}'],
+    exclude: ['node_modules/**', 'dist/**', 'tests/e2e/**', 'data/**'],
   },
 });

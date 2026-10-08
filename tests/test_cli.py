@@ -159,6 +159,35 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(args.max_pages, 10)
         self.assertFalse(args.all_pages)
 
+    def test_quality_defaults_and_help_describe_read_only_exit_codes(self):
+        args = cli.build_parser().parse_args(["quality"])
+        self.assertIs(args.func, cli.cmd_quality)
+        self.assertIsNone(args.as_of)
+        self.assertEqual(args.max_seconds, 30.0)
+        self.assertEqual(args.stop_message, cli.QUALITY_STOP_MESSAGE)
+        text = subcommand_help("quality")
+        self.assertIn("read-only", text)
+        self.assertIn("YYYY-MM-DDTHH:MM:SSZ", text)
+        self.assertIn("130", text)
+
+    def test_quality_as_of_and_max_seconds_validation(self):
+        self.assertEqual(
+            cli._parse_as_of_arg("2026-10-08T18:08:47Z"), "2026-10-08T18:08:47Z"
+        )
+        for bad_as_of in (
+            "2026-10-08",
+            "2026-10-08 18:08:47Z",
+            "2026-10-08T18:08:47+00:00",
+            "2025-02-29T00:00:00Z",
+            "0000-01-01T00:00:00Z",
+        ):
+            with self.assertRaises(SystemExit):
+                cli._parse_as_of_arg(bad_as_of)
+        for bad_budget in ("0", "-5", "601", "nan", "inf"):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    cli.main(["quality", "--max-seconds", bad_budget])
+
 
 class TraverseStopTests(unittest.TestCase):
     """The driver has to honour the same stop request as a collector chunk.

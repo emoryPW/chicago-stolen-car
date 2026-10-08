@@ -183,6 +183,35 @@ export function frontierLabelSide(
   return null;
 }
 
+/**
+ * Clamp a selected month index after the monthly series changes.
+ * Returns null when the series is empty or no month was active.
+ */
+export function clampMonthIndex(index: number | null, count: number): number | null {
+  if (count <= 0 || index === null || !Number.isFinite(index)) return null;
+  return Math.max(0, Math.min(count - 1, Math.trunc(index)));
+}
+
+/**
+ * Next month index for a keyboard navigation key on the single-entry monthly chart,
+ * or null when `key` is not a chart navigation key.
+ */
+export function stepMonthIndex(current: number | null, key: string, count: number): number | null {
+  if (count <= 0) return null;
+  const clamped = clampMonthIndex(current, count);
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  if (key === 'ArrowLeft') {
+    const base = clamped ?? count - 1;
+    return Math.max(0, base - 1);
+  }
+  if (key === 'ArrowRight') {
+    const base = clamped ?? 0;
+    return Math.min(count - 1, base + 1);
+  }
+  return null;
+}
+
 function round(value: number): number {
   return Math.round(value * 100) / 100;
 }

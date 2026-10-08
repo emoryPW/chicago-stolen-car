@@ -1,3 +1,4 @@
+import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { CalendarRange, Search, X } from 'lucide-react';
 import type { MetaSource, ViewMode } from '../types/api';
@@ -34,7 +35,10 @@ interface FilterPanelProps {
   onClose: () => void;
   undatedTotal: number;
   rangeError: string | null;
+  triggerRef?: RefObject<HTMLButtonElement>;
 }
+
+const COMPACT_QUERY = '(max-width: 1023px)';
 
 const VIEW_OPTIONS: { value: ViewMode; label: string; hint: string }[] = [
   {
@@ -49,6 +53,11 @@ const VIEW_OPTIONS: { value: ViewMode; label: string; hint: string }[] = [
   },
 ];
 
+function readCompactMatch(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia(COMPACT_QUERY).matches;
+}
+
 export default function FilterPanel({
   filters,
   onChange,
@@ -59,14 +68,19 @@ export default function FilterPanel({
   onClose,
   undatedTotal,
   rangeError,
+  triggerRef,
 }: FilterPanelProps) {
+  const [compact, setCompact] = useState<boolean>(readCompactMatch);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const wasModalOpenRef = useRef(false);
+
   const knownCodes = catalog.map((entry) => entry.code);
   const preset = activePresetId(filters.types);
   const datePreset = activeDatePresetId(filters.from, filters.to, today);
   const emptySelection = isEmptyTypeSelection(filters.types);
   const dateFilterActive = Boolean(filters.from || filters.to);
-  // Find My Car's undated end is read last; until it is, the types that live there read as
-  // rare when they are only unread (lib/undated.ts).
   const tailTypes = new Set(
     undatedTailTypes(knownCodes, unreadUndatedTail(sources, filters.source), filters.source),
   );
@@ -75,13 +89,13 @@ export default function FilterPanel({
   const [query, setQuery] = useState(filters.q);
   const commit = useRef(onChange);
   const latestFilters = useRef(filters);
+  const onCloseRef = useRef(onClose);
   commit.current = onChange;
   latestFilters.current = filters;
+  onCloseRef.current = onClose;
 
-  // External resets (e.g. "Clear all") flow back into the text box.
   useEffect(() => setQuery(filters.q), [filters.q]);
 
-  // Debounce typing so each keystroke does not fire a request.
   useEffect(() => {
     if (query === filters.q) return;
     const timer = setTimeout(() => {
@@ -90,17 +104,126 @@ export default function FilterPanel({
     return () => clearTimeout(timer);
   }, [query, filters.q]);
 
+  // Track viewport breakpoint and clean up mobile modal state when crossing to desktop.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia(COMPACT_QUERY);
+    const handleChange = () => {
+      const nextCompact = media.matches;
+      setCompact(nextCompact);
+      if (!nextCompact) {
+        onCloseRef.current();
+      }
+    };
+    handleChange();
+    media.addEventListener('change', handleChange);
+    return () => media.removeEventListener('change', handleChange);
+  }, []);
+
+  // Manage native modal dialog lifecycle, initial focus, scroll lock/restoration, and focus restoration.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!compact || !dialog) {
+      if (wasModalOpenRef.current) {
+        document.body.style.overflow = '';
+        wasModalOpenRef.current = false;
+      }
+      return;
+    }
+
+    if (open) {
+      const savedScrollY = window.scrollY;
+      const previousOverflow = document.body.style.overflow;
+      restoreFocusRef.current =
+        triggerRef?.current ??
+        (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
+      document.body.style.overflow = 'hidden';
+      wasModalOpenRef.current = true;
+
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          dialog.setAttribute('open', '');
+        }
+      }
+
+      requestAnimationFrame(() => {
+        if (closeButtonRef.current) {
+          closeButtonRef.current.focus({ preventScroll: true });
+        }
+      });
+
+      return () => {
+        if (dialog.open) {
+          try {
+            dialog.close();
+          } catch {
+            dialog.removeAttribute('open');
+          }
+        }
+        document.body.style.overflow = previousOverflow;
+        window.scrollTo(0, savedScrollY);
+        if (wasModalOpenRef.current && readCompactMatch()) {
+          const target = triggerRef?.current ?? restoreFocusRef.current;
+          target?.focus({ preventScroll: true });
+        }
+        wasModalOpenRef.current = false;
+      };
+    } else if (dialog.open) {
+      try {
+        dialog.close();
+      } catch {
+        dialog.removeAttribute('open');
+      }
+    }
+  }, [compact, open, triggerRef]);
+
+  const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDialogElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+
+    if (event.shiftKey) {
+      if (!active || active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (!active || active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   const update = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
 
-  return (
-    <aside
-      id="filter-panel"
-      className="panel sidebar"
-      data-open={open ? 'true' : 'false'}
-      aria-label="Filters"
+  const formContent = (
+    <form
+      className="filter-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onChange({ ...filters, q: query });
+      }}
     >
       <div className="sidebar__head">
-        <h2 className="sidebar__title">Filters</h2>
+        <h2 className="sidebar__title" id="filter-panel-title">
+          Filters
+        </h2>
         <div className="sidebar__head-actions">
           <button
             type="button"
@@ -109,10 +232,17 @@ export default function FilterPanel({
           >
             Clear all
           </button>
-          <button type="button" className="button button--icon sidebar__close" onClick={onClose}>
-            <X size={16} aria-hidden="true" />
-            <span className="visually-hidden">Close filters</span>
-          </button>
+          {compact ? (
+            <button
+              ref={closeButtonRef}
+              type="button"
+              className="button button--icon sidebar__close"
+              onClick={onClose}
+            >
+              <X size={16} aria-hidden="true" />
+              <span className="visually-hidden">Close filters</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -154,11 +284,15 @@ export default function FilterPanel({
                   <input
                     type="checkbox"
                     checked={checked}
-                    onChange={() => update({ types: toggleType(filters.types, entry.code, knownCodes) })}
+                    onChange={() =>
+                      update({ types: toggleType(filters.types, entry.code, knownCodes) })
+                    }
                   />
                   <span
                     className="swatch"
-                    style={{ background: `var(--series-${style.primary ? entry.code.toLowerCase() : 'other'})` }}
+                    style={{
+                      background: `var(--series-${style.primary ? entry.code.toLowerCase() : 'other'})`,
+                    }}
                     aria-hidden="true"
                   />
                   <span className="type-option__text">
@@ -187,7 +321,7 @@ export default function FilterPanel({
 
       <section className="field-group" aria-labelledby="filter-dates">
         <h3 className="field-group__title" id="filter-dates">
-          <CalendarRange size={15} aria-hidden="true" /> Event date
+          <CalendarRange size={14} aria-hidden="true" /> Event date
         </h3>
         <div className="preset-row" role="group" aria-label="Date range presets">
           {DATE_PRESETS.map((item) => (
@@ -231,7 +365,11 @@ export default function FilterPanel({
         <p className="field-note">
           {dateFilterActive
             ? `A date filter excludes every record with no known event date${
-                undatedTotal > 0 ? ` — ${formatCount(undatedTotal)} loaded ${undatedTotal === 1 ? 'record has' : 'records have'} none` : ''
+                undatedTotal > 0
+                  ? ` — ${formatCount(undatedTotal)} loaded ${
+                      undatedTotal === 1 ? 'record has' : 'records have'
+                    } none`
+                  : ''
               }. ${DATED_TYPES_NOTE}${undatedTailUnread ? ` ${UNDATED_TAIL_COUNT_NOTE}` : ''}`
             : 'No date bounds: records without an event date stay visible. This is the default so undated rows are never hidden.'}
         </p>
@@ -264,14 +402,8 @@ export default function FilterPanel({
         <h3 className="field-group__title" id="filter-block">
           Block search
         </h3>
-        <form
-          className="search-row"
-          onSubmit={(event) => {
-            event.preventDefault();
-            onChange({ ...filters, q: query });
-          }}
-        >
-          <Search size={15} aria-hidden="true" className="search-row__icon" />
+        <div className="search-row">
+          <Search size={14} aria-hidden="true" className="search-row__icon" />
           <input
             type="search"
             value={query}
@@ -279,7 +411,7 @@ export default function FilterPanel({
             aria-label="Search normalised occurrence block text"
             onChange={(event) => setQuery(event.target.value)}
           />
-        </form>
+        </div>
         <p className="field-note">
           Matches the normalised hundred-block occurrence text. Exact street numbers are never
           stored publicly or searched.
@@ -307,6 +439,35 @@ export default function FilterPanel({
           {VIEW_OPTIONS.find((option) => option.value === filters.view)?.hint}
         </p>
       </section>
+    </form>
+  );
+
+  if (compact) {
+    return (
+      <dialog
+        ref={dialogRef}
+        id="filter-panel"
+        className="filter-dialog"
+        aria-labelledby="filter-panel-title"
+        onCancel={(event) => {
+          event.preventDefault();
+          onClose();
+        }}
+        onKeyDown={handleDialogKeyDown}
+        onClick={(event) => {
+          if (event.target === dialogRef.current) {
+            onClose();
+          }
+        }}
+      >
+        <div className="filter-dialog__sheet">{formContent}</div>
+      </dialog>
+    );
+  }
+
+  return (
+    <aside id="filter-panel" className="panel sidebar" aria-label="Filters">
+      {formContent}
     </aside>
   );
 }

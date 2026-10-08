@@ -1209,3 +1209,31 @@ unreadable. `--geocode` runs after the summary and is skipped if the run raises,
 other exit run `python3 -B -s -m ingestion geocode`. Rows stay unmapped until a geocode pass.
 The open dates from the `--auto` list are a separate run (`recheck --auto --dry-run`, then
 `recheck --auto --geocode`).
+
+## 2026-10-08: local coverage and collection gate
+
+These are observations of the retained local copy, not new upstream counts or a completeness certification. The October 1 deployment recorded in PROGRESS.md already brought `recheck --recent` into the main checkout on `build/initial-platform`; the earlier branch/worktree prerequisite above is historical and no longer required here.
+
+The local API/SQLite inspection still holds 690,212 raw records and 690,151 analytics records (61 exact-case overlaps suppressed). Crime reports: 448,174, dated 2001-01-01 through 2026-09-21. Find My Car: 242,038, dated 1991-08-29 through 2026-09-27, with 562 raw undated rows. Analytics has 685,611 mapped, 4,540 unmapped and 501 undated records. All retained Find My Car observations are past the 48-hour freshness window as of this inspection; that describes observation age, not current vehicle status.
+
+Find My Car's 4,280 unmapped rows have no simple assignment backlog: 3,792 have no matching supported local centroid and 488 have no usable occurrence block. No rows were found merely awaiting geocode. A geocode rerun without new verified support would therefore not improve coverage. Unknown/unsupported blocks remain unmapped; do not guess coordinates or use storage/pound addresses. Read-only consistency aggregates found no incomplete coordinate pairs, contradictory mapping-method states or future event dates. A reproducible local quality command is the implementation target for this milestone, not a new external geocoder.
+
+Read-only dry-run estimates, using the current code and copy:
+- `python3 -m ingestion recheck --recent --dry-run`: 12 dates 2026-09-27..2026-10-08; 300 estimated pages, 360 requests, 5,400 seconds; 64 held records, none retired.
+- `python3 -m ingestion recheck --auto --dry-run`: 17 outstanding dates; 190 estimated pages, 275 requests, 4,125 seconds; 3,645 held records.
+
+These are estimates, not hard request/time ceilings. Locating reads, retries, rebuild waits and verification can increase cost. Neither command made an upstream request or modified the database. The initial power check reported battery 8%, so neither long collection was launched. Mains power with the lid open remains the collection gate; `caffeinate` is not a substitute. The 17 unresolved dates, 47 unrecovered skipped pages, newer dated records and the undated tail remain disclosed gaps. No loaded bounds or passing local consistency check proves that the archive is complete.
+
+### Bounded recent-period crime refresh after the power gate cleared
+
+A subsequent check reported AC charging and an open lid, with no collector active. The 2026-10-08 run queried 2026-09-14..2026-10-08 using a five-page maximum, 5,000-row page size, two-second delay, 30-second timeout and two attempts; it used `--refresh --geocode`, never `--reset` or unbounded `--all-pages`. The requested date scope completed with one committed page and 805 upserted rows at `2026-10-08T21:19:36Z`.
+
+The actual retained crime count rose 448,174 → **448,547**, a net **373** rows, and its latest event date moved 2026-09-21 → **2026-09-29**. Processing 805 rows does not mean 805 new records; older rows in the requested recent period were also refreshed. Dates older than 2026-09-14 were not reconciled by this run, so it must not be called a full-history refresh. The publisher's seven-day withholding description does not guarantee that this copy reaches exactly seven days before today; its measured bound is September 29.
+
+The following local geocode pass reported 4,385 assignments and zero invalidations; those assignments include reassignment of existing rows and are not 4,385 newly mapped locations. API totals after the pass: 690,585 raw / 690,524 analytics / 61 suppressed, 685,984 mapped, 4,540 unmapped and 501 undated analytics records. Find My Car counts and bounds remain unchanged, and the unresolved CPD gaps above remain. No new public endpoint, geocoding service, deletion inference or completeness/current-status claim was introduced.
+
+### Reproducible local quality findings
+
+The new read-only `python3 -B -s -m ingestion quality --db data/vehicles.sqlite` report observed all nine implemented structural invariants passing on the refreshed copy, while separately warning about unsupported locations, incomplete source coverage and expired observations. Fixed-as-of audits of the unchanged pre-refresh backup produced byte-identical output without changing its hash. A passing local invariant check is not a source audit, a reconciliation, a completeness certification or a statement that any vehicle is currently missing/held.
+
+Measured whole-copy unmapped reasons: **4,052** rows without supported centroids (**260** crimes + **3,792** Find My Car), **488** Find My Car rows without usable blocks, and **zero** awaiting a supported assignment. No source-backed method contradictions, unsupported derived coordinates or future event dates were reported; five retained future-date repair notes remain descriptions rather than fabricated event dates. Find My Car still has **242,038 stale observations** under its 48-hour window. These diagnostics identify gaps conservatively; no new reference geocoder or guessed position was added.

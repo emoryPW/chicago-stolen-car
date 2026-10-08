@@ -1,41 +1,82 @@
-import { Database } from 'lucide-react';
+import type { MouseEvent } from 'react';
+import { ChevronRight, Database } from 'lucide-react';
 import type { MetaResponse } from '../types/api';
 import { formatCount, formatDateRange } from '../lib/format';
-import { coverageDetail } from '../lib/sources';
+import { coverageDetail, summarizeSourcesCoverage } from '../lib/sources';
 
 interface CoverageStripProps {
   meta: MetaResponse | null;
   loading: boolean;
   error: string | null;
+  onOpenMethodology?: () => void;
 }
 
 /**
- * A permanent, honest one-liner about what is loaded. It never claims complete
- * coverage, and it always repeats the missing tow-archive caveat.
+ * Whole-database source coverage summary, explicitly distinguished from the active
+ * filter selection. Derives source-specific loaded-through dates, completion status,
+ * unmapped counts and observation-expiry facts from `/api/meta`.
  */
-export default function CoverageStrip({ meta, loading, error }: CoverageStripProps) {
-  let state: string;
+export default function CoverageStrip({
+  meta,
+  loading,
+  error,
+  onOpenMethodology,
+}: CoverageStripProps) {
+  const sourceItems = meta ? summarizeSourcesCoverage(meta.sources) : [];
+  const detailText = meta && meta.total > 0 ? coverageDetail(meta.sources) : null;
+
+  let summaryText: string;
   if (error) {
-    state = 'Coverage metadata is unavailable right now.';
+    summaryText = 'Coverage metadata is unavailable right now.';
   } else if (loading && !meta) {
-    state = 'Checking what is loaded…';
+    summaryText = 'Checking what is loaded…';
   } else if (!meta || meta.total === 0) {
-    state = 'No records have been imported into this database yet.';
+    summaryText = 'No records have been imported into this database yet.';
   } else {
-    const detail = coverageDetail(meta.sources);
-    state = `${formatCount(meta.total)} records loaded, dated ${formatDateRange(
+    summaryText = `${formatCount(meta.total)} loaded (${formatDateRange(
       meta.dateRange.from,
       meta.dateRange.to,
-    )}. ${detail}`;
+    )}).`;
   }
 
+  const handleLinkClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!onOpenMethodology) return;
+    event.preventDefault();
+    onOpenMethodology();
+  };
+
   return (
-    <div className="coverage-strip">
-      <Database size={15} aria-hidden="true" />
-      <p>
-        {state} No complete historical tow archive exists in this database.{' '}
-        <a href="#methodology-title">Coverage details</a>
-      </p>
-    </div>
+    <section className="coverage-strip" aria-label="Whole-database source coverage">
+      <div className="coverage-strip__main">
+        <Database size={13} aria-hidden="true" className="coverage-strip__icon" />
+        <p className="coverage-strip__text">
+          <strong className="coverage-strip__label">Whole-database coverage:</strong> {summaryText}{' '}
+          This database does not contain a complete historical tow archive.{' '}
+          <a href="#methodology-title" onClick={handleLinkClick}>
+            Coverage details
+          </a>
+        </p>
+      </div>
+
+      {sourceItems.length > 0 ? (
+        <details className="coverage-strip__details">
+          <summary className="coverage-strip__summary">
+            <ChevronRight size={12} aria-hidden="true" className="coverage-strip__chevron" />
+            <span>Per-source coverage, unmapped &amp; expiry ({sourceItems.length})</span>
+          </summary>
+          <div className="coverage-strip__body">
+            {detailText ? <p className="coverage-strip__narrative">{detailText}</p> : null}
+            <ul className="coverage-strip__list">
+              {sourceItems.map((item) => (
+                <li key={item.id} className="coverage-strip__item">
+                  <strong>{item.name}</strong> — {item.loadedThrough} · {item.completion} ·{' '}
+                  {item.unmapped} · {item.observationExpiry}.
+                </li>
+              ))}
+            </ul>
+          </div>
+        </details>
+      ) : null}
+    </section>
   );
 }

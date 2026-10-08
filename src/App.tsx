@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import AppHeader from './components/AppHeader';
 import CoverageStrip from './components/CoverageStrip';
 import FilterPanel from './components/FilterPanel';
@@ -10,12 +10,25 @@ import RecordsTable from './components/RecordsTable';
 import WarningList from './components/WarningList';
 import { useApiResource } from './hooks/useApiResource';
 import { useTheme } from './hooks/useTheme';
-import { DEFAULT_FILTERS, countActiveFilters, filterKey, isEmptyTypeSelection, validateFilters } from './lib/filters';
+import {
+  DEFAULT_FILTERS,
+  countActiveFilters,
+  filterKey,
+  isEmptyTypeSelection,
+  validateFilters,
+} from './lib/filters';
 import type { Filters } from './lib/filters';
 import { mergeWarnings } from './lib/format';
 import { mergeTypeCatalog } from './lib/typeCatalog';
 import { sourceNameMap, sumUndated } from './lib/sources';
-import type { AtlasEvent, EventsResponse, MapMode, MapResponse, MetaResponse, SummaryResponse } from './types/api';
+import type {
+  AtlasEvent,
+  EventsResponse,
+  MapMode,
+  MapResponse,
+  MetaResponse,
+  SummaryResponse,
+} from './types/api';
 import type { FocusRequest } from './types/ui';
 
 export default function App() {
@@ -28,6 +41,8 @@ export default function App() {
   const [offset, setOffset] = useState(0);
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [methodologyOpen, setMethodologyOpen] = useState(false);
+  const filterTriggerRef = useRef<HTMLButtonElement>(null);
 
   // "Today" is fixed for the session so date presets stay stable between renders.
   const today = useMemo(() => new Date(), []);
@@ -38,7 +53,7 @@ export default function App() {
 
   const updateFilters = useCallback((next: Filters) => {
     setFilters(next);
-    setOffset(0); // a new slice always starts on the first page
+    setOffset(0);
   }, []);
 
   const meta = useApiResource<MetaResponse>('/api/meta');
@@ -69,15 +84,6 @@ export default function App() {
   const undatedTotal = useMemo(() => sumUndated(meta.data?.sources ?? []), [meta.data]);
   const sourceNames = useMemo(() => sourceNameMap(meta.data?.sources ?? []), [meta.data]);
 
-  useEffect(() => {
-    if (!filtersOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setFiltersOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filtersOpen]);
-
   const focusRecord = useCallback((event: AtlasEvent) => {
     if (event.latitude === null || event.longitude === null) return;
     setFocus({
@@ -101,20 +107,10 @@ export default function App() {
         filtersOpen={filtersOpen}
         onToggleFilters={() => setFiltersOpen((open) => !open)}
         activeFilterCount={countActiveFilters(filters)}
+        filterTriggerRef={filterTriggerRef}
       />
 
-      <CoverageStrip meta={meta.data} loading={meta.loading} error={meta.error} />
-
       <div className="layout">
-        {filtersOpen ? (
-          <button
-            type="button"
-            className="scrim"
-            aria-label="Close filters"
-            onClick={() => setFiltersOpen(false)}
-          />
-        ) : null}
-
         <FilterPanel
           filters={filters}
           onChange={updateFilters}
@@ -125,6 +121,7 @@ export default function App() {
           onClose={() => setFiltersOpen(false)}
           undatedTotal={undatedTotal}
           rangeError={rangeError}
+          triggerRef={filterTriggerRef}
         />
 
         <main className="content" id="main-content">
@@ -136,16 +133,25 @@ export default function App() {
             </div>
           ) : null}
 
-          <HeadlineStats
-            summary={summary.data}
-            loading={summary.loading}
-            stale={summary.stale}
-            error={summary.error}
-            onRetry={summary.reload}
-            emptySelection={emptySelection}
-          />
+          <div className="overview-stack">
+            <HeadlineStats
+              summary={summary.data}
+              loading={summary.loading}
+              stale={summary.stale}
+              error={summary.error}
+              onRetry={summary.reload}
+              emptySelection={emptySelection}
+            />
 
-          <WarningList warnings={warnings} />
+            <CoverageStrip
+              meta={meta.data}
+              loading={meta.loading}
+              error={meta.error}
+              onOpenMethodology={() => setMethodologyOpen(true)}
+            />
+
+            <WarningList warnings={warnings} compact />
+          </div>
 
           <MapPanel
             data={map.data}
@@ -195,6 +201,8 @@ export default function App() {
             loading={meta.loading}
             error={meta.error}
             onRetry={meta.reload}
+            open={methodologyOpen}
+            onOpenChange={setMethodologyOpen}
           />
         </main>
       </div>

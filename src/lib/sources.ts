@@ -1,5 +1,6 @@
 import type { MetaSource, SourceStatus } from '../types/api';
-import { backfillDetail } from './backfill';
+import { backfillDetail, backfillRunNote, runScopeLabel } from './backfill';
+import { formatCount, formatDateRange, formatEventDate, formatUtcTimestamp } from './format';
 
 export interface StatusPresentation {
   label: string;
@@ -134,4 +135,103 @@ export function sourceName(id: string, names: Record<string, string>): string {
 
 export function sumStale(sources: MetaSource[]): number {
   return sources.reduce((total, source) => total + (source.staleCount || 0), 0);
+}
+
+export interface SourceCoverageItem {
+  id: string;
+  name: string;
+  status: SourceStatus;
+  statusLabel: string;
+  statusTone: StatusPresentation['tone'];
+  /** Compact inline summary for the visible whole-database strip. */
+  shortTag: string;
+  /** Source-specific loaded date span and undated count from metadata. */
+  loadedThrough: string;
+  /** Coverage run status, last completed run timestamp/scope, and backfill state. */
+  completion: string;
+  /** Whole-database mapped/unmapped and stored counts for this source. */
+  unmapped: string;
+  /** Observation expiry (TTL + stale count) or no-TTL caveat. */
+  observationExpiry: string;
+}
+
+/**
+ * Derive source-specific whole-database coverage facts from a `/api/meta` source entry.
+ *
+ * Counts and dates here describe the entire stored source in the database, never the
+ * active filter selection. Crime rows have no operational freshness TTL, so `staleCount`
+ * being zero says nothing about whether recent weeks are loaded; Find My Car observations
+ * record collector sightings and never establish whether a vehicle is currently missing or
+ * held.
+ */
+export function describeSourceCoverage(source: MetaSource): SourceCoverageItem {
+  const pres = statusPresentation(source.status);
+  const { from, to } = source.loadedDateRange ?? { from: null, to: null };
+  const undatedCount = source.undated || 0;
+  const undatedClause =
+    undatedCount > 0 ? `, ${formatCount(undatedCount)} without an event date` : '';
+
+  let loadedThrough: string;
+  let shortDate: string;
+  if (to) {
+    loadedThrough = `Loaded through ${formatEventDate(to)} (${formatDateRange(from, to)}${undatedClause})`;
+    shortDate = `through ${formatEventDate(to)}`;
+  } else if (from) {
+    loadedThrough = `Loaded ${formatDateRange(from, null)}${undatedClause}`;
+    shortDate = formatDateRange(from, null);
+  } else {
+    loadedThrough = `No dated records loaded${undatedClause}`;
+    shortDate = 'no dated records';
+  }
+
+  const completedScope = runScopeLabel(source.lastCompletedRun);
+  const completedClause = source.lastCompletedAt
+    ? `last completed run ${formatUtcTimestamp(source.lastCompletedAt)}${
+        completedScope ? ` (${completedScope})` : ''
+      }`
+    : 'no completed run recorded';
+  const backfillNote = backfillRunNote(source);
+  const completion = `${pres.label} · ${completedClause}${backfillNote ? ` · ${backfillNote}` : ''}`;
+
+  const rawDiff =
+    source.count !== source.analyticsCount
+      ? `, ${formatCount(source.count)} stored raw`
+      : '';
+  const unmapped = `${formatCount(source.unmapped)} unmapped of ${formatCount(
+    source.analyticsCount,
+  )} in analytics (${formatCount(source.mapped)} mapped${rawDiff})`;
+
+  const ttlSeconds = source.freshnessTtlSeconds;
+  const staleCount = source.staleCount || 0;
+  const observationExpiry =
+    ttlSeconds !== null && ttlSeconds !== undefined && ttlSeconds > 0
+      ? `${formatCount(staleCount)} expired observations (TTL ${Math.round(
+          ttlSeconds / 3600,
+        )} h); a Find My Car observation records when the collector saw the row and never establishes current missing or held status`
+      : `No freshness TTL (${formatCount(
+          staleCount,
+        )} stale; a crime stale count of zero does not mean current coverage)`;
+
+  const shortTag = `${source.name}: ${pres.label.toLowerCase()}, ${shortDate}, ${formatCount(
+    source.unmapped,
+  )} unmapped`;
+
+  return {
+    id: source.id,
+    name: source.name,
+    status: source.status,
+    statusLabel: pres.label,
+    statusTone: pres.tone,
+    shortTag,
+    loadedThrough,
+    completion,
+    unmapped,
+    observationExpiry,
+  };
+}
+
+export function summarizeSourcesCoverage(
+  sources: readonly MetaSource[],
+): SourceCoverageItem[] {
+  return sources.map(describeSourceCoverage);
 }

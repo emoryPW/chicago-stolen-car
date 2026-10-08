@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   FRONTIER_LABEL_WIDTH,
+  clampMonthIndex,
   columnLayout,
   evenIndexes,
   frontierLabelSide,
   monthTickPlan,
   niceTicks,
   roundedTopBarPath,
+  stepMonthIndex,
 } from './chart';
 
 /** Synthetic month keys: `monthsFrom('2001-01', 300)` is the full 25-year span. */
@@ -160,5 +162,26 @@ describe('monthTickPlan', () => {
       { index: 0, label: 'Jan 2026', anchor: 'start' },
     ]);
     expect(monthTickPlan(monthsFrom('2020-01', 24), Number.NaN).length).toBeGreaterThan(0);
+  });
+});
+
+describe('keyboard month navigation', () => {
+  it('clamps active index when series shrinks or empties', () => {
+    expect(clampMonthIndex(null, 12)).toBeNull();
+    expect(clampMonthIndex(5, 0)).toBeNull();
+    expect(clampMonthIndex(15, 12)).toBe(11);
+    expect(clampMonthIndex(-3, 12)).toBe(0);
+    expect(clampMonthIndex(4, 12)).toBe(4);
+  });
+
+  it('moves with ArrowLeft, ArrowRight, Home and End and ignores other keys', () => {
+    expect(stepMonthIndex(3, 'ArrowLeft', 10)).toBe(2);
+    expect(stepMonthIndex(0, 'ArrowLeft', 10)).toBe(0);
+    expect(stepMonthIndex(3, 'ArrowRight', 10)).toBe(4);
+    expect(stepMonthIndex(9, 'ArrowRight', 10)).toBe(9);
+    expect(stepMonthIndex(3, 'Home', 10)).toBe(0);
+    expect(stepMonthIndex(3, 'End', 10)).toBe(9);
+    expect(stepMonthIndex(3, 'Tab', 10)).toBeNull();
+    expect(stepMonthIndex(0, 'ArrowRight', 0)).toBeNull();
   });
 });

@@ -1,28 +1,30 @@
 /* ============================================================================
    Chicago Vehicle Atlas — design tokens
-   Surfaces, ink, chrome and series colours are the dataviz reference instance
-   (skill references/palette.md), unmodified. Categorical slots 1–3 only; every
-   other record type takes the neutral step and always carries its code as text.
+   Core tokens per docs/DESIGN.md:
+     paper #FCFCFB, navy ink #122B42, lake blue #2A78D6, civic identity red #B63245,
+     night page #101B29, dark plot #1A1A19.
+   Retained validated categorical palette (slots 1–3) and single-hue blue ramp.
    ========================================================================== */
 
 :root,
 :root[data-theme='light'] {
   color-scheme: light;
 
-  --page: #f9f9f7;
+  --page: #f4f5f7;
   --surface: #fcfcfb;
-  --surface-sunken: #f2f1ed;
-  --ink: #0b0b0b;
-  --ink-2: #52514e;
-  --muted: #898781;
+  --surface-sunken: #eef0f3;
+  --ink: #122b42;
+  --ink-2: #3b4f63;
+  --muted: #697887;
   --grid: #e1e0d9;
   --axis: #c3c2b7;
-  --border: rgba(11, 11, 11, 0.1);
-  --border-strong: rgba(11, 11, 11, 0.18);
+  --border: rgba(18, 43, 66, 0.13);
+  --border-strong: rgba(18, 43, 66, 0.24);
 
   --accent: #2a78d6;
   --accent-ink: #1c5cab;
   --accent-wash: rgba(42, 120, 214, 0.1);
+  --identity-red: #b63245;
 
   --series-tow: #2a78d6;
   --series-stlveh: #eb6834;
@@ -30,37 +32,73 @@
   --series-other: #898781;
   --series-total: #898781;
 
-  --chart-uncollected-wash: rgba(11, 11, 11, 0.035);
-  --chart-uncollected-line: rgba(11, 11, 11, 0.13);
+  --chart-uncollected-wash: rgba(18, 43, 66, 0.04);
+  --chart-uncollected-line: rgba(18, 43, 66, 0.15);
 
   --status-good: #0ca30c;
   --status-warning: #fab219;
   --status-serious: #ec835a;
   --status-critical: #d03b3b;
 
-  --shadow-card: 0 1px 2px rgba(11, 11, 11, 0.04), 0 8px 24px rgba(11, 11, 11, 0.05);
-  --shadow-float: 0 12px 40px rgba(11, 11, 11, 0.18);
-  --radius: 14px;
-  --radius-sm: 9px;
+  --shadow-card: 0 1px 2px rgba(18, 43, 66, 0.04);
+  --shadow-float: 0 12px 32px rgba(18, 43, 66, 0.22);
+  --radius: 6px;
+  --radius-sm: 4px;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+
+    --page: #101b29;
+    --surface: #1a1a19;
+    --surface-sunken: #141e2b;
+    --ink: #f4f6f8;
+    --ink-2: #c3c8cf;
+    --muted: #8c95a0;
+    --grid: #2c2c2a;
+    --axis: #383835;
+    --border: rgba(255, 255, 255, 0.12);
+    --border-strong: rgba(255, 255, 255, 0.22);
+
+    --accent: #3987e5;
+    --accent-ink: #86b6ef;
+    --accent-wash: rgba(57, 135, 229, 0.16);
+    --identity-red: #d1495b;
+
+    --series-tow: #3987e5;
+    --series-stlveh: #d95926;
+    --series-pvttow: #199e70;
+    --series-other: #898781;
+    --series-total: #898781;
+
+    --chart-uncollected-wash: rgba(255, 255, 255, 0.05);
+    --chart-uncollected-line: rgba(255, 255, 255, 0.16);
+
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.65);
+  }
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --page: #0d0d0d;
+  --page: #101b29;
   --surface: #1a1a19;
-  --surface-sunken: #131312;
-  --ink: #ffffff;
-  --ink-2: #c3c2b7;
-  --muted: #898781;
+  --surface-sunken: #141e2b;
+  --ink: #f4f6f8;
+  --ink-2: #c3c8cf;
+  --muted: #8c95a0;
   --grid: #2c2c2a;
   --axis: #383835;
-  --border: rgba(255, 255, 255, 0.1);
-  --border-strong: rgba(255, 255, 255, 0.2);
+  --border: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.22);
 
   --accent: #3987e5;
   --accent-ink: #86b6ef;
   --accent-wash: rgba(57, 135, 229, 0.16);
+  --identity-red: #d1495b;
 
   --series-tow: #3987e5;
   --series-stlveh: #d95926;
@@ -71,8 +109,8 @@
   --chart-uncollected-wash: rgba(255, 255, 255, 0.05);
   --chart-uncollected-line: rgba(255, 255, 255, 0.16);
 
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 10px 30px rgba(0, 0, 0, 0.35);
-  --shadow-float: 0 16px 48px rgba(0, 0, 0, 0.6);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.65);
 }
 
 /* ============================================================================
@@ -95,8 +133,8 @@ body {
   background: var(--page);
   color: var(--ink);
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
-  font-size: 15px;
-  line-height: 1.55;
+  font-size: 14px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -106,8 +144,8 @@ h2,
 h3,
 h4 {
   margin: 0;
-  letter-spacing: -0.014em;
-  line-height: 1.25;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
 }
 
 p {
@@ -116,7 +154,7 @@ p {
 
 a {
   color: var(--accent-ink);
-  text-decoration-color: color-mix(in srgb, var(--accent-ink) 40%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--accent-ink) 45%, transparent);
   text-underline-offset: 2px;
 }
 
@@ -127,7 +165,7 @@ a:hover {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: 3px;
 }
 
 .visually-hidden {
@@ -148,7 +186,7 @@ a:hover {
   left: 12px;
   top: -60px;
   z-index: 1200;
-  padding: 10px 14px;
+  padding: 8px 12px;
   border-radius: var(--radius-sm);
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -157,7 +195,7 @@ a:hover {
 }
 
 .skip-link:focus {
-  top: 12px;
+  top: 8px;
 }
 
 .muted {
@@ -184,7 +222,7 @@ a:hover {
 }
 
 /* ============================================================================
-   Shell
+   Shell & Masthead
    ========================================================================== */
 
 .app {
@@ -200,46 +238,71 @@ a:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px clamp(14px, 3vw, 28px);
-  background: color-mix(in srgb, var(--page) 88%, transparent);
-  backdrop-filter: blur(10px);
+  gap: 12px;
+  padding: 8px clamp(12px, 2.5vw, 24px);
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.masthead::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 72px;
+  height: 2px;
+  background: var(--identity-red);
+  pointer-events: none;
 }
 
 .masthead__brand {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
-.wordmark__glyph {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: #fff;
+.wordmark__grid-mark {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  width: 18px;
+  height: 18px;
   flex: none;
+}
+
+.wordmark__grid-line {
+  display: block;
+  height: 3px;
+  border-radius: 1px;
+}
+
+.wordmark__grid-line--blue {
+  width: 18px;
+  background: var(--accent);
+}
+
+.wordmark__grid-line--red {
+  width: 12px;
+  background: var(--identity-red);
 }
 
 .wordmark {
   display: flex;
-  flex-direction: column;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
 .wordmark__name {
-  font-size: 17px;
-  letter-spacing: -0.028em;
-  font-weight: 450;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
   white-space: nowrap;
-}
-
-.wordmark__name strong {
-  font-weight: 680;
 }
 
 .wordmark__tag {
@@ -253,48 +316,38 @@ a:hover {
 .masthead__actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: none;
-}
-
-.coverage-strip {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 9px clamp(14px, 3vw, 28px);
-  background: var(--surface-sunken);
-  border-bottom: 1px solid var(--border);
-  color: var(--ink-2);
-  font-size: 12.5px;
-}
-
-.coverage-strip svg {
-  flex: none;
-  margin-top: 2px;
 }
 
 .layout {
   flex: 1;
   display: grid;
-  grid-template-columns: 322px minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 16px;
   align-items: start;
-  padding: 18px clamp(14px, 3vw, 28px) 32px;
+  padding: 12px clamp(12px, 2.5vw, 24px) 24px;
 }
 
 .content {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 12px;
   min-width: 0;
 }
 
+.overview-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .site-footer {
-  padding: 22px clamp(14px, 3vw, 28px) 34px;
+  padding: 16px clamp(12px, 2.5vw, 24px) 24px;
   border-top: 1px solid var(--border);
   color: var(--ink-2);
-  font-size: 12.5px;
-  max-width: 80ch;
+  font-size: 12px;
+  max-width: 88ch;
 }
 
 /* ============================================================================
@@ -306,44 +359,44 @@ a:hover {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-card);
-  padding: 18px;
+  padding: 12px 14px;
 }
 
 .panel__head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 12px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 8px;
 }
 
 .panel__title {
-  font-size: 17px;
-  font-weight: 650;
+  font-size: 15px;
+  font-weight: 680;
 }
 
 .panel__sub {
-  margin-top: 4px;
+  margin-top: 2px;
   color: var(--ink-2);
-  font-size: 13px;
-  max-width: 72ch;
+  font-size: 12px;
+  max-width: 76ch;
 }
 
 .subhead {
-  font-size: 13px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
-  font-weight: 650;
-  margin: 22px 0 10px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+  font-weight: 680;
+  margin: 16px 0 8px;
 }
 
 .footnote {
-  margin-top: 10px;
+  margin-top: 8px;
   color: var(--ink-2);
-  font-size: 12.5px;
-  max-width: 88ch;
+  font-size: 12px;
+  line-height: 1.4;
+  max-width: 90ch;
 }
 
 .is-stale {
@@ -358,14 +411,14 @@ a:hover {
 .button {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 12px;
+  gap: 5px;
+  padding: 5px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--ink);
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
 }
@@ -380,7 +433,7 @@ a:hover {
 }
 
 .button--quiet {
-  border-color: transparent;
+  border-color: var(--border);
   background: var(--surface-sunken);
 }
 
@@ -389,18 +442,19 @@ a:hover {
 }
 
 .button--icon {
-  padding: 7px;
+  padding: 5px;
 }
 
 .pill {
   display: inline-grid;
   place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9px;
-  font-size: 11px;
-  font-weight: 650;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
 }
 
 .pill--count {
@@ -410,8 +464,8 @@ a:hover {
 
 .segmented {
   display: inline-flex;
-  padding: 3px;
-  gap: 3px;
+  padding: 2px;
+  gap: 2px;
   border-radius: var(--radius-sm);
   background: var(--surface-sunken);
   border: 1px solid var(--border);
@@ -427,14 +481,14 @@ a:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 6px 11px;
+  gap: 5px;
+  padding: 4px 9px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 3px;
   background: transparent;
   color: var(--ink-2);
   font: inherit;
-  font-size: 13px;
+  font-size: 12px;
   cursor: pointer;
 }
 
@@ -445,26 +499,26 @@ a:hover {
 .segmented__option[aria-pressed='true'] {
   background: var(--surface);
   color: var(--ink);
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(11, 11, 11, 0.12);
+  font-weight: 620;
+  box-shadow: 0 1px 2px rgba(18, 43, 66, 0.12);
 }
 
 :root[data-theme='dark'] .segmented__option[aria-pressed='true'] {
-  background: #2a2a28;
+  background: #273240;
 }
 
 .segmented--icons .segmented__option {
-  padding: 6px 8px;
+  padding: 4px 6px;
 }
 
 .chip {
-  padding: 6px 11px;
-  border-radius: 999px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--ink-2);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   cursor: pointer;
 }
 
@@ -483,18 +537,18 @@ a:hover {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
 }
 
 .field--inline {
   flex-direction: row;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
 }
 
 .field__label {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ink-2);
 }
 
@@ -503,13 +557,13 @@ input[type='search'],
 input[type='text'],
 select {
   width: 100%;
-  padding: 7px 10px;
+  padding: 5px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--ink);
   font: inherit;
-  font-size: 13.5px;
+  font-size: 12.5px;
 }
 
 .field--inline select {
@@ -517,21 +571,22 @@ select {
 }
 
 input[type='checkbox'] {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   accent-color: var(--accent);
   flex: none;
 }
 
 .field-note {
-  margin-top: 8px;
-  font-size: 12px;
+  margin-top: 6px;
+  font-size: 11.5px;
   color: var(--ink-2);
+  line-height: 1.4;
 }
 
 .field-error {
-  margin-top: 8px;
-  font-size: 12.5px;
+  margin-top: 6px;
+  font-size: 12px;
   color: var(--status-critical);
   font-weight: 600;
 }
@@ -544,39 +599,67 @@ input[type='checkbox'] {
 
 .search-row__icon {
   position: absolute;
-  left: 9px;
+  left: 8px;
   color: var(--muted);
   pointer-events: none;
 }
 
 .search-row input {
-  padding-left: 30px;
+  padding-left: 26px;
 }
 
 /* ============================================================================
-   Sidebar
+   Sidebar & Mobile Modal Dialog
    ========================================================================== */
 
 .sidebar {
   position: sticky;
-  top: 86px;
-  max-height: calc(100vh - 104px);
+  top: 56px;
+  max-height: calc(100vh - 72px);
   overflow-y: auto;
-  padding: 16px;
+  padding: 12px;
+}
+
+.filter-form {
+  margin: 0;
+}
+
+.filter-dialog {
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  width: min(360px, 92vw);
+  max-width: 92vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-float);
+}
+
+.filter-dialog::backdrop {
+  background: rgba(16, 27, 41, 0.52);
+}
+
+.filter-dialog__sheet {
+  height: 100%;
+  overflow-y: auto;
+  padding: 14px 14px 32px;
 }
 
 .sidebar__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding-bottom: 12px;
+  gap: 8px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--border);
 }
 
 .sidebar__title {
-  font-size: 15px;
-  font-weight: 650;
+  font-size: 14px;
+  font-weight: 680;
 }
 
 .sidebar__head-actions {
@@ -586,32 +669,30 @@ input[type='checkbox'] {
 }
 
 .field-group {
-  padding: 16px 0;
+  padding: 12px 0;
   border-bottom: 1px solid var(--border);
 }
 
 .field-group:last-child {
   border-bottom: 0;
-  padding-bottom: 4px;
+  padding-bottom: 2px;
 }
 
 .field-group__title {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
-  font-weight: 650;
-  margin-bottom: 10px;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-weight: 680;
+  margin-bottom: 8px;
 }
 
 .preset-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 12px;
+  gap: 5px;
+  margin-bottom: 8px;
 }
 
 .type-list {
@@ -627,8 +708,8 @@ input[type='checkbox'] {
   display: grid;
   grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 9px;
-  padding: 7px 8px;
+  gap: 8px;
+  padding: 5px 6px;
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
@@ -649,41 +730,40 @@ input[type='checkbox'] {
 }
 
 .type-option__label {
-  font-size: 13.5px;
+  font-size: 12.5px;
 }
 
 .type-option__code {
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   color: var(--muted);
-  letter-spacing: 0.04em;
 }
 
 .type-option__count {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
 
 .swatch {
-  width: 12px;
-  height: 12px;
-  border-radius: 3px;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
   flex: none;
 }
 
 .swatch--dot {
   border-radius: 50%;
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
 }
 
 .swatch--block {
-  width: 22px;
-  height: 12px;
+  width: 18px;
+  height: 10px;
   border-radius: 2px;
 }
 
-/* A map position holding several record types: hollow, so it never reads as a type colour. */
 .swatch--ring {
   background: var(--surface);
   box-shadow: inset 0 0 0 2px var(--ink-2);
@@ -692,74 +772,182 @@ input[type='checkbox'] {
 .date-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.scrim {
-  display: none;
+  gap: 6px;
 }
 
 /* ============================================================================
-   Headline
+   Compact Headline & Whole-Database Coverage Strip
    ========================================================================== */
 
-.headline__hero {
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--border);
+.headline {
+  padding: 8px 12px;
+}
+
+.headline__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+}
+
+.headline__primary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .headline__label {
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
+  font-size: 11.5px;
   font-weight: 650;
+  color: var(--ink-2);
 }
 
 .hero-figure {
-  font-size: clamp(42px, 7vw, 56px);
-  line-height: 1.05;
-  font-weight: 660;
-  letter-spacing: -0.035em;
-  margin: 2px 0 4px;
+  font-size: 20px;
+  line-height: 1.1;
+  font-weight: 720;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.headline__meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.headline__view {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.headline__sep {
+  color: var(--muted);
 }
 
 .headline__sub {
   color: var(--ink-2);
-  font-size: 13px;
 }
 
 .stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 14px;
-  margin: 14px 0 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+}
+
+.stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
 }
 
 .stat dt {
-  font-size: 12px;
-  color: var(--ink-2);
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .stat dd {
-  margin: 1px 0 0;
-  font-size: 22px;
-  font-weight: 640;
-  letter-spacing: -0.02em;
-}
-
-.stat__note {
-  font-size: 11.5px;
-  color: var(--muted);
-  margin-top: 2px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
 }
 
 .headline__caveat {
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 4px;
+  padding-top: 4px;
   border-top: 1px solid var(--border);
-  font-size: 12.5px;
+  font-size: 11px;
+  line-height: 1.35;
   color: var(--ink-2);
+}
+
+.coverage-strip {
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.coverage-strip__main {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.coverage-strip__icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--ink);
+}
+
+.coverage-strip__label {
+  color: var(--ink);
+  font-weight: 680;
+}
+
+.coverage-strip__details {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.coverage-strip__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 620;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+
+.coverage-strip__summary::-webkit-details-marker {
+  display: none;
+}
+
+.coverage-strip__chevron {
+  flex: none;
+  transition: transform 120ms ease;
+}
+
+.coverage-strip__details[open] .coverage-strip__chevron {
+  transform: rotate(90deg);
+}
+
+.coverage-strip__body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.coverage-strip__narrative {
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.coverage-strip__list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
 }
 
 /* ============================================================================
@@ -768,20 +956,25 @@ input[type='checkbox'] {
 
 .warnings {
   border: 1px solid color-mix(in srgb, var(--status-warning) 45%, var(--border));
-  background: color-mix(in srgb, var(--status-warning) 9%, var(--surface));
+  background: color-mix(in srgb, var(--status-warning) 8%, var(--surface));
   border-radius: var(--radius);
-  padding: 12px 14px;
+  padding: 6px 10px;
 }
 
-/* Native disclosure: collapsed by default, count always visible. */
 .warnings__head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
+  gap: 6px;
+  font-size: 11.5px;
   font-weight: 650;
   cursor: pointer;
   list-style: none;
+}
+
+.warnings__icon,
+.warnings__count {
+  flex: none;
+  white-space: nowrap;
 }
 
 .warnings__head::-webkit-details-marker {
@@ -807,20 +1000,20 @@ input[type='checkbox'] {
 }
 
 .warnings__list {
-  margin: 7px 0 0;
-  padding-left: 22px;
+  margin: 6px 0 0;
+  padding-left: 20px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  font-size: 12.5px;
+  gap: 4px;
+  font-size: 11.5px;
   color: var(--ink-2);
 }
 
 .state {
   display: flex;
-  gap: 11px;
+  gap: 10px;
   align-items: flex-start;
-  padding: 18px;
+  padding: 12px;
   border-radius: var(--radius-sm);
   background: var(--surface-sunken);
   color: var(--ink-2);
@@ -834,34 +1027,40 @@ input[type='checkbox'] {
 .state__title {
   font-weight: 620;
   color: var(--ink);
-  font-size: 13.5px;
+  font-size: 13px;
 }
 
 .state__detail {
-  font-size: 12.5px;
-  margin-top: 3px;
+  font-size: 12px;
+  margin-top: 2px;
   max-width: 70ch;
 }
 
 .state__action {
-  margin-top: 10px;
+  margin-top: 8px;
 }
 
 /* ============================================================================
    Map
    ========================================================================== */
 
+.map-panel {
+  padding: 10px 12px;
+}
+
+.map-panel .panel__head {
+  margin-bottom: 6px;
+}
+
 .map-panel__controls {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .map-shell {
   position: relative;
-  /* Contain Leaflet's 400–1000 pane z-indexes so the state overlay can sit above
-     them without ever covering the mobile filter sheet. */
   isolation: isolate;
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -869,7 +1068,7 @@ input[type='checkbox'] {
 }
 
 .map-canvas {
-  height: clamp(380px, 58vh, 680px);
+  height: clamp(420px, 62vh, 700px);
   width: 100%;
   background: var(--surface-sunken);
 }
@@ -879,7 +1078,7 @@ input[type='checkbox'] {
   inset: 0;
   display: grid;
   place-items: center;
-  padding: 18px;
+  padding: 16px;
   background: color-mix(in srgb, var(--surface) 82%, transparent);
   z-index: 1200;
 }
@@ -891,20 +1090,20 @@ input[type='checkbox'] {
 }
 
 .map-footnotes {
-  margin-top: 12px;
+  margin-top: 8px;
 }
 
 .legend {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 16px;
-  font-size: 12px;
+  gap: 6px 14px;
+  font-size: 11.5px;
   color: var(--ink-2);
 }
 
 .legend--ramp {
-  gap: 8px 10px;
+  gap: 6px 10px;
 }
 
 .legend__caption {
@@ -915,14 +1114,13 @@ input[type='checkbox'] {
 .legend__item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .legend__label {
   font-variant-numeric: tabular-nums;
 }
 
-/* Leaflet chrome tuned to the Atlas surfaces. */
 .leaflet-container {
   font: inherit;
   background: var(--surface-sunken);
@@ -931,7 +1129,7 @@ input[type='checkbox'] {
 .leaflet-control-attribution {
   background: color-mix(in srgb, var(--surface) 88%, transparent) !important;
   color: var(--ink-2) !important;
-  font-size: 11px !important;
+  font-size: 10.5px !important;
 }
 
 .leaflet-control-attribution a {
@@ -954,16 +1152,16 @@ input[type='checkbox'] {
 
 .map-popup__title {
   font-weight: 650;
-  font-size: 13px;
-  margin-bottom: 5px;
+  font-size: 12.5px;
+  margin-bottom: 4px;
 }
 
 .map-popup__rows {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 2px 10px;
+  gap: 2px 8px;
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
 .map-popup__rows dt {
@@ -994,9 +1192,6 @@ input[type='checkbox'] {
    Chart
    ========================================================================== */
 
-/* The SVG is drawn at the measured width of this box. `max-width` is the belt to the
-   measurement's braces: a stale width can only scale the drawing down, never widen the
-   document (the 390px viewport once overflowed to 747px). */
 .chart-wrap {
   width: 100%;
   min-width: 0;
@@ -1006,6 +1201,12 @@ input[type='checkbox'] {
   display: block;
   max-width: 100%;
   height: auto;
+  border-radius: var(--radius-sm);
+}
+
+.chart-svg:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .chart-placeholder {
@@ -1028,19 +1229,19 @@ input[type='checkbox'] {
   font-variant-numeric: tabular-nums;
 }
 
-/* A column totals every selected record type, so it is not a TOW mark and must not wear
-   the TOW hue — a blue bar beside a blue TOW swatch in the filter panel reads as "this
-   chart plots TOW". `--series-total` is the palette's mode-invariant neutral step: it
-   fails the categorical chroma floor on purpose (a summed series must read as no
-   category at all) and passes the lightness band and the 3:1 mark contrast against both
-   surfaces. Identity of the individual types stays where it belongs — the legend
-   swatches, which still use --series-tow and friends. */
 .chart-bar {
   fill: var(--series-total);
 }
 
 .chart-hit {
   fill: transparent;
+}
+
+.chart-cursor {
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  pointer-events: none;
 }
 
 .chart-column {
@@ -1052,14 +1253,10 @@ input[type='checkbox'] {
   fill: var(--accent-ink);
 }
 
-.chart-column:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
 .chart-readout {
-  min-height: 22px;
-  font-size: 13px;
+  min-height: 20px;
+  margin-top: 4px;
+  font-size: 12.5px;
   color: var(--ink);
 }
 
@@ -1070,15 +1267,9 @@ input[type='checkbox'] {
 
 .chart-readout__idle {
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
-/* "Not yet collected": the months the oldest-first backfill has not reached. A 45°
-   hand-drawn-style hatch over a faint wash — 45°/135° only, never horizontal or
-   vertical, which would read as gridlines or as bars. It sits behind the columns and
-   changes no value; the counts in those months are real, they are simply still rising.
-   The pattern is the texture channel, so the band survives grayscale print and
-   forced-colors, where a wash alone would vanish. */
 .chart-uncollected__wash {
   fill: var(--chart-uncollected-wash);
 }
@@ -1104,21 +1295,19 @@ input[type='checkbox'] {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  margin: 2px 0 0;
-  font-size: 12.5px;
-  line-height: 1.45;
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--ink-2);
 }
 
-/* The same wash + 45° hatch as the band, so the sentence and the shading are visibly
-   the same thing without relying on the reader to infer it. */
 .chart-note__swatch {
   flex: none;
-  width: 15px;
-  height: 15px;
-  margin-top: 1px;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
   border: 1px solid var(--border-strong);
-  border-radius: 3px;
+  border-radius: 2px;
   background-color: var(--chart-uncollected-wash);
   background-image: repeating-linear-gradient(
     45deg,
@@ -1135,17 +1324,9 @@ input[type='checkbox'] {
   overflow-x: auto;
 }
 
-/* Records list: a bounded, labelled, focusable scroll region so a full page of rows
-   (or of mobile cards) cannot turn the document into a 15,000px scroll. Type size and
-   row content are unchanged — only the viewport onto them is bounded. */
 .table-scroll--records {
-  /* The containing block for the `.visually-hidden` (position: absolute) labels on each
-     row's map button. Without it their containing block is the page, so they are not
-     clipped by this scroller: their static positions sit far below the visible region
-     and stretched the 390px document to ~11,900px of blank space. Keeps every
-     screen-reader label in the DOM. */
   position: relative;
-  max-height: min(640px, 78vh);
+  max-height: min(440px, 60vh);
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--border);
@@ -1163,14 +1344,13 @@ input[type='checkbox'] {
   top: 0;
   z-index: 1;
   background: var(--surface);
-  /* border-collapse drops the real border on a sticky cell */
   box-shadow: inset 0 -1px 0 var(--axis);
 }
 
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .data-table caption {
@@ -1180,17 +1360,15 @@ input[type='checkbox'] {
 .data-table th,
 .data-table td {
   text-align: left;
-  padding: 9px 12px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
 
 .data-table thead th {
-  font-size: 11.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  font-size: 11px;
   color: var(--muted);
-  font-weight: 650;
+  font-weight: 680;
   border-bottom: 1px solid var(--axis);
   white-space: nowrap;
 }
@@ -1207,27 +1385,27 @@ input[type='checkbox'] {
 .type-cell {
   display: inline-flex;
   align-items: baseline;
-  gap: 7px;
+  gap: 6px;
   font-weight: 600;
 }
 
 .type-cell__code {
   display: block;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--muted);
-  letter-spacing: 0.04em;
 }
 
 .cell-note {
   display: block;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--muted);
   margin-top: 2px;
 }
 
 .status-line {
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .cell-action {
@@ -1238,41 +1416,82 @@ input[type='checkbox'] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  margin-top: 12px;
-  padding-top: 12px;
+  margin-top: 10px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 
 .pager__status {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
 
 .pager__buttons {
   display: flex;
-  gap: 8px;
+  gap: 6px;
 }
 
 /* ============================================================================
-   Methodology
+   Methodology (Expandable Disclosure)
    ========================================================================== */
+
+.methodology {
+  padding: 10px 14px;
+}
+
+.methodology__disclosure {
+  margin: 0;
+}
+
+.methodology__summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.methodology__summary::-webkit-details-marker {
+  display: none;
+}
+
+.methodology__chevron {
+  flex: none;
+  margin-top: 2px;
+  color: var(--ink-2);
+  transition: transform 120ms ease;
+}
+
+.methodology__disclosure[open] .methodology__chevron {
+  transform: rotate(90deg);
+}
+
+.methodology__head-text {
+  min-width: 0;
+}
+
+.methodology__body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
 
 .source-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 10px;
 }
 
 .source-card {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 14px;
+  padding: 12px;
   background: var(--surface-sunken);
 }
 
@@ -1280,12 +1499,12 @@ input[type='checkbox'] {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 
 .source-card__name {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 650;
 }
 
@@ -1297,34 +1516,34 @@ input[type='checkbox'] {
 
 .source-card__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 9px 14px;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px 12px;
   margin: 0;
 }
 
 .source-card__grid dt {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--muted);
 }
 
 .source-card__grid dd {
   margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
 .source-card__note {
-  margin-top: 10px;
-  font-size: 12px;
+  margin-top: 8px;
+  font-size: 11.5px;
   color: var(--ink-2);
 }
 
 .badge {
   flex: none;
-  padding: 3px 8px;
-  border-radius: 999px;
-  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-size: 10.5px;
   font-weight: 650;
   border: 1px solid var(--border-strong);
   background: var(--surface);
@@ -1348,11 +1567,11 @@ input[type='checkbox'] {
 
 .prose-list {
   margin: 0;
-  padding-left: 20px;
+  padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  font-size: 13px;
+  gap: 6px;
+  font-size: 12.5px;
   color: var(--ink-2);
   max-width: 92ch;
 }
@@ -1368,35 +1587,12 @@ input[type='checkbox'] {
 @media (max-width: 1023px) {
   .layout {
     grid-template-columns: minmax(0, 1fr);
+    padding: 8px 12px 20px;
+    gap: 8px;
   }
 
-  .sidebar {
-    position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: min(390px, 92vw);
-    max-height: none;
-    z-index: 1100;
-    border-radius: 0;
-    border-right: 0;
-    box-shadow: var(--shadow-float);
-    padding-bottom: 40px;
-  }
-
-  .sidebar[data-open='false'] {
-    display: none;
-  }
-
-  .scrim {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 1050;
-    border: 0;
-    padding: 0;
-    background: rgba(11, 11, 11, 0.45);
-    cursor: pointer;
+  .content {
+    gap: 8px;
   }
 }
 
@@ -1409,49 +1605,143 @@ input[type='checkbox'] {
 
 @media (max-width: 720px) {
   body {
-    font-size: 14.5px;
+    font-size: 13px;
   }
 
   .layout {
-    padding: 14px 12px 26px;
-    gap: 14px;
+    padding: 4px 8px 16px;
+    gap: 5px;
   }
 
-  .panel {
-    padding: 14px;
-    border-radius: 12px;
+  .content {
+    gap: 5px;
+  }
+
+  .masthead {
+    padding: 4px 8px;
+    gap: 6px;
   }
 
   .wordmark__tag {
     display: none;
   }
 
-  /* With the tag gone the name is the whole wordmark, so it may use two lines of the
-     brand's remaining flex width instead of running nowrap under the Filters button.
-     `break-word` is only a floor: it applies if a single word ever outgrows the box,
-     which is the case that would otherwise overlap. */
   .wordmark__name {
-    white-space: normal;
-    overflow-wrap: break-word;
-    line-height: 1.2;
+    font-size: 14px;
+    white-space: nowrap;
+    line-height: 1.15;
   }
 
-  .map-canvas {
-    height: 62vh;
-    min-height: 340px;
+  .overview-stack {
+    gap: 3px;
+  }
+
+  .headline {
+    padding: 4px 8px;
+  }
+
+  .headline__bar {
+    gap: 2px 10px;
+  }
+
+  .headline__primary {
+    gap: 2px 6px;
+  }
+
+  .headline__label {
+    font-size: 10.5px;
+  }
+
+  .hero-figure {
+    font-size: 15px;
+  }
+
+  .headline__meta {
+    font-size: 10px;
+    gap: 4px;
   }
 
   .stat-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+    gap: 1px 8px;
+  }
+
+  .stat {
+    gap: 3px;
+  }
+
+  .stat dt {
+    font-size: 10px;
+  }
+
+  .stat dd {
+    font-size: 11px;
+  }
+
+  .headline__caveat {
+    margin-top: 2px;
+    padding-top: 2px;
+    font-size: 10px;
+    line-height: 1.25;
+  }
+
+  .coverage-strip {
+    padding: 4px 8px;
+    font-size: 10px;
+    line-height: 1.25;
+  }
+
+  .coverage-strip__details {
+    margin-top: 2px;
+    padding-top: 2px;
+  }
+
+  .coverage-strip__summary {
+    font-size: 10px;
+  }
+
+  .warnings {
+    padding: 3px 8px;
+  }
+
+  .warnings__head {
+    font-size: 10.5px;
+    gap: 4px;
+  }
+
+  .panel {
+    padding: 6px 8px;
+  }
+
+  .map-panel {
+    padding: 6px 8px;
+  }
+
+  .map-panel .panel__sub {
+    display: none;
+  }
+
+  .map-panel .panel__head {
+    margin-bottom: 4px;
+    gap: 4px 6px;
+  }
+
+  .map-panel .panel__title {
+    font-size: 12.5px;
+  }
+
+  .map-panel__controls {
+    gap: 4px;
+  }
+
+  .map-canvas {
+    height: clamp(340px, 50vh, 420px);
+    min-height: 340px;
   }
 
   .source-list {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* Records become cards: roles are declared in the markup, so the table
-     semantics survive the display change. */
   .data-table--records,
   .data-table--records thead,
   .data-table--records tbody,
@@ -1469,23 +1759,21 @@ input[type='checkbox'] {
   .data-table--records tr {
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    padding: 10px 12px;
-    margin-bottom: 10px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
     background: var(--surface);
   }
 
   .data-table--records th,
   .data-table--records td {
     border-bottom: 0;
-    padding: 3px 0;
+    padding: 2px 0;
   }
 
   .data-table--records td::before {
     content: attr(data-label);
     display: block;
-    font-size: 10.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    font-size: 10px;
     color: var(--muted);
     font-weight: 650;
   }
@@ -1496,67 +1784,46 @@ input[type='checkbox'] {
 
   .cell-action {
     text-align: left;
-    margin-top: 6px;
+    margin-top: 4px;
   }
 
-  /* Cards keep their full size; the region around them is what is bounded. */
   .table-scroll--records {
-    padding: 8px 8px 0;
+    max-height: min(360px, 50vh);
+    padding: 6px 6px 0;
   }
 }
 
 @media (max-width: 400px) {
-  .masthead {
-    padding: 10px 12px;
-    gap: 8px;
-  }
-
-  /* `.masthead__actions` is `flex: none`, so at 390px the brand keeps only what the
-     actions leave it (~151px with the desktop gaps and button padding). Trimming the
-     chrome — not the type, the icon or any control — buys the ~20px that lets the name
-     wrap to two clean lines ("Chicago" / "Vehicle Atlas") instead of three. */
   .masthead__brand {
-    gap: 9px;
-  }
-
-  .masthead__actions {
-    gap: 8px;
-  }
-
-  .masthead__filters {
-    padding: 7px 10px;
-  }
-
-  .segmented--icons .segmented__option {
-    padding: 6px;
+    gap: 5px;
   }
 
   .wordmark__name {
-    font-size: 15.5px;
+    font-size: 13px;
+    white-space: normal;
   }
 
-  .hero-figure {
-    font-size: 40px;
+  .masthead__actions {
+    gap: 4px;
   }
 
-  .map-panel__controls {
-    width: 100%;
+  .masthead__filters {
+    padding: 3px 6px;
+    font-size: 11px;
   }
 
-  .segmented,
-  .map-panel__controls .button {
-    flex: 1 1 auto;
-    justify-content: center;
+  .segmented--icons .segmented__option {
+    padding: 3px 4px;
   }
 
-  .pager {
-    flex-direction: column;
-    align-items: stretch;
+  .button {
+    padding: 3px 7px;
+    font-size: 11px;
   }
 
-  .pager__buttons .button {
-    flex: 1;
-    justify-content: center;
+  .segmented__option {
+    padding: 2px 6px;
+    font-size: 11px;
   }
 }
 

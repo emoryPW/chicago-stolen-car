@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { MetaSource, SourceBackfill } from '../types/api';
-import { coverageDetail, incompleteSources, statusPresentation, sumStale, sumUndated } from './sources';
+import {
+  coverageDetail,
+  describeSourceCoverage,
+  incompleteSources,
+  statusPresentation,
+  sumStale,
+  sumUndated,
+  summarizeSourcesCoverage,
+} from './sources';
 
 const NO_BACKFILL: SourceBackfill = {
   inProgress: false,
@@ -166,5 +174,96 @@ describe('source helpers', () => {
     ];
     expect(sumUndated(sources)).toBe(4);
     expect(sumStale(sources)).toBe(5);
+  });
+
+  it('derives source-specific loaded-through, completion, unmapped and observation-expiry details', () => {
+    const crimes = source('synth-crimes', 'ready', {
+      name: 'Synthetic crime reports',
+      count: 1200,
+      analyticsCount: 1200,
+      mapped: 1188,
+      unmapped: 12,
+      undated: 0,
+      loadedDateRange: { from: '2001-01-01', to: '2026-09-21' },
+      lastCompletedAt: '2026-10-01T04:39:00Z',
+      lastCompletedRun: {
+        id: 'run-1',
+        status: 'complete',
+        startedAt: '2026-10-01T04:22:00Z',
+        finishedAt: '2026-10-01T04:39:00Z',
+        requestedDateRange: null,
+        pageBudget: 100,
+        pagesCommitted: 90,
+        rowsSeen: 1200,
+        reason: 'traversal_complete',
+        scope: 'broad',
+        order: null,
+      },
+      freshnessTtlSeconds: null,
+      staleCount: 0,
+    });
+
+    const fmc = source('synth-fmc', 'partial', {
+      name: 'Synthetic vehicle search',
+      count: 850,
+      analyticsCount: 830,
+      mapped: 790,
+      unmapped: 40,
+      undated: 15,
+      loadedDateRange: { from: '1991-08-29', to: '2026-09-27' },
+      lastCompletedAt: '2026-09-24T14:50:00Z',
+      lastCompletedRun: {
+        id: 'run-2',
+        status: 'complete',
+        startedAt: '2026-09-24T04:07:00Z',
+        finishedAt: '2026-09-24T14:50:00Z',
+        requestedDateRange: null,
+        pageBudget: 3000,
+        pagesCommitted: 2947,
+        rowsSeen: 58806,
+        reason: 'traversal_complete',
+        scope: 'typed',
+        recordType: 'TOW',
+        order: 'newest_first',
+      },
+      freshnessTtlSeconds: 172800,
+      staleCount: 810,
+      backfill: backfilling({ frontierDate: '2026-09-27', stage: 'undated' }),
+    });
+
+    const items = summarizeSourcesCoverage([crimes, fmc]);
+    expect(items).toHaveLength(2);
+
+    const [crimeItem, fmcItem] = items;
+    expect(crimeItem.loadedThrough).toContain('Loaded through Sep 21, 2026');
+    expect(crimeItem.completion).toContain('Coverage run complete');
+    expect(crimeItem.completion).toContain('whole source');
+    expect(crimeItem.unmapped).toBe('12 unmapped of 1,200 in analytics (1,188 mapped)');
+    expect(crimeItem.observationExpiry).toMatch(/stale count of zero does not mean current coverage/i);
+
+    expect(fmcItem.loadedThrough).toContain('Loaded through Sep 27, 2026');
+    expect(fmcItem.loadedThrough).toContain('15 without an event date');
+    expect(fmcItem.completion).toContain('Partial');
+    expect(fmcItem.completion).toContain('Tow only, newest first');
+    expect(fmcItem.completion).toContain('dated records read up to Sep 27, 2026');
+    expect(fmcItem.unmapped).toBe(
+      '40 unmapped of 830 in analytics (790 mapped, 850 stored raw)',
+    );
+    expect(fmcItem.observationExpiry).toContain('810 expired observations (TTL 48 h)');
+    expect(fmcItem.observationExpiry).toMatch(
+      /never establishes current missing or held status/i,
+    );
+
+    const empty = describeSourceCoverage(
+      source('empty', 'not_imported', {
+        count: 0,
+        analyticsCount: 0,
+        mapped: 0,
+        unmapped: 0,
+        undated: 3,
+      }),
+    );
+    expect(empty.loadedThrough).toBe('No dated records loaded, 3 without an event date');
+    expect(empty.completion).toContain('no completed run recorded');
   });
 });

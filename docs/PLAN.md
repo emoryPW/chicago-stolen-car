@@ -72,3 +72,14 @@ The gate above is now lifted by explicit user instruction: collect the whole Fin
 The initial request was GPT-6 planning and Opus 5 high-effort coding; the 2026-09-21 continuation requests GPT-6 high planning and Opus 5 **xhigh** coding. The coordinator identifies as Fable 5 and cannot switch itself to GPT-6. The initial generic `model=opus` alias resolved incorrectly and was abandoned. Use exact CLI model selections (`--model gpt-6-astra --effort high`, `--model claude-opus-5 --effort xhigh` for this continuation), and inspect result metadata before reporting execution. A model string in gateway metadata is not independent verification of the underlying provider. Environment/default aliases may differ on a fresh session. Do not claim unverified model execution.
 
 At each milestone update docs/PROGRESS.md with files, commands, test results, known limitations, and next exact action. Future agents must read CLAUDE.md, this plan, progress, and source research before changing anything. Keep development on build/initial-platform until the initial release is validated. Never force push.
+
+## Follow-on milestone: map-first design and local quality (2026-10-08)
+
+The user requested improved website design and continued data-quality work. The implementation plan and design critique are in `docs/DESIGN.md`.
+
+- Recompose the existing UI around the map, with a visible h1, compact selection/source-wide coverage, accessible native-modal phone filters, a single-entry keyboard monthly chart, bounded records and reachable full methodology. Preserve all filter, source, sampling and privacy semantics.
+- Fix TSX test discovery and add synthetic deterministic browser regressions. Validate retained category colors and inspect actual light/dark/phone screenshots, rather than calling a passing build visual verification.
+- Add a bounded, aggregate-only, read-only local quality command, with conservative mapping-reason counts, invariant checks, deterministic timestamps, sanitized errors, privacy tests and explicit complete/incomplete outcomes. It must never initialize/recover/write the database or contact sources.
+- Keep the API contract, shared schema, map sampling, read memo and collection behavior unchanged. No unsupported geocoding or archival-completeness/current-status claims.
+- Defer long external collection while the laptop is on low battery. The current copy has zero rows simply awaiting geocode; a rerun alone is not a mapping improvement. Revisit source refresh only on mains power with the lid open.
+- Independently review the actual diff, run all suites and live verification, update progress/source evidence, then commit/push the completed milestone on the non-default branch. Record the exact gateway routing and transcript IDs without claiming independently verified underlying providers.

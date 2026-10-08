@@ -1,4 +1,5 @@
-import { ExternalLink } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronRight, ExternalLink } from 'lucide-react';
 import type { MetaResponse, MetaSource } from '../types/api';
 import { backfillRunNote, pendingFront, runScopeLabel } from '../lib/backfill';
 import { formatCount, formatDateRange, formatEventDate, formatUtcTimestamp } from '../lib/format';
@@ -12,6 +13,8 @@ interface MethodologyPanelProps {
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /** The official pages behind the project, quoted as links only — no counts hard-coded. */
@@ -38,171 +41,240 @@ const OFFICIAL_SOURCES: { name: string; url: string; note: string }[] = [
   },
 ];
 
-export default function MethodologyPanel({ meta, loading, error, onRetry }: MethodologyPanelProps) {
+export default function MethodologyPanel({
+  meta,
+  loading,
+  error,
+  onRetry,
+  open: controlledOpen,
+  onOpenChange,
+}: MethodologyPanelProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+
+  const setOpenState = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setInternalOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
+
+  const revealMethodology = useCallback(() => {
+    if (detailsRef.current) detailsRef.current.open = true;
+    setOpenState(true);
+    requestAnimationFrame(() => {
+      const target = headingRef.current;
+      if (!target) return;
+      target.focus({ preventScroll: true });
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({
+        behavior: reducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
+    });
+  }, [setOpenState]);
+
+  useEffect(() => {
+    const checkHash = () => {
+      if (window.location.hash === '#methodology-title') {
+        revealMethodology();
+      }
+    };
+    const onDocClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest?.('a[href="#methodology-title"]');
+      if (anchor) {
+        event.preventDefault();
+        if (window.location.hash !== '#methodology-title') {
+          window.history.replaceState(null, '', '#methodology-title');
+        }
+        revealMethodology();
+      }
+    };
+    checkHash();
+    window.addEventListener('hashchange', checkHash);
+    document.addEventListener('click', onDocClick);
+    return () => {
+      window.removeEventListener('hashchange', checkHash);
+      document.removeEventListener('click', onDocClick);
+    };
+  }, [revealMethodology]);
+
   // Only while an oldest-first traversal has not read its undated end (backfill.stage).
   const undatedTail = unreadUndatedTail(meta?.sources ?? [], null);
+
   return (
     <section className="panel methodology" aria-labelledby="methodology-title">
-      <div className="panel__head">
-        <div>
-          <h2 className="panel__title" id="methodology-title">
-            Coverage, method and limits
-          </h2>
-          <p className="panel__sub">
-            What has actually been loaded into this database, and what these numbers do and do not
-            mean.
+      <details
+        ref={detailsRef}
+        className="methodology__disclosure"
+        open={isOpen}
+        onToggle={(event) => setOpenState(event.currentTarget.open)}
+      >
+        <summary className="methodology__summary">
+          <ChevronRight size={16} aria-hidden="true" className="methodology__chevron" />
+          <div className="methodology__head-text">
+            <h2
+              ref={headingRef}
+              className="panel__title"
+              id="methodology-title"
+              tabIndex={-1}
+            >
+              Coverage, method and limits
+            </h2>
+            <p className="panel__sub">
+              What has actually been loaded into this database, and what these numbers do and do not
+              mean.
+            </p>
+          </div>
+        </summary>
+
+        <div className="methodology__body">
+          <h3 className="subhead">Loaded sources</h3>
+          {error ? (
+            <StateBlock
+              kind="error"
+              title="Coverage metadata could not be loaded"
+              detail={error}
+              action={
+                <button type="button" className="button" onClick={onRetry}>
+                  Try again
+                </button>
+              }
+            />
+          ) : loading && !meta ? (
+            <StateBlock kind="loading" title="Loading coverage metadata…" />
+          ) : !meta || meta.sources.length === 0 ? (
+            <StateBlock
+              kind="empty"
+              title="No sources reported"
+              detail="The API returned no source metadata. Nothing has been imported into this database yet."
+            />
+          ) : (
+            <ul className="source-list">
+              {meta.sources.map((source) => (
+                <SourceCard key={source.id} source={source} />
+              ))}
+            </ul>
+          )}
+
+          {meta ? (
+            <p className="footnote">
+              Database totals: {formatCount(meta.total)} records under the analytics view; dated
+              records span {formatDateRange(meta.dateRange.from, meta.dateRange.to)}. Last data write{' '}
+              {formatUtcTimestamp(meta.lastUpdated)}. Loaded bounds show what was stored, not that the
+              range is gap-free.
+            </p>
+          ) : null}
+
+          <h3 className="subhead">How to read these numbers</h3>
+          <ul className="prose-list">
+            <li>
+              <strong>Records, not incidents.</strong> Every count is a count of source records. One
+              incident can produce several rows, one case number can cover several vehicles, and the
+              two sources overlap. No count here is a crime rate or a risk score.
+            </li>
+            <li>
+              <strong>Two counting views.</strong> <em>Analytics</em> drops Find My Car stolen-vehicle
+              rows whose case number exactly matches a loaded official theft report; matching is exact
+              on the case number after normalising case and surrounding whitespace only — never on
+              dates, locations or vehicle details. <em>All source rows</em> keeps everything, including
+              those duplicates, for source inspection.
+            </li>
+            <li>
+              <strong>Dates are event dates.</strong> Unknown event dates stay null: they are counted
+              in the totals, excluded by any date filter, and never assigned a month. Collector
+              timestamps are shown separately and always labelled as import or observation times.
+            </li>
+            <li>
+              <strong>Geography is approximate.</strong> Official crime rows sit at the publisher&apos;s own
+              block-level coordinates or, where the publisher gives none, at a hundred-block centroid
+              derived locally from other official reports on the same block, labelled as such. Find My
+              Car rows are normalised to a hundred-block and always placed at such a centroid.{' '}
+              {UNMAPPED_REASONS} No position is guessed, and pound and storage addresses are never
+              mapped.
+            </li>
+            <li>
+              <strong>A record is not a current status.</strong> A theft report or a recent observation
+              does not mean a vehicle is missing or held today. Retained observations that pass their
+              freshness window are labelled stale and remain historical records.
+            </li>
+          </ul>
+
+          <h3 className="subhead">Known gaps</h3>
+          <ul className="prose-list">
+            <li>
+              <strong>This database does not contain a complete historical tow archive.</strong> The
+              public tow search is an operational system with unknown retention and no bulk export, and
+              the 90-day towed vehicles feed only records the pound destination. Tow coverage here is
+              whatever a bounded import actually collected — it is not a full tow history, and theft
+              coverage over a given period never implies tow coverage over the same period.
+            </li>
+            <li>
+              <strong>Imports are partial by design.</strong> Collection runs under an explicit request
+              budget, so a run can stop before the end of a source. Each source above reports its own
+              status, loaded range and latest run.
+            </li>
+            {undatedTail ? (
+              <li>
+                <strong>Records without a tow date are not fully collected.</strong>{' '}
+                {undatedTailExplanation(meta?.types ?? [])}
+              </li>
+            ) : null}
+            <li>
+              <strong>The official crime feed lags.</strong> It is preliminary, refreshed daily, and
+              withholds the most recent seven days, so the newest weeks are always thin, and a stale
+              count of zero does not mean the copy is current.
+            </li>
+            <li>
+              <strong>City limits only.</strong> Chicago datasets do not cover the surrounding suburbs.
+            </li>
+            <li>
+              <strong>Page-by-page collection can shift.</strong> The operational search paginates by
+              offset and changes while it is read, so traversing it to the end proves traversal, not a
+              complete or consistent snapshot.
+            </li>
+            <li>
+              <strong>Identifiers are not published.</strong> VINs, plates, case, RD and inventory
+              numbers, and exact street addresses stay out of this interface and out of the API.
+            </li>
+          </ul>
+
+          <WhyTowsLookLow meta={meta} />
+
+          <h3 className="subhead">Sources</h3>
+          <ul className="prose-list">
+            {OFFICIAL_SOURCES.map((source) => (
+              <li key={source.url}>
+                <a href={source.url} target="_blank" rel="noreferrer">
+                  {source.name} <ExternalLink size={13} aria-hidden="true" />
+                </a>
+                <span className="cell-note">{source.note}</span>
+              </li>
+            ))}
+          </ul>
+
+          <p className="footnote">
+            Chicago Vehicle Atlas is an independent project. It is not affiliated with, endorsed by, or
+            operated by the Chicago Police Department or the City of Chicago, and it displays no agency
+            branding. Basemap ©{' '}
+            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
+              OpenStreetMap
+            </a>{' '}
+            contributors.
           </p>
         </div>
-      </div>
-
-      <h3 className="subhead">Loaded sources</h3>
-      {error ? (
-        <StateBlock
-          kind="error"
-          title="Coverage metadata could not be loaded"
-          detail={error}
-          action={
-            <button type="button" className="button" onClick={onRetry}>
-              Try again
-            </button>
-          }
-        />
-      ) : loading && !meta ? (
-        <StateBlock kind="loading" title="Loading coverage metadata…" />
-      ) : !meta || meta.sources.length === 0 ? (
-        <StateBlock
-          kind="empty"
-          title="No sources reported"
-          detail="The API returned no source metadata. Nothing has been imported into this database yet."
-        />
-      ) : (
-        <ul className="source-list">
-          {meta.sources.map((source) => (
-            <SourceCard key={source.id} source={source} />
-          ))}
-        </ul>
-      )}
-
-      {meta ? (
-        <p className="footnote">
-          Database totals: {formatCount(meta.total)} records under the analytics view; dated
-          records span {formatDateRange(meta.dateRange.from, meta.dateRange.to)}. Last data write{' '}
-          {formatUtcTimestamp(meta.lastUpdated)}. Loaded bounds show what was stored, not that the
-          range is gap-free.
-        </p>
-      ) : null}
-
-      <h3 className="subhead">How to read these numbers</h3>
-      <ul className="prose-list">
-        <li>
-          <strong>Records, not incidents.</strong> Every count is a count of source records. One
-          incident can produce several rows, one case number can cover several vehicles, and the
-          two sources overlap. No count here is a crime rate or a risk score.
-        </li>
-        <li>
-          <strong>Two counting views.</strong> <em>Analytics</em> drops Find My Car stolen-vehicle
-          rows whose case number exactly matches a loaded official theft report; matching is exact
-          on the case number after normalising case and surrounding whitespace only — never on
-          dates, locations or vehicle details. <em>All source rows</em> keeps everything, including
-          those duplicates, for source inspection.
-        </li>
-        <li>
-          <strong>Dates are event dates.</strong> Unknown event dates stay null: they are counted
-          in the totals, excluded by any date filter, and never assigned a month. Collector
-          timestamps are shown separately and always labelled as import or observation times.
-        </li>
-        <li>
-          <strong>Geography is approximate.</strong> Official crime rows sit at the publisher's own
-          block-level coordinates or, where the publisher gives none, at a hundred-block centroid
-          derived locally from other official reports on the same block, labelled as such. Find My
-          Car rows are normalised to a hundred-block and always placed at such a centroid.{' '}
-          {UNMAPPED_REASONS} No position is guessed, and pound and storage addresses are never
-          mapped.
-        </li>
-        <li>
-          <strong>A record is not a current status.</strong> A theft report or a recent observation
-          does not mean a vehicle is missing or held today. Retained observations that pass their
-          freshness window are labelled stale and remain historical records.
-        </li>
-      </ul>
-
-      <h3 className="subhead">Known gaps</h3>
-      <ul className="prose-list">
-        <li>
-          <strong>This database does not contain a complete historical tow archive.</strong> The
-          public tow search is an operational system with unknown retention and no bulk export, and
-          the 90-day towed vehicles feed only records the pound destination. Tow coverage here is
-          whatever a bounded import actually collected — it is not a full tow history, and theft
-          coverage over a given period never implies tow coverage over the same period.
-        </li>
-        <li>
-          <strong>Imports are partial by design.</strong> Collection runs under an explicit request
-          budget, so a run can stop before the end of a source. Each source above reports its own
-          status, loaded range and latest run.
-        </li>
-        {undatedTail ? (
-          <li>
-            <strong>Records without a tow date are not fully collected.</strong>{' '}
-            {undatedTailExplanation(meta?.types ?? [])}
-          </li>
-        ) : null}
-        <li>
-          <strong>The official crime feed lags.</strong> It is preliminary, refreshed daily, and
-          withholds the most recent seven days, so the newest weeks are always thin.
-        </li>
-        <li>
-          <strong>City limits only.</strong> Chicago datasets do not cover the surrounding suburbs.
-        </li>
-        <li>
-          <strong>Page-by-page collection can shift.</strong> The operational search paginates by
-          offset and changes while it is read, so traversing it to the end proves traversal, not a
-          complete or consistent snapshot.
-        </li>
-        <li>
-          <strong>Identifiers are not published.</strong> VINs, plates, case, RD and inventory
-          numbers, and exact street addresses stay out of this interface and out of the API.
-        </li>
-      </ul>
-
-      <WhyTowsLookLow meta={meta} />
-
-      <h3 className="subhead">Sources</h3>
-      <ul className="prose-list">
-        {OFFICIAL_SOURCES.map((source) => (
-          <li key={source.url}>
-            <a href={source.url} target="_blank" rel="noreferrer">
-              {source.name} <ExternalLink size={13} aria-hidden="true" />
-            </a>
-            <span className="cell-note">{source.note}</span>
-          </li>
-        ))}
-      </ul>
-
-      <p className="footnote">
-        Chicago Vehicle Atlas is an independent project. It is not affiliated with, endorsed by, or
-        operated by the Chicago Police Department or the City of Chicago, and it displays no agency
-        branding. Basemap ©{' '}
-        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
-          OpenStreetMap
-        </a>{' '}
-        contributors.
-      </p>
+      </details>
     </section>
   );
 }
 
-/**
- * The comparison a reader makes unprompted — TOW against PVTTOW, or TOW against STLVEH —
- * and the three separate reasons it does not mean what it looks like. Written after an
- * audit confirmed the loaded TOW rows are correct: the gap is in the collection and in the
- * source, not in the database. The only live number here comes from meta; the audit
- * figures are dated so they age visibly rather than silently.
- */
 function WhyTowsLookLow({ meta }: { meta: MetaResponse | null }) {
-  // Only the first bullet is contingent: it claims the traversal has not arrived yet, which
-  // stops being true the moment the backfill finishes or a TOW-only pass collects the type in
-  // full — and was never true on a build with no backfill running. The two bullets below it
-  // are properties of the source and hold in every case.
   const frontier = pendingFront(meta?.sources ?? [], 'TOW');
 
   return (
@@ -249,9 +321,6 @@ function WhyTowsLookLow({ meta }: { meta: MetaResponse | null }) {
 
 function SourceCard({ source }: { source: MetaSource }) {
   const status = statusPresentation(source.status);
-  // The status badge describes the coverage run, so that is the run shown first. `latestRun` is
-  // the latest run of any scope and is shown separately, only when it is a different run.
-  // An API older than `coverageRun` falls back to `latestRun` alone.
   const coverage = source.coverageRun ?? source.latestRun;
   const coverageLabel = source.coverageRun ? 'Coverage run' : 'Latest run';
   const other =
@@ -307,7 +376,7 @@ function SourceCard({ source }: { source: MetaSource }) {
             {formatCount(source.staleCount)}
             {source.freshnessTtlSeconds
               ? ` (TTL ${Math.round(source.freshnessTtlSeconds / 3600)} h)`
-              : ''}
+              : ' (no TTL)'}
           </dd>
         </div>
         <div>
@@ -329,7 +398,10 @@ function SourceCard({ source }: { source: MetaSource }) {
 
       {coverage ? <RunNote label={coverageLabel} run={coverage} /> : null}
       {other ? (
-        <RunNote label={`Most recently started run${runScopeLabel(other) ? ` (${runScopeLabel(other)})` : ''}`} run={other} />
+        <RunNote
+          label={`Most recently started run${runScopeLabel(other) ? ` (${runScopeLabel(other)})` : ''}`}
+          run={other}
+        />
       ) : null}
     </li>
   );
