@@ -13,6 +13,7 @@ those instants is served partly twice and partly never.
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -2779,11 +2780,36 @@ class CommandLineTests(unittest.TestCase):
         for number in (signal.SIGINT, signal.SIGTERM):
             self.addCleanup(signal.signal, number, signal.getsignal(number))
 
+    @staticmethod
+    def _file_sha256(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _close_as_rollback(self, conn, path=None):
+        target = path or self.db
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            conn.execute("PRAGMA journal_mode = DELETE").fetchall()
+        finally:
+            conn.close()
+        for suffix in ("-wal", "-shm"):
+            companion = target + suffix
+            if os.path.exists(companion):
+                os.remove(companion)
+
     def seed(self, **kwargs):
         """A traversal that read the two dates in one stretch, over a rebuild band.
 
         Its run id is kept as ``self.seeded``: a report naming the wrong run is the failure
-        these tests are for, and two runs can share a status and a reason.
+        these tests are for, and two runs can share a status and a reason. Prepared in
+        rollback journal mode when closed so offline read-only dry-run fixtures do not depend
+        on platform-specific WAL sidecar persistence after ``conn.close()``.
         """
         iso = IsoClock()
         options = {"max_pages": 20, "sortdir": "ASC", "log": lambda message: None}
@@ -2794,7 +2820,7 @@ class CommandLineTests(unittest.TestCase):
                 rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
                 self.seeded = import_cpd(conn, FakeSource(rows), **options)["run_id"]
             finally:
-                conn.close()
+                self._close_as_rollback(conn, self.db)
         return rows
 
     def main(self, argv):
@@ -2892,29 +2918,174 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("nothing to recheck", str(raised.exception))
         self.assertFalse(os.path.exists(os.path.join(self.directory, "absent.sqlite")))
 
+    def create_closed_wal_copy(
+        self, subdir_name, keep_wal=False, keep_shm=False, simulate_close_cleanup=False
+    ):
+        sub_dir = os.path.join(self.directory, subdir_name)
+        os.makedirs(sub_dir)
+        wal_db = os.path.join(sub_dir, "copy.sqlite")
+        iso = IsoClock()
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        wal_bytes = b""
+        shm_bytes = b""
+        with mock.patch("ingestion.db.utcnow", iso):
+            conn = connect(wal_db)
+            try:
+                import_cpd(
+                    conn,
+                    FakeSource(rows),
+                    max_pages=20,
+                    sortdir="ASC",
+                    log=lambda message: None,
+                )
+                busy, log_frames, checkpointed_frames = conn.execute(
+                    "PRAGMA wal_checkpoint(PASSIVE)"
+                ).fetchone()
+                self.assertEqual(busy, 0)
+                self.assertEqual(log_frames, checkpointed_frames)
+                with open(wal_db + "-wal", "rb") as wal_handle:
+                    wal_bytes = wal_handle.read()
+                with open(wal_db + "-shm", "rb") as shm_handle:
+                    shm_bytes = shm_handle.read()
+            finally:
+                conn.close()
+                if simulate_close_cleanup:
+                    for suffix in ("-wal", "-shm"):
+                        companion = wal_db + suffix
+                        if os.path.exists(companion):
+                            os.remove(companion)
+        for suffix, should_keep, payload in (
+            ("-wal", keep_wal, wal_bytes),
+            ("-shm", keep_shm, shm_bytes),
+        ):
+            companion = wal_db + suffix
+            if should_keep:
+                with open(companion, "wb") as handle:
+                    handle.write(payload)
+            elif os.path.exists(companion):
+                os.remove(companion)
+        with open(wal_db, "rb") as handle:
+            header = handle.read(100)
+        self.assertEqual(header[18:20], b"\x02\x02")
+        self.assertEqual(os.path.isfile(wal_db + "-wal"), keep_wal)
+        self.assertEqual(os.path.isfile(wal_db + "-shm"), keep_shm)
+        return sub_dir, wal_db
+
     def test_a_wal_database_without_its_sidecar_says_what_is_wrong(self):
-        # SQLite will not open a WAL database read-only without its -shm file, and a
-        # read-only connection may not create one. It reports that as "unable to open
-        # database file", which reads like a missing database rather than a live one whose
-        # collector has just been stopped - the exact state the operating rule asks for.
-        self.seed()
-        copy = os.path.join(self.directory, "copy.sqlite")
-        conn = connect(self.db)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            destination = sqlite3.connect(copy)
-            conn.backup(destination)
-            destination.close()
-        finally:
-            conn.close()
-        self.assertFalse(os.path.exists(copy + "-shm"), "the copy must have no sidecar")
-        with self.assertRaises(SystemExit) as raised:
-            self.main(["recheck", "--db", copy, "--auto", "--dry-run"])
-        message = str(raised.exception)
-        self.assertIn("read-only", message)
-        self.assertIn("-shm", message)
-        # The remedy is a read-write open of that database, never this command doing one.
-        self.assertIn("ingestion status", message)
+        # A WAL-format database (header bytes 18..19 == 02 02) missing either regular
+        # readable -wal or -shm companion must be refused by --dry-run before calling
+        # sqlite3.connect, because some SQLite builds will create missing companion files on
+        # a mode=ro open in a writable directory while others fail with a generic "unable to
+        # open database file".
+        variants = (
+            ("neither_companion", False, False, False),
+            ("wal_without_shm", True, False, False),
+            ("shm_without_wal", False, True, False),
+            ("wal_without_shm_after_close_cleanup", True, False, True),
+        )
+        for name, keep_wal, keep_shm, simulate_cleanup in variants:
+            with self.subTest(variant=name):
+                sub_dir, copy = self.create_closed_wal_copy(
+                    name,
+                    keep_wal=keep_wal,
+                    keep_shm=keep_shm,
+                    simulate_close_cleanup=simulate_cleanup,
+                )
+                before_entries = sorted(os.listdir(sub_dir))
+                before_hashes = {
+                    entry: self._file_sha256(os.path.join(sub_dir, entry))
+                    for entry in before_entries
+                }
+
+                # First run without mocking sqlite3.connect so any accidental connect()
+                # would hit disk and create a companion in sub_dir.
+                with mock.patch("ingestion.cli.HttpClient", self.no_client), mock.patch(
+                    "ingestion.cli.connect", self.no_client
+                ), mock.patch(
+                    "ingestion.cli.recover_abandoned_runs", self.no_client
+                ), mock.patch("ingestion.cli.source_lock", self.no_client):
+                    with self.assertRaises(SystemExit) as raised:
+                        self.main(["recheck", "--db", copy, "--auto", "--dry-run"])
+                message = str(raised.exception)
+                self.assertIn("read-only", message)
+                self.assertIn("-shm", message)
+                # The remedy is a rollback-mode offline copy or an explicit read-write command,
+                # never this dry-run command opening the database writable.
+                self.assertIn("ingestion status", message)
+                self.assertEqual(sorted(os.listdir(sub_dir)), before_entries)
+                self.assertEqual(
+                    {
+                        entry: self._file_sha256(os.path.join(sub_dir, entry))
+                        for entry in before_entries
+                    },
+                    before_hashes,
+                )
+
+                # Also verify sqlite3.connect is never invoked during preflight refusal.
+                with mock.patch(
+                    "ingestion.quality.sqlite3.connect",
+                    side_effect=AssertionError("sqlite3.connect must not be called"),
+                ):
+                    with self.assertRaises(SystemExit) as raised2:
+                        self.main(["recheck", "--db", copy, "--auto", "--dry-run"])
+                self.assertIn("read-only", str(raised2.exception))
+                self.assertIn("-shm", str(raised2.exception))
+
+    def test_a_dry_run_reads_live_wal_only_commits_without_immutable_or_writable_reopen(self):
+        live_dir = os.path.join(self.directory, "live_wal")
+        os.makedirs(live_dir)
+        live_db = os.path.join(live_dir, "vehicles.sqlite")
+        iso = IsoClock()
+        rows = listing(("2023-01-01", 4), ("2023-01-02", 4), ("2023-01-03", 4))
+        with mock.patch("ingestion.db.utcnow", iso):
+            writer = connect(live_db)
+            self.addCleanup(writer.close)
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            writer.execute("PRAGMA wal_autocheckpoint = 0").fetchall()
+            main_size_before = os.path.getsize(live_db)
+            seeded_run_id = import_cpd(
+                writer,
+                FakeSource(rows),
+                max_pages=20,
+                sortdir="ASC",
+                log=lambda message: None,
+            )["run_id"]
+        self.assertEqual(os.path.getsize(live_db), main_size_before)
+        self.assertGreater(os.path.getsize(live_db + "-wal"), 0)
+
+        connect_uris = []
+        real_sqlite_connect = sqlite3.connect
+
+        def spy_connect(database, *args, **kwargs):
+            connect_uris.append(str(database))
+            return real_sqlite_connect(database, *args, **kwargs)
+
+        buffer = []
+        with mock.patch(
+            "ingestion.quality.sqlite3.connect", side_effect=spy_connect
+        ), mock.patch("ingestion.cli.HttpClient", self.no_client), mock.patch(
+            "ingestion.cli.connect", self.no_client
+        ), mock.patch(
+            "ingestion.cli.recover_abandoned_runs", self.no_client
+        ), mock.patch("ingestion.cli.source_lock", self.no_client), mock.patch(
+            "ingestion.cli._print_summary", buffer.append
+        ):
+            code_auto = self.main(
+                ["recheck", "--db", live_db, "--auto", "--dry-run"]
+            )
+            code_dates = self.main(
+                ["recheck", "--db", live_db, "--dates", "2023-01-02", "--dry-run"]
+            )
+        self.assertEqual(code_auto, 0)
+        self.assertEqual(code_dates, 0)
+        self.assertEqual(len(connect_uris), 2)
+        for uri in connect_uris:
+            self.assertIn("mode=ro", uri)
+            self.assertNotIn("immutable", uri)
+        self.assertEqual(buffer[0]["coverage_run"], seeded_run_id)
+        self.assertEqual(
+            buffer[1]["dates"], [{"date": "2023-01-02", "held": 4, "pages": 2}]
+        )
 
     def test_an_unknown_run_id_exits_two(self):
         self.seed()
@@ -2937,7 +3108,7 @@ class CommandLineTests(unittest.TestCase):
                     log=lambda message: None,
                 )["run_id"]
             finally:
-                conn.close()
+                self._close_as_rollback(conn, self.db)
         code = self.main(
             ["recheck", "--db", self.db, "--auto", "--dry-run", "--run", descending]
         )
@@ -3142,7 +3313,7 @@ class CommandLineTests(unittest.TestCase):
                     conn, FakeSource(rows), max_pages=20, sortdir="ASC", log=lambda m: None
                 )["run_id"]
             finally:
-                conn.close()
+                self._close_as_rollback(conn, self.db)
         return rows
 
     def in_2023(self):

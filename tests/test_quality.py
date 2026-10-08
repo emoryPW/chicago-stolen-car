@@ -708,24 +708,44 @@ class PrivacySentinelTests(QualityBaseTestCase):
 
 
 class SnapshotLayoutSafetyTests(QualityBaseTestCase):
-    def create_checkpointed_wal_fixture(self, subdir_name):
+    def create_checkpointed_wal_fixture(self, subdir_name, simulate_close_cleanup=False):
         sub_dir = os.path.join(self.directory, subdir_name)
         os.makedirs(sub_dir)
         wal_db = os.path.join(sub_dir, "vehicles.sqlite")
         conn, salt = self.create_seeded_db(wal_db, wal=True)
-        self.add_event(
-            conn,
-            salt,
-            CRIME_SOURCE_ID,
-            SENTINEL_ROW_KEY,
-            address=SENTINEL_BLOCK,
-            latitude=float(SENTINEL_LAT),
-            longitude=float(SENTINEL_LON),
-            description="{} {}".format(SENTINEL_DESC, SENTINEL_VIN),
-            case_key=SENTINEL_CASE,
-        )
-        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
-        conn.close()
+        wal_bytes = b""
+        shm_bytes = b""
+        try:
+            self.add_event(
+                conn,
+                salt,
+                CRIME_SOURCE_ID,
+                SENTINEL_ROW_KEY,
+                address=SENTINEL_BLOCK,
+                latitude=float(SENTINEL_LAT),
+                longitude=float(SENTINEL_LON),
+                description="{} {}".format(SENTINEL_DESC, SENTINEL_VIN),
+                case_key=SENTINEL_CASE,
+            )
+            busy, log_frames, checkpointed_frames = conn.execute(
+                "PRAGMA wal_checkpoint(PASSIVE)"
+            ).fetchone()
+            self.assertEqual(busy, 0)
+            self.assertEqual(log_frames, checkpointed_frames)
+            with open(wal_db + "-wal", "rb") as wal_handle:
+                wal_bytes = wal_handle.read()
+            with open(wal_db + "-shm", "rb") as shm_handle:
+                shm_bytes = shm_handle.read()
+        finally:
+            conn.close()
+            if simulate_close_cleanup:
+                for suffix in ("-wal", "-shm"):
+                    companion = wal_db + suffix
+                    if os.path.exists(companion):
+                        os.remove(companion)
+        for suffix, payload in (("-wal", wal_bytes), ("-shm", shm_bytes)):
+            with open(wal_db + suffix, "wb") as handle:
+                handle.write(payload)
         with open(wal_db, "rb") as handle:
             header = handle.read(100)
         self.assertEqual(header[18:20], b"\x02\x02")
@@ -735,13 +755,17 @@ class SnapshotLayoutSafetyTests(QualityBaseTestCase):
 
     def test_wal_missing_sidecar_variants_refuse_before_connect_and_create_no_files(self):
         variants = (
-            ("wal_no_shm", ("-shm",)),
-            ("shm_no_wal", ("-wal",)),
-            ("neither_companion", ("-wal", "-shm")),
+            ("wal_no_shm", ("-shm",), False),
+            ("shm_no_wal", ("-wal",), False),
+            ("neither_companion", ("-wal", "-shm"), False),
+            ("wal_no_shm_after_close_cleanup", ("-shm",), True),
+            ("neither_after_close_cleanup", ("-wal", "-shm"), True),
         )
-        for name, to_remove in variants:
+        for name, to_remove, simulate_cleanup in variants:
             with self.subTest(variant=name):
-                sub_dir, wal_db = self.create_checkpointed_wal_fixture(name)
+                sub_dir, wal_db = self.create_checkpointed_wal_fixture(
+                    name, simulate_close_cleanup=simulate_cleanup
+                )
                 for suffix in to_remove:
                     os.remove(wal_db + suffix)
 

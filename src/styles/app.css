@@ -15,7 +15,7 @@
   --surface-sunken: #eef0f3;
   --ink: #122b42;
   --ink-2: #3b4f63;
-  --muted: #697887;
+  --muted: #5f6e7f;
   --grid: #e1e0d9;
   --axis: #c3c2b7;
   --border: rgba(18, 43, 66, 0.13);
@@ -528,7 +528,7 @@ a:hover {
 }
 
 .chip[aria-pressed='true'] {
-  background: var(--accent);
+  background: color-mix(in srgb, var(--accent) 82%, black);
   border-color: var(--accent);
   color: #fff;
   font-weight: 600;
@@ -1552,12 +1552,12 @@ input[type='checkbox'] {
 
 .badge--good {
   border-color: color-mix(in srgb, var(--status-good) 50%, transparent);
-  color: color-mix(in srgb, var(--status-good) 78%, var(--ink));
+  color: color-mix(in srgb, var(--status-good) 72%, var(--ink));
 }
 
 .badge--warning {
   border-color: color-mix(in srgb, var(--status-warning) 60%, transparent);
-  color: color-mix(in srgb, var(--status-warning) 55%, var(--ink));
+  color: color-mix(in srgb, var(--status-warning) 48%, var(--ink));
 }
 
 .badge--critical {

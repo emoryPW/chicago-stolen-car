@@ -35,7 +35,6 @@ import os
 import signal
 import sqlite3
 import sys
-from urllib.parse import quote
 from typing import Any, Dict, List, Optional
 
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
@@ -304,35 +303,47 @@ def cmd_traverse(args: argparse.Namespace) -> int:
 
 
 def _read_only_connection(path: str):
-    """The database as a reader: it is never created, never upgraded and never locked.
+    """The database as a reader: it is never created, never upgraded and takes no collector/source lock.
 
     `--dry-run` answers from what is already stored, and the live traversal owns every write
     to this file, so opening it any other way would risk touching a running collector's
     checkpoint to print an estimate.
     """
     absolute = os.path.abspath(path)
-    if not os.path.exists(absolute):
-        raise SystemExit("no database at {}; there is nothing to recheck".format(absolute))
     try:
-        # Percent-encoded, because this is a URI and not a path: an unescaped '#' or '?' in
-        # the operator's path would end it early and open a different file read-only, or
-        # drop the mode and open this one writable.
-        conn = sqlite3.connect("file:{}?mode=ro".format(quote(absolute)), uri=True)
-        # SQLite sets up the WAL index at the first read rather than at the open, so the
-        # sidecar failure below surfaces on a statement and not on connect().
-        conn.execute("SELECT 1").fetchone()
-    except sqlite3.OperationalError as error:
-        # A database in WAL mode needs its -shm sidecar to be opened read-only, and a
-        # read-only connection is not allowed to create one. The file is there and intact;
-        # SQLite still reports only "unable to open database file", which reads like a
-        # missing or corrupt database to whoever followed the operating rule and stopped the
-        # collector first. Say what it actually is, and never quietly reopen this writable to
-        # print an estimate - the live traversal owns every write to it.
+        conn, _ = local_quality._open_snapshot(
+            absolute,
+            local_quality.DEFAULT_BUSY_TIMEOUT_MS,
+            lambda: 0,
+        )
+    except local_quality._QualityAbort as abort:
+        if abort.reason == local_quality.REASON_DATABASE_MISSING:
+            raise SystemExit("no database at {}; there is nothing to recheck".format(absolute))
+        if abort.reason == local_quality.REASON_WAL_SIDECAR_MISSING:
+            # A WAL-format database needs both regular readable -wal and -shm companion files
+            # before a read-only --dry-run open, so preflight refuses before calling SQLite
+            # rather than letting a connect() create sidecars on disk. For offline analysis,
+            # prepare a rollback-format copy; on the live writable database, an explicitly
+            # writable command such as `ingestion status` opens it read-write (though a clean
+            # close may still remove WAL sidecars on platforms that do not persist them).
+            raise SystemExit(
+                "cannot open {} read-only: WAL database is missing a regular readable -wal or "
+                "-shm sidecar, and --dry-run refuses before connecting so it never creates "
+                "companion files. Prepare an offline copy in rollback journal mode "
+                "(PRAGMA journal_mode=DELETE), or on the writable database run an explicitly "
+                "writable command such as `python3 -B -s -m ingestion status --db {}` "
+                "(note that closing the last connection may remove WAL sidecars on some "
+                "platforms).".format(absolute, absolute)
+            )
         raise SystemExit(
-            "cannot open {} read-only: {}. A WAL database needs its -shm sidecar for a "
-            "read-only connection, and --dry-run will not create one. Open it once "
-            "read-write to restore the sidecar - `python3 -B -s -m ingestion status --db "
-            "{}` is enough - and run this again.".format(absolute, error, absolute)
+            "cannot open {} read-only: unreadable, truncated, or inconsistent SQLite database "
+            "header or companion layout ({})".format(absolute, abort.reason)
+        )
+    except sqlite3.Error:
+        raise SystemExit(
+            "cannot open {} read-only: SQLite error while establishing read snapshot".format(
+                absolute
+            )
         )
     conn.row_factory = sqlite3.Row
     return conn
