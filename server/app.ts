@@ -2,13 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
+import { buildAnalysis } from './analysis';
+import { ReadCache } from './cache';
+import { listMapClusters } from './clusters';
 import type { Config } from './config';
 import { readSnapshot } from './db';
-import { ReadCache } from './cache';
 import { buildMeta, buildWarnings, listSources, serializeContext } from './meta';
 import {
   buildFacetWhere,
+  buildSourceFacetWhere,
   buildWhere,
+  bySource,
   byType,
   counting,
   countMapped,
@@ -74,14 +78,16 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
   app.get(
     '/api/summary',
     route((req, res) => {
-      const filters = parseFilters(asQuery(req.query), knownSourceIds());
       const body = readSnapshot(db, () => {
         const now = new Date();
+        const sourceIds = knownSourceIds();
+        const filters = parseFilters(asQuery(req.query), sourceIds);
         const where = buildWhere(filters, filters.view);
         const base = totals(db, where);
         return {
           ...base,
           byType: byType(db, buildFacetWhere(filters, filters.view), filters.types),
+          bySource: bySource(db, buildSourceFacetWhere(filters, filters.view), sourceIds),
           monthly: monthly(db, where, filters, now),
           dateRange: dateBounds(db, where),
           counting: counting(db, filters, filters.view),
@@ -93,15 +99,32 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
   );
 
   app.get(
-    '/api/events',
+    '/api/analysis',
     route((req, res) => {
-      const query = asQuery(req.query);
-      const filters = parseFilters(query, knownSourceIds());
-      const paging = parsePaging(query);
       const body = readSnapshot(db, () => {
         const now = new Date();
+        const sourceIds = knownSourceIds();
+        const filters = parseFilters(asQuery(req.query), sourceIds);
+        return buildAnalysis(db, filters, sourceIds, config, now);
+      }, cache);
+      res.json(body);
+    }),
+  );
+
+  app.get(
+    '/api/events',
+    route((req, res) => {
+      const body = readSnapshot(db, () => {
+        const now = new Date();
+        const query = asQuery(req.query);
+        const sources = listSources(db, config);
+        const filters = parseFilters(
+          query,
+          sources.map((source) => source.id),
+        );
+        const paging = parsePaging(query);
         const where = buildWhere(filters, filters.view);
-        const ctx = serializeContext(listSources(db, config), now);
+        const ctx = serializeContext(sources, now);
         return {
           total: totals(db, where).total,
           limit: paging.limit,
@@ -118,15 +141,18 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
   app.get(
     '/api/map',
     route((req, res) => {
-      const query = asQuery(req.query);
-      const filters = parseFilters(query, knownSourceIds());
-      const { mode, cell } = parseMapParams(query);
       const body = readSnapshot(db, () => {
         const now = new Date();
+        const query = asQuery(req.query);
+        const sources = listSources(db, config);
+        const filters = parseFilters(
+          query,
+          sources.map((source) => source.id),
+        );
+        const { mode, cell, zoom } = parseMapParams(query);
         const where = buildWhere(filters, filters.view);
-        const ctx = serializeContext(listSources(db, config), now);
         // `total` is every matching mapped row; points are an evenly spaced sample of at most
-        // MAP_POINT_LIMIT of them, cells are not sampled.
+        // MAP_POINT_LIMIT of them, cells and clusters are not sampled.
         const total = countMapped(db, where);
         const shared = {
           total,
@@ -143,6 +169,25 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
             cellSize: cell,
           };
         }
+        if (mode === 'clusters') {
+          const clusterResult = listMapClusters(db, where, zoom, total);
+          return {
+            mode,
+            total,
+            truncated: false,
+            points: [],
+            cells: [],
+            clusters: clusterResult.clusters,
+            cellSize: clusterResult.cellSize,
+            requestedCellSize: clusterResult.requestedCellSize,
+            coarsened: clusterResult.coarsened,
+            maxClusters: clusterResult.maxClusters,
+            scope: clusterResult.scope,
+            counting: shared.counting,
+            warnings: shared.warnings,
+          };
+        }
+        const ctx = serializeContext(sources, now);
         return {
           mode,
           ...shared,
@@ -160,14 +205,14 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
   });
 
   // `npm start` serves the built UI next to the API; in dev Vite proxies /api instead.
-  if (fs.existsSync(config.distPath)) {
-    const indexHtml = path.join(config.distPath, 'index.html');
-    app.use(express.static(config.distPath));
-    app.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.method !== 'GET' || !fs.existsSync(indexHtml)) return next();
-      res.sendFile(indexHtml);
-    });
-  }
+  // Mounted unconditionally (after /api routes) so a candidate build directory created after
+  // server startup is served without restarting the process.
+  const indexHtml = path.join(config.distPath, 'index.html');
+  app.use(express.static(config.distPath));
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== 'GET' || !fs.existsSync(indexHtml)) return next();
+    res.sendFile(indexHtml);
+  });
 
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (error instanceof HttpError) {

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { MapPoint, MapResponse } from '../types/api';
+import type { MapCluster, MapPoint, MapResponse } from '../types/api';
 import {
+  clusterPopupRows,
+  clusterPopupTitle,
+  clusterPrimaryType,
+  describeClusterMap,
   describePointSample,
   groupPopupRows,
   groupPopupTitle,
@@ -39,7 +43,7 @@ function response(points: MapPoint[], extra: Partial<MapResponse> = {}): MapResp
     truncated: false,
     points,
     cells: [],
-    counting: 'analytics',
+    counting: { view: 'analytics', unit: 'source_records', suppressed: 0 },
     warnings: [],
     ...extra,
   } as MapResponse;
@@ -81,7 +85,9 @@ describe('describePointSample', () => {
     const points = sample(3000);
     points[1] = { ...points[1], latitude: points[0].latitude, longitude: points[0].longitude };
     const text = describePointSample(response(points, { total: 9000, truncated: true }), 2999);
-    expect(text).toMatch(/They sit on 2,999 distinct positions: .*ringed on the map even when the sample does not draw it/);
+    expect(text).toMatch(
+      /They sit on 2,999 distinct positions: .*ringed on the map even when the sample does not draw it/,
+    );
   });
 
   it('describes grouping on an unsampled map too', () => {
@@ -112,7 +118,11 @@ describe('describePointSample', () => {
 describe('pointDateSpan', () => {
   it('finds the span and counts undated points', () => {
     expect(
-      pointDateSpan([{ occurredAt: '2026-09-27' }, { occurredAt: '2001-01-04T05:00:00' }, { occurredAt: null }]),
+      pointDateSpan([
+        { occurredAt: '2026-09-27' },
+        { occurredAt: '2001-01-04T05:00:00' },
+        { occurredAt: null },
+      ]),
     ).toEqual({ from: '2001-01-04', to: '2026-09-27', undated: 1 });
   });
 });
@@ -149,7 +159,11 @@ describe('groupPopupRows', () => {
   });
 
   it('orders equal counts by code', () => {
-    const rows = groupPopupRows([point({ recordType: 'TOW' }), point({ recordType: 'PVTTOW' })], CATALOG, NAMES);
+    const rows = groupPopupRows(
+      [point({ recordType: 'TOW' }), point({ recordType: 'PVTTOW' })],
+      CATALOG,
+      NAMES,
+    );
     expect(rows.slice(0, 3)).toEqual([
       ['Private tow (PVTTOW)', '1'],
       ['Tow (TOW)', '1'],
@@ -158,7 +172,11 @@ describe('groupPopupRows', () => {
   });
 
   it('says the date is unknown, without an undated row, when no point is dated', () => {
-    const rows = groupPopupRows([point({ occurredAt: null }), point({ occurredAt: null })], CATALOG, NAMES);
+    const rows = groupPopupRows(
+      [point({ occurredAt: null }), point({ occurredAt: null })],
+      CATALOG,
+      NAMES,
+    );
     expect(rows).toContainEqual(['Event dates', 'Date unknown']);
     expect(rows.map((row) => row[0])).not.toContain('No event date');
   });
@@ -170,7 +188,10 @@ describe('groupPopupRows', () => {
       NAMES,
     );
     expect(rows).toContainEqual(['Source', 'Synthetic crimes; Synthetic Find My Car']);
-    expect(rows).toContainEqual(['Location', 'Official block-level coordinates; Approximate block centroid']);
+    expect(rows).toContainEqual([
+      'Location',
+      'Official block-level coordinates; Approximate block centroid',
+    ]);
     expect(rows).toContainEqual(['Block', '001XX W EXAMPLE ST']);
   });
 });
@@ -187,5 +208,70 @@ describe('positionIsDrawn', () => {
     const groups = [{ latitude: 41.88, longitude: -87.63 }];
     expect(positionIsDrawn(groups, 41.88, -87.63)).toBe(true);
     expect(positionIsDrawn(groups, 41.880001, -87.63)).toBe(false);
+  });
+});
+
+describe('clusters mode helpers', () => {
+  const cluster: MapCluster = {
+    key: 'c1',
+    latitude: 41.88,
+    longitude: -87.63,
+    count: 100,
+    byType: [
+      { code: 'STLVEH', count: 75 },
+      { code: 'TOW', count: 25 },
+    ],
+    bySource: [
+      { id: CRIMES, count: 75 },
+      { id: FMC, count: 25 },
+    ],
+  };
+
+  it('detects pure vs mixed clusters', () => {
+    expect(clusterPrimaryType(cluster)).toBeNull();
+    expect(
+      clusterPrimaryType({
+        byType: [
+          { code: 'TOW', count: 10 },
+          { code: 'STLVEH', count: 0 },
+        ],
+      }),
+    ).toBe('TOW');
+  });
+
+  it('formats cluster popup title and composition rows with coarsened disclosure', () => {
+    expect(clusterPopupTitle(100)).toBe('100 mapped records in this area');
+    expect(clusterPopupTitle(1)).toBe('1 mapped record in this area');
+
+    const rows = clusterPopupRows(cluster, 0.02, 0.005, true, CATALOG, NAMES);
+    expect(rows).toEqual([
+      ['Stolen vehicle (STLVEH)', '75 (75.0%)'],
+      ['Tow (TOW)', '25 (25.0%)'],
+      ['Source: Synthetic crimes', '75 (75.0%)'],
+      ['Source: Synthetic Find My Car', '25 (25.0%)'],
+      ['Area centre', '41.8800, -87.6300'],
+      ['Area grid size', '0.02° (coarsened from 0.005°)'],
+    ]);
+  });
+
+  it('describes coarsened and uncoarsened cluster responses', () => {
+    const coarsenedText = describeClusterMap({
+      mode: 'clusters',
+      total: 50000,
+      truncated: false,
+      points: [],
+      cells: [],
+      clusters: [cluster],
+      cellSize: 0.02,
+      requestedCellSize: 0.002,
+      coarsened: true,
+      maxClusters: 1200,
+      scope: 'all_matching_mapped_records',
+      counting: { view: 'analytics', unit: 'source_records', suppressed: 0 },
+      warnings: [],
+    });
+    expect(coarsenedText).toContain('1 aggregate area covering all 50,000 mapped matching records');
+    expect(coarsenedText).toContain('Resolution coarsened from 0.002° to 0.02°');
+    expect(coarsenedText).toContain('Panning the map never changes the active filter scope.');
   });
 });

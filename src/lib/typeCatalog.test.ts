@@ -14,10 +14,14 @@ describe('mergeTypeCatalog', () => {
     expect(codes).toEqual(['TOW', 'STLVEH', 'PVTTOW', 'REPOSS', 'LSTPLT', 'STLPLT']);
   });
 
-  it('keeps unknown codes and flags them', () => {
-    const entry = mergeTypeCatalog(META_TYPES, []).find((candidate) => candidate.code === 'ZZNEW');
+  it('keeps unknown codes from meta, summary, and extraCodes and flags them', () => {
+    const catalog = mergeTypeCatalog(META_TYPES, [], ['CUSTOM99']);
+    const entry = catalog.find((candidate) => candidate.code === 'ZZNEW');
+    const extra = catalog.find((candidate) => candidate.code === 'CUSTOM99');
     expect(entry?.unknown).toBe(true);
     expect(entry?.primary).toBe(false);
+    expect(extra?.unknown).toBe(true);
+    expect(extra?.selectedCount).toBe(0);
   });
 
   it('orders the three colour-carrying types first and unknown codes last', () => {
@@ -32,8 +36,6 @@ describe('mergeTypeCatalog', () => {
     const stolen = catalog.find((entry) => entry.code === 'STLVEH');
     expect(tow?.totalCount).toBe(7);
     expect(tow?.selectedCount).toBe(3);
-    // The summary is loaded and lists every code with matches, so a code it omits
-    // genuinely has zero matches under these filters.
     expect(stolen?.selectedCount).toBe(0);
   });
 
@@ -46,7 +48,6 @@ describe('mergeTypeCatalog', () => {
   it('never invents counts for codes the API did not report', () => {
     const entry = mergeTypeCatalog(null, null).find((candidate) => candidate.code === 'REPOSS');
     expect(entry?.totalCount).toBeNull();
-    // No summary has been loaded at all, so the filtered count really is unknown.
     expect(entry?.selectedCount).toBeNull();
     expect(mergeTypeCatalog([], undefined)[0].selectedCount).toBeNull();
   });

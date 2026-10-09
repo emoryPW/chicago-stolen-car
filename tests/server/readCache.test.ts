@@ -30,6 +30,17 @@ const URLS = [
   '/api/summary?types=STLVEH&from=2026-01-01&to=2026-12-31',
   '/api/summary?q=EXAMPLE',
   `/api/summary?source=${CPD_SOURCE}`,
+  `/api/summary?sources=${CRIME_SOURCE}`,
+  '/api/summary?sources=',
+  '/api/summary?locations=source,block-centroid',
+  '/api/summary?dated=known',
+  '/api/summary?dated=unknown',
+  '/api/analysis',
+  '/api/analysis?view=records',
+  `/api/analysis?sources=${CPD_SOURCE}`,
+  '/api/analysis?sources=',
+  '/api/analysis?locations=unmapped',
+  '/api/analysis?dated=unknown',
   '/api/events',
   '/api/events?view=records&limit=2&offset=1',
   '/api/events?view=records&limit=2&offset=0',
@@ -38,6 +49,8 @@ const URLS = [
   '/api/map?view=records',
   '/api/map?mode=heatmap',
   '/api/map?mode=heatmap&cell=0.01',
+  '/api/map?mode=clusters',
+  '/api/map?mode=clusters&zoom=14',
   `/api/map?source=${CRIME_SOURCE}`,
 ];
 
@@ -251,10 +264,18 @@ describe('read cache and the clock', () => {
     await startBoth();
     let monthly = (await getJson(cached!, '/api/summary')).body.monthly;
     expect(monthly.at(-1)).toEqual({ month: '2026-10', count: 1 });
+    let analysisMonthly = (await getJson(cached!, '/api/analysis')).body.monthly;
+    expect(analysisMonthly.to).toBe('2026-10');
+    expect(analysisMonthly.included).toBe(1);
+    expect(analysisMonthly.excludedOutsideRange).toBe(1);
 
     vi.setSystemTime(new Date('2026-11-01T05:00:30Z')); // 2026-11-01 00:00:30 in Chicago
     monthly = (await getJson(cached!, '/api/summary')).body.monthly;
     expect(monthly.at(-1)).toEqual({ month: '2026-11', count: 1 });
+    analysisMonthly = (await getJson(cached!, '/api/analysis')).body.monthly;
+    expect(analysisMonthly.to).toBe('2026-11');
+    expect(analysisMonthly.included).toBe(2);
+    expect(analysisMonthly.excludedOutsideRange).toBe(0);
     await expectSameAsUncached();
   });
 });

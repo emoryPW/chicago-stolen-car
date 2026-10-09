@@ -70,7 +70,6 @@ const ALL_TYPES = { source: null, types: null };
 describe('uncollectedMonths', () => {
   it('shades every month after the front', () => {
     const band = uncollectedMonths(months('2023-11', 5), [towSource()], ALL_TYPES);
-    // Nov 23, Dec 23, Jan 24 | Feb 24, Mar 24
     expect(band).not.toBeNull();
     expect(band?.fromIndex).toBe(3);
     expect(band?.frontierMonth).toBe('2024-01');
@@ -78,10 +77,7 @@ describe('uncollectedMonths', () => {
     expect(band?.types).toEqual(['TOW', 'PVTTOW']);
   });
 
-  it('leaves the front\'s own month unshaded because it is partly collected', () => {
-    // The front is 17 January; the rest of January is not collected, but the month
-    // already holds real rows, so shading it would overstate the gap. The marker sits
-    // on the boundary instead.
+  it("leaves the front's own month unshaded because it is partly collected", () => {
     const band = uncollectedMonths(['2024-01', '2024-02'], [towSource()], ALL_TYPES);
     expect(band?.fromIndex).toBe(1);
   });
@@ -94,8 +90,6 @@ describe('uncollectedMonths', () => {
   });
 
   it('says nothing about a descending traversal', () => {
-    // "Months after the front are uncollected" is only true ascending; descending it is
-    // exactly backwards, so the band is withheld rather than drawn upside down.
     expect(
       uncollectedMonths(months('2023-11', 5), [towSource({ order: 'newest_first' })], ALL_TYPES),
     ).toBeNull();
@@ -124,10 +118,22 @@ describe('uncollectedMonths', () => {
     ).toBe('2024-02');
   });
 
-  it('is not applicable when the selection is a different source', () => {
+  it('is not applicable when the selection excludes the source via source or sources[]', () => {
     const sources = [source('synthetic-crimes'), towSource()];
     expect(
       uncollectedMonths(months('2023-11', 5), sources, { source: 'synthetic-crimes', types: null }),
+    ).toBeNull();
+    expect(
+      uncollectedMonths(months('2023-11', 5), sources, {
+        sources: ['synthetic-crimes'],
+        types: null,
+      }),
+    ).toBeNull();
+    expect(
+      uncollectedMonths(months('2023-11', 5), sources, {
+        sources: [],
+        types: null,
+      }),
     ).toBeNull();
     expect(
       uncollectedMonths(months('2023-11', 5), sources, {
@@ -135,10 +141,15 @@ describe('uncollectedMonths', () => {
         types: null,
       }),
     ).not.toBeNull();
+    expect(
+      uncollectedMonths(months('2023-11', 5), sources, {
+        sources: ['synthetic-crimes', 'synthetic-vehicle-search'],
+        types: null,
+      }),
+    ).not.toBeNull();
   });
 
   it('is not applicable to stolen-vehicle records, which the backfill does not govern', () => {
-    // STLVEH comes overwhelmingly from the bulk crimes dataset, not from this traversal.
     expect(
       uncollectedMonths(months('2023-11', 5), [towSource()], { source: null, types: ['STLVEH'] }),
     ).toBeNull();
@@ -192,8 +203,6 @@ describe('pendingFront', () => {
   });
 
   it('reports nothing once a separate pass has read that type across every date', () => {
-    // The methodology note's "the collection has not reached them yet" bullet rests on this:
-    // a finished TOW-only pass makes that sentence false while the traversal runs on.
     expect(pendingFront([towSource({ coveredTypes: ['TOW'] })], 'TOW')).toBeNull();
     expect(pendingFront([towSource({ coveredTypes: ['TOW'] })], 'PVTTOW')).not.toBeNull();
   });
@@ -205,8 +214,6 @@ describe('pendingFront', () => {
   });
 
   it('still reports a front whose position is unknown', () => {
-    // No frontier date is not "not running": the bullet must still say the traversal has
-    // not arrived, it just cannot say how far it has got.
     expect(pendingFront([towSource({ frontierDate: null })], 'TOW')).not.toBeNull();
   });
 
@@ -270,10 +277,19 @@ describe('typeLabelList', () => {
 });
 
 /** A traversal that has passed the source's dated records; `loadedTo` is the loaded range end. */
-function pastSource(overrides: Partial<SourceBackfill> = {}, loadedTo: string | null = null): MetaSource {
+function pastSource(
+  overrides: Partial<SourceBackfill> = {},
+  loadedTo: string | null = null,
+): MetaSource {
   return source(
     'synthetic-vehicle-search',
-    { inProgress: true, order: 'oldest_first', frontierDate: '2024-01-17', stage: 'undated', ...overrides },
+    {
+      inProgress: true,
+      order: 'oldest_first',
+      frontierDate: '2024-01-17',
+      stage: 'undated',
+      ...overrides,
+    },
     { loadedDateRange: { from: null, to: loadedTo } },
   );
 }
@@ -290,14 +306,23 @@ describe('a traversal past the dated records', () => {
   });
 
   it('shades months after the front as not collected, never as rising', () => {
-    const band = uncollectedMonths(months('2023-11', 5), [pastSource({ coveredTypes: ['TOW'] })], ALL_TYPES);
+    const band = uncollectedMonths(
+      months('2023-11', 5),
+      [pastSource({ coveredTypes: ['TOW'] })],
+      ALL_TYPES,
+    );
     expect(band).toMatchObject({ fromIndex: 3, frontierMonth: '2024-01', pastDated: true });
     expect(band?.types).toEqual(['TOW', 'PVTTOW']);
   });
 
   it('moves the shading past dated rows a separate read loaded beyond the front', () => {
     const band = uncollectedMonths(months('2023-11', 5), [pastSource({}, '2024-02-20')], ALL_TYPES);
-    expect(band).toMatchObject({ fromIndex: 4, frontierMonth: '2024-02', frontierDate: '2024-02-20', pastDated: true });
+    expect(band).toMatchObject({
+      fromIndex: 4,
+      frontierMonth: '2024-02',
+      frontierDate: '2024-02-20',
+      pastDated: true,
+    });
   });
 
   it('ignores a loaded range that ends before the front', () => {
@@ -306,15 +331,25 @@ describe('a traversal past the dated records', () => {
   });
 
   it('shades from the loaded range alone when there is no frontier', () => {
-    const band = uncollectedMonths(months('2023-11', 5), [pastSource({ frontierDate: null }, '2024-01-05')], ALL_TYPES);
+    const band = uncollectedMonths(
+      months('2023-11', 5),
+      [pastSource({ frontierDate: null }, '2024-01-05')],
+      ALL_TYPES,
+    );
     expect(band).toMatchObject({ fromIndex: 3, frontierMonth: '2024-01' });
-    expect(uncollectedMonths(months('2023-11', 5), [pastSource({ frontierDate: null })], ALL_TYPES)).toBeNull();
+    expect(
+      uncollectedMonths(months('2023-11', 5), [pastSource({ frontierDate: null })], ALL_TYPES),
+    ).toBeNull();
   });
 
   it('shades nothing when the plotted range ends inside the collected months, or for other types', () => {
     expect(uncollectedMonths(months('2023-11', 3), [pastSource()], ALL_TYPES)).toBeNull();
-    expect(uncollectedMonths(months('2023-11', 5), [pastSource()], { source: null, types: ['STLVEH'] })).toBeNull();
-    expect(uncollectedMonths(months('2023-11', 5), [pastSource()], { source: 'elsewhere', types: null })).toBeNull();
+    expect(
+      uncollectedMonths(months('2023-11', 5), [pastSource()], { source: null, types: ['STLVEH'] }),
+    ).toBeNull();
+    expect(
+      uncollectedMonths(months('2023-11', 5), [pastSource()], { source: 'elsewhere', types: null }),
+    ).toBeNull();
   });
 
   it('words the strip from what the traversal did', () => {
@@ -346,12 +381,29 @@ describe('a traversal past the dated records', () => {
 
 describe('runScopeLabel', () => {
   const run = (extra: Record<string, unknown>) =>
-    ({ id: 'SYNTH', status: 'complete', startedAt: null, finishedAt: null, requestedDateRange: null, pageBudget: null, pagesCommitted: null, rowsSeen: null, reason: null, ...extra }) as never;
+    ({
+      id: 'SYNTH',
+      status: 'complete',
+      startedAt: null,
+      finishedAt: null,
+      requestedDateRange: null,
+      pageBudget: null,
+      pagesCommitted: null,
+      rowsSeen: null,
+      reason: null,
+      ...extra,
+    }) as never;
 
   it('labels each scope', () => {
-    expect(runScopeLabel(run({ scope: 'broad', order: 'oldest_first' }))).toBe('whole source, oldest first');
-    expect(runScopeLabel(run({ scope: 'typed', recordType: 'TOW', order: 'newest_first' }))).toBe('Tow only, newest first');
-    expect(runScopeLabel(run({ scope: 'typed', recordType: null, order: null }))).toBe('one record type');
+    expect(runScopeLabel(run({ scope: 'broad', order: 'oldest_first' }))).toBe(
+      'whole source, oldest first',
+    );
+    expect(runScopeLabel(run({ scope: 'typed', recordType: 'TOW', order: 'newest_first' }))).toBe(
+      'Tow only, newest first',
+    );
+    expect(runScopeLabel(run({ scope: 'typed', recordType: null, order: null }))).toBe(
+      'one record type',
+    );
     expect(runScopeLabel(run({ scope: 'typed', recordType: 'ZZTEST' }))).toBe('ZZTEST only');
     expect(runScopeLabel(run({ scope: 'broad', order: null }))).toBe('whole source');
   });

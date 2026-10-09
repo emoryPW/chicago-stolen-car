@@ -1,29 +1,34 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AnalysisPanel from './components/AnalysisPanel';
 import AppHeader from './components/AppHeader';
 import CoverageStrip from './components/CoverageStrip';
 import FilterPanel from './components/FilterPanel';
 import HeadlineStats from './components/HeadlineStats';
 import MapPanel from './components/MapPanel';
 import MethodologyPanel from './components/MethodologyPanel';
-import MonthlyTrend from './components/MonthlyTrend';
 import RecordsTable from './components/RecordsTable';
 import WarningList from './components/WarningList';
 import { useApiResource } from './hooks/useApiResource';
 import { useTheme } from './hooks/useTheme';
 import {
   DEFAULT_FILTERS,
+  activeFilterChips,
   countActiveFilters,
+  describeEmptySelection,
   filterKey,
-  isEmptyTypeSelection,
+  isEmptySelection,
   validateFilters,
 } from './lib/filters';
 import type { Filters } from './lib/filters';
 import { mergeWarnings } from './lib/format';
+import { DEFAULT_ZOOM, clampMapZoom } from './lib/geo';
+import { mergeSourceCatalog, sourceNameMap, sumUndated } from './lib/sources';
 import { mergeTypeCatalog } from './lib/typeCatalog';
-import { sourceNameMap, sumUndated } from './lib/sources';
 import type {
+  AnalysisResponse,
   AtlasEvent,
   EventsResponse,
+  MapCluster,
   MapMode,
   MapResponse,
   MetaResponse,
@@ -35,7 +40,8 @@ export default function App() {
   const { mode: themeMode, theme, setMode: setThemeMode } = useTheme();
 
   const [filters, setFilters] = useState<Filters>({ ...DEFAULT_FILTERS });
-  const [mapMode, setMapMode] = useState<MapMode>('points');
+  const [mapMode, setMapMode] = useState<MapMode>('clusters');
+  const [mapZoom, setMapZoom] = useState<number>(DEFAULT_ZOOM);
   const [cellSize, setCellSize] = useState(0.005);
   const [limit, setLimit] = useState(25);
   const [offset, setOffset] = useState(0);
@@ -49,51 +55,135 @@ export default function App() {
 
   const rangeError = useMemo(() => validateFilters(filters), [filters]);
   const query = useMemo(() => filterKey(filters), [filters]);
-  const emptySelection = isEmptyTypeSelection(filters.types);
+  const emptySelection = isEmptySelection(filters);
+  const emptyReason = useMemo(() => describeEmptySelection(filters), [filters]);
 
   const updateFilters = useCallback((next: Filters) => {
     setFilters(next);
     setOffset(0);
+    setFocus(null);
+  }, []);
+
+  const handleModeChange = useCallback((nextMode: MapMode) => {
+    setMapMode(nextMode);
+    setFocus(null);
+  }, []);
+
+  const handleZoomChange = useCallback((nextZoom: number) => {
+    setMapZoom((current) => {
+      const clamped = clampMapZoom(nextZoom);
+      return current === clamped ? current : clamped;
+    });
   }, []);
 
   const meta = useApiResource<MetaResponse>('/api/meta');
   const summary = useApiResource<SummaryResponse>(rangeError ? null : `/api/summary?${query}`);
+  const analysis = useApiResource<AnalysisResponse>(rangeError ? null : `/api/analysis?${query}`);
   const events = useApiResource<EventsResponse>(
     rangeError ? null : `/api/events?${query}&limit=${limit}&offset=${offset}`,
   );
-  const map = useApiResource<MapResponse>(
-    rangeError
-      ? null
-      : `/api/map?${query}&mode=${mapMode}${mapMode === 'heatmap' ? `&cell=${cellSize}` : ''}`,
-  );
+  const mapUrl = useMemo(() => {
+    if (rangeError) return null;
+    if (mapMode === 'clusters') {
+      return `/api/map?${query}&mode=clusters&zoom=${mapZoom}`;
+    }
+    if (mapMode === 'heatmap') {
+      return `/api/map?${query}&mode=heatmap&cell=${cellSize}`;
+    }
+    return `/api/map?${query}&mode=points`;
+  }, [rangeError, query, mapMode, mapZoom, cellSize]);
+  const map = useApiResource<MapResponse>(mapUrl);
+
+  const extraCodes = useMemo(() => {
+    const codes = new Set<string>(filters.types ?? []);
+    for (const row of analysis.data?.composition ?? []) {
+      codes.add(row.recordType);
+    }
+    return Array.from(codes);
+  }, [filters.types, analysis.data]);
 
   const catalog = useMemo(
-    () => mergeTypeCatalog(meta.data?.types, summary.data?.byType),
+    () => mergeTypeCatalog(meta.data?.types, summary.data?.byType, extraCodes),
+    [meta.data, summary.data, extraCodes],
+  );
+  const sourceCatalog = useMemo(
+    () => mergeSourceCatalog(meta.data?.sources, summary.data?.bySource),
     [meta.data, summary.data],
   );
   const warnings = useMemo(
     () =>
       mergeWarnings(
         summary.data?.warnings,
+        analysis.data?.warnings,
         map.data?.warnings,
         events.data?.warnings,
         meta.data?.warnings,
       ),
-    [summary.data, map.data, events.data, meta.data],
+    [summary.data, analysis.data, map.data, events.data, meta.data],
   );
-  const undatedTotal = useMemo(() => sumUndated(meta.data?.sources ?? []), [meta.data]);
+  const undatedTotal = useMemo(
+    () => sumUndated(meta.data?.sources ?? [], filters),
+    [meta.data, filters],
+  );
   const sourceNames = useMemo(() => sourceNameMap(meta.data?.sources ?? []), [meta.data]);
+  const chips = useMemo(
+    () => activeFilterChips(filters, { catalog, sourceNames }),
+    [filters, catalog, sourceNames],
+  );
 
-  const focusRecord = useCallback((event: AtlasEvent) => {
-    if (event.latitude === null || event.longitude === null) return;
-    setFocus({
-      id: event.id,
-      latitude: event.latitude,
-      longitude: event.longitude,
-      label: event.block ?? event.recordType,
-      nonce: Date.now(),
-    });
-  }, []);
+  const focusNonceRef = useRef(0);
+
+  useEffect(() => {
+    if (
+      rangeError ||
+      map.error ||
+      (map.data !== null && !map.loading && !map.stale && map.data.total === 0)
+    ) {
+      setFocus(null);
+    }
+  }, [rangeError, map.error, map.data, map.loading, map.stale]);
+
+  const focusRecord = useCallback(
+    (event: AtlasEvent) => {
+      if (rangeError || !events.data || events.loading || events.stale || events.error) return;
+      if (event.latitude === null || event.longitude === null) return;
+      if (!events.data.events.some((item) => item.id === event.id)) return;
+      focusNonceRef.current += 1;
+      setFocus({
+        id: event.id,
+        latitude: event.latitude,
+        longitude: event.longitude,
+        label: event.block ?? event.recordType,
+        nonce: Date.now() * 1000 + (focusNonceRef.current % 1000),
+      });
+    },
+    [rangeError, events.data, events.loading, events.stale, events.error],
+  );
+
+  const focusArea = useCallback(
+    (cluster: MapCluster, clusterCellSize: number) => {
+      if (
+        rangeError ||
+        !map.data ||
+        map.loading ||
+        map.stale ||
+        map.error ||
+        map.data.mode !== mapMode
+      ) {
+        return;
+      }
+      focusNonceRef.current += 1;
+      setFocus({
+        id: cluster.key,
+        latitude: cluster.latitude,
+        longitude: cluster.longitude,
+        label: `${cluster.latitude.toFixed(4)}, ${cluster.longitude.toFixed(4)}`,
+        cellSize: clusterCellSize,
+        nonce: Date.now() * 1000 + (focusNonceRef.current % 1000),
+      });
+    },
+    [rangeError, map.data, map.loading, map.stale, map.error, mapMode],
+  );
 
   return (
     <div className="app">
@@ -116,6 +206,7 @@ export default function App() {
           onChange={updateFilters}
           catalog={catalog}
           sources={meta.data?.sources ?? []}
+          sourceCatalog={sourceCatalog}
           today={today}
           open={filtersOpen}
           onClose={() => setFiltersOpen(false)}
@@ -141,6 +232,9 @@ export default function App() {
               error={summary.error}
               onRetry={summary.reload}
               emptySelection={emptySelection}
+              emptyReason={emptyReason}
+              chips={chips}
+              onChangeFilters={updateFilters}
             />
 
             <CoverageStrip
@@ -160,23 +254,31 @@ export default function App() {
             error={map.error}
             onRetry={map.reload}
             mode={mapMode}
-            onModeChange={setMapMode}
+            onModeChange={handleModeChange}
+            zoom={mapZoom}
+            onZoomChange={handleZoomChange}
             cellSize={cellSize}
             onCellSizeChange={setCellSize}
             theme={theme}
             catalog={catalog}
             sourceNames={sourceNames}
             focus={focus}
+            onFocusArea={focusArea}
             unmapped={summary.data?.unmapped ?? 0}
+            emptySelection={emptySelection}
+            emptyReason={emptyReason}
           />
 
-          <MonthlyTrend
-            monthly={summary.data?.monthly ?? []}
-            undated={summary.data?.undated ?? 0}
-            loading={summary.loading}
-            stale={summary.stale}
-            error={summary.error}
+          <AnalysisPanel
+            data={analysis.data}
+            loading={analysis.loading}
+            stale={analysis.stale}
+            error={analysis.error}
+            responseUrl={analysis.responseUrl}
+            onRetry={analysis.reload}
             sources={meta.data?.sources ?? []}
+            sourceNames={sourceNames}
+            catalog={catalog}
             filters={filters}
           />
 
@@ -194,6 +296,7 @@ export default function App() {
             sourceNames={sourceNames}
             onFocusRecord={focusRecord}
             emptySelection={emptySelection}
+            emptyReason={emptyReason}
           />
 
           <MethodologyPanel

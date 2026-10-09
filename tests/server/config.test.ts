@@ -74,6 +74,19 @@ describe('loadConfig reads the environment it is given', () => {
     const config = loadConfig({ DATABASE_PATH: '  data/custom.sqlite ' });
     expect(config.databasePath.endsWith('/data/custom.sqlite')).toBe(true);
   });
+
+  it('defaults DIST_PATH to dist and resolves custom relative or absolute paths', () => {
+    expect(loadConfig({}).distPath.endsWith('/dist')).toBe(true);
+    expect(loadConfig({ DIST_PATH: '   ' }).distPath.endsWith('/dist')).toBe(true);
+    expect(
+      loadConfig({ DIST_PATH: '  data/research/candidate-build ' }).distPath.endsWith(
+        '/data/research/candidate-build',
+      ),
+    ).toBe(true);
+    expect(loadConfig({ DIST_PATH: '/tmp/isolated-preview-dist' }).distPath).toBe(
+      '/tmp/isolated-preview-dist',
+    );
+  });
 });
 
 describe('public run reason allowlist', () => {

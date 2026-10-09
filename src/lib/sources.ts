@@ -1,4 +1,9 @@
-import type { MetaSource, SourceStatus } from '../types/api';
+import type {
+  MetaSource,
+  SourceCount,
+  SourceFilterSelection,
+  SourceStatus,
+} from '../types/api';
 import { backfillDetail, backfillRunNote, runScopeLabel } from './backfill';
 import { formatCount, formatDateRange, formatEventDate, formatUtcTimestamp } from './format';
 
@@ -11,13 +16,6 @@ export interface StatusPresentation {
 /**
  * `ready` means the coverage run finished its last requested bounded scope — never "complete
  * history" and never "current vehicle status" (docs/API.md § meta).
- *
- * These describe the *coverage* run (the latest source-wide run), which is what `status` is
- * derived from, not `latestRun` (the latest run of any scope). A record-type-only pass can be
- * newer than the coverage run, so the older "last run" wording put "Last run failed" on the
- * badge beside a "Latest attempt: running" line on the same card — one card contradicting itself
- * during exactly the TOW-only pass this milestone exists to allow. The card now shows the
- * coverage run as the badge's run and a different, newer run only under its own label.
  */
 export const STATUS_PRESENTATION: Record<SourceStatus, StatusPresentation> = {
   not_imported: {
@@ -72,16 +70,6 @@ export function incompleteSources(sources: MetaSource[]): MetaSource[] {
 
 /**
  * The always-visible coverage sentence.
- *
- * A run still in flight is deliberately kept separate from a partial one. "Partial" means a
- * run stopped short of its scope, so applying that word to a live traversal reads as a
- * finished, gappy import rather than a total that is still climbing — and a reader comparing
- * type counts mid-traversal then has no way to know the smaller ones are simply not loaded yet.
- *
- * The backfill clause is computed from meta's own `backfill` block rather than from the
- * status buckets above, so it survives a chunk that ended failed and a stale heartbeat. Those
- * are the moments the sentence matters most: the status flips, the counts do not, and without
- * it the page silently stops explaining why the tow types are so far apart.
  */
 export function coverageDetail(sources: MetaSource[]): string {
   const incomplete = incompleteSources(sources);
@@ -118,12 +106,32 @@ export function coverageDetail(sources: MetaSource[]): string {
   return parts.join(' ');
 }
 
-export function sumUndated(sources: MetaSource[]): number {
-  return sources.reduce((total, source) => total + (source.undated || 0), 0);
+function sourceIncludedInSelection(
+  sourceId: string,
+  selection: SourceFilterSelection | readonly string[] | string | null | undefined,
+): boolean {
+  if (selection === null || selection === undefined) return true;
+  if (typeof selection === 'string') return selection === sourceId;
+  if (Array.isArray(selection)) return selection.includes(sourceId);
+  const obj = selection as SourceFilterSelection;
+  if (obj.sources !== undefined && obj.sources !== null) return obj.sources.includes(sourceId);
+  if (obj.source) return obj.source === sourceId;
+  return true;
+}
+
+export function sumUndated(
+  sources: readonly MetaSource[],
+  selection?: SourceFilterSelection | readonly string[] | string | null,
+): number {
+  return sources.reduce(
+    (total, source) =>
+      sourceIncludedInSelection(source.id, selection) ? total + (source.undated || 0) : total,
+    0,
+  );
 }
 
 /** Display names for source ids; events carry the id only. */
-export function sourceNameMap(sources: MetaSource[]): Record<string, string> {
+export function sourceNameMap(sources: readonly MetaSource[]): Record<string, string> {
   const names: Record<string, string> = {};
   for (const source of sources) names[source.id] = source.name;
   return names;
@@ -133,8 +141,30 @@ export function sourceName(id: string, names: Record<string, string>): string {
   return names[id] ?? id;
 }
 
-export function sumStale(sources: MetaSource[]): number {
+export function sumStale(sources: readonly MetaSource[]): number {
   return sources.reduce((total, source) => total + (source.staleCount || 0), 0);
+}
+
+export interface SourceCatalogEntry {
+  source: MetaSource;
+  /**
+   * Marginal facet count from `/api/summary.bySource` (applies every filter except source
+   * selection), or null when no summary is loaded.
+   */
+  selectedCount: number | null;
+}
+
+export function mergeSourceCatalog(
+  metaSources: readonly MetaSource[] | null | undefined,
+  summaryBySource: readonly SourceCount[] | null | undefined,
+): SourceCatalogEntry[] {
+  const summaryLoaded = Array.isArray(summaryBySource);
+  const byId = new Map<string, number>();
+  for (const row of summaryBySource ?? []) byId.set(row.id, row.count);
+  return (metaSources ?? []).map((source) => ({
+    source,
+    selectedCount: byId.has(source.id) ? (byId.get(source.id) as number) : summaryLoaded ? 0 : null,
+  }));
 }
 
 export interface SourceCoverageItem {
@@ -149,7 +179,7 @@ export interface SourceCoverageItem {
   loadedThrough: string;
   /** Coverage run status, last completed run timestamp/scope, and backfill state. */
   completion: string;
-  /** Whole-database mapped/unmapped and stored counts for this source. */
+  /** Whole-database mapped/unmapped paired with raw stored count, plus analytics contribution. */
   unmapped: string;
   /** Observation expiry (TTL + stale count) or no-TTL caveat. */
   observationExpiry: string;
@@ -158,11 +188,9 @@ export interface SourceCoverageItem {
 /**
  * Derive source-specific whole-database coverage facts from a `/api/meta` source entry.
  *
- * Counts and dates here describe the entire stored source in the database, never the
- * active filter selection. Crime rows have no operational freshness TTL, so `staleCount`
- * being zero says nothing about whether recent weeks are loaded; Find My Car observations
- * record collector sightings and never establish whether a vehicle is currently missing or
- * held.
+ * Raw metadata mapping counts (`source.mapped`, `source.unmapped`) are paired with
+ * `source.count` (stored raw records), while `source.analyticsCount` is reported
+ * separately as the post-suppression analytics contribution.
  */
 export function describeSourceCoverage(source: MetaSource): SourceCoverageItem {
   const pres = statusPresentation(source.status);
@@ -193,13 +221,13 @@ export function describeSourceCoverage(source: MetaSource): SourceCoverageItem {
   const backfillNote = backfillRunNote(source);
   const completion = `${pres.label} · ${completedClause}${backfillNote ? ` · ${backfillNote}` : ''}`;
 
-  const rawDiff =
-    source.count !== source.analyticsCount
-      ? `, ${formatCount(source.count)} stored raw`
-      : '';
+  const analyticsClause =
+    source.analyticsCount !== source.count
+      ? `; ${formatCount(source.analyticsCount)} in analytics after suppression`
+      : `; ${formatCount(source.analyticsCount)} in analytics`;
   const unmapped = `${formatCount(source.unmapped)} unmapped of ${formatCount(
-    source.analyticsCount,
-  )} in analytics (${formatCount(source.mapped)} mapped${rawDiff})`;
+    source.count,
+  )} stored records (${formatCount(source.mapped)} mapped${analyticsClause})`;
 
   const ttlSeconds = source.freshnessTtlSeconds;
   const staleCount = source.staleCount || 0;

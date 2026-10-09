@@ -1,25 +1,10 @@
 /**
  * Why the loaded counts of undated Find My Car records are not their size, as pure functions
  * over `/api/meta`.
- *
- * In Find My Car almost only tows carry a tow date (docs/SOURCES.md, "Only TOW and PVTTOW carry
- * event dates"). Read oldest first, the source lists every undated record after all its dated
- * ones, so its repossessions, plate reports, own stolen-vehicle rows and unconfirmed codes sit
- * in the end an unfinished traversal has barely read. Their loaded counts then measure
- * collection, not how common they are. The old note that stolen-vehicle rows usually have no tow
- * date is true of the source (it is the largest undated type there); what it left out is that the
- * undated end is unread, so a loaded count says what was collected, not what the source holds.
- *
- * The gate is the contract's `backfill.stage` (docs/API.md § Coverage run and `backfill`), not
- * `inProgress`, which is a run-status artefact: `dated` or `undated` means an oldest-first
- * traversal's cursor is inside the source's listing, so the part of the undated end beyond that
- * cursor has not been read. A null stage (an older API, or a legacy cursor that cannot say)
- * gives no hint rather than a guess. None of the wording uses a quantifier such as "most", which
- * the tail pass itself would make false part-way through, and none carries a figure that is only
- * true today.
  */
 
-import type { MetaSource, MetaType } from '../types/api';
+import type { MetaSource, MetaType, SourceFilterSelection } from '../types/api';
+import { effectiveSources, isSourceSelected } from './filters';
 import { formatCount } from './format';
 
 /** Find My Car's dated types; every other type there almost never carries a tow date. */
@@ -42,23 +27,41 @@ export const DATED_TYPES_NOTE =
 export const UNDATED_TAIL_COUNT_NOTE =
   'Find My Car lists its undated records after all its dated ones, and its oldest-first collection has not finished them, so undated records are only partly loaded.';
 
+export type SourceSelectionInput =
+  | string
+  | null
+  | undefined
+  | readonly string[]
+  | SourceFilterSelection;
+
+function normalizeSelection(input: SourceSelectionInput): SourceFilterSelection | readonly string[] | null {
+  if (input === null || input === undefined) return null;
+  if (typeof input === 'string') return { source: input };
+  return input;
+}
+
+function isOnlySource(input: SourceSelectionInput, sourceId: string): boolean {
+  if (typeof input === 'string') return input === sourceId;
+  const active = effectiveSources(normalizeSelection(input));
+  return active !== null && active.length === 1 && active[0] === sourceId;
+}
+
 /**
  * The source whose oldest-first traversal has not finished its undated end, or null.
  * `selectedSource` is the source filter: one that excludes the source makes the question moot.
  */
 export function unreadUndatedTail(
   sources: readonly MetaSource[],
-  selectedSource: string | null,
+  selectedSource: SourceSelectionInput = null,
 ): MetaSource | null {
+  const normalized = normalizeSelection(selectedSource);
   for (const source of sources) {
     const backfill = source.backfill;
     if (!backfill || backfill.order !== 'oldest_first') continue;
     if (backfill.stage !== 'dated' && backfill.stage !== 'undated') continue;
-    // A finished traversal still reports stage 'undated' (its last page held no dated row), but it
-    // has read the whole listing. A failed or partial run has not, so those keep the hint.
     const run = source.coverageRun;
     if (run && run.status === 'complete' && run.reason === 'traversal_complete') continue;
-    if (selectedSource !== null && selectedSource !== source.id) continue;
+    if (!isSourceSelected(normalized, source.id)) continue;
     return source;
   }
   return null;
@@ -68,11 +71,12 @@ export function unreadUndatedTail(
 export function undatedTailTypes(
   codes: readonly string[],
   tail: MetaSource | null,
-  selectedSource: string | null,
+  selectedSource: SourceSelectionInput = null,
 ): string[] {
   if (!tail) return [];
+  const onlyTail = isOnlySource(selectedSource, tail.id);
   return codes.filter(
-    (code) => !TOW_DATED_TYPES.includes(code) && (code !== SHARED_CODE || selectedSource === tail.id),
+    (code) => !TOW_DATED_TYPES.includes(code) && (code !== SHARED_CODE || onlyTail),
   );
 }
 

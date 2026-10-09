@@ -1,21 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
   boundsOf,
+  canFitClusterLabel,
   cellBounds,
   cellCenter,
   cellSizeMeters,
+  clampMapZoom,
+  clusterBubbleRadius,
+  clusterHaloRadius,
+  clusterHitRadius,
+  clusterSizeLegend,
+  createZoomReporter,
   describeCellSize,
   groupByPosition,
   isMappable,
   locationMethodLabel,
   markerRadius,
   UNMAPPED_REASONS,
+  zoomRequestedCellSize,
 } from './geo';
 
 const CELL = { latitude: 41.88, longitude: -87.63, count: 25 };
 
 describe('cellBounds', () => {
-  // server/query.ts publishes (gridIndex + 0.5) * cell, i.e. the cell centre.
   it('spans the published centre plus and minus half a cell', () => {
     const [[south, west], [north, east]] = cellBounds(CELL, 0.005);
     expect(south).toBeCloseTo(41.8775, 9);
@@ -137,5 +144,98 @@ describe('markerRadius', () => {
     expect(markerRadius(4)).toBeCloseTo(8, 5);
     expect(markerRadius(1000)).toBe(12);
     for (let n = 1; n < 200; n += 1) expect(markerRadius(n + 1)).toBeGreaterThanOrEqual(markerRadius(n));
+  });
+});
+
+describe('cluster zoom bands and quantitative bubble geometry', () => {
+  it('clamps zoom to integer 0..19 and maps zoom bands to requested grid sizes', () => {
+    expect(clampMapZoom(-3)).toBe(0);
+    expect(clampMapZoom(25)).toBe(19);
+    expect(clampMapZoom(11.4)).toBe(11);
+    expect(clampMapZoom(Number.NaN)).toBe(11);
+
+    expect(zoomRequestedCellSize(0)).toBe(0.05);
+    expect(zoomRequestedCellSize(8)).toBe(0.05);
+    expect(zoomRequestedCellSize(9)).toBe(0.02);
+    expect(zoomRequestedCellSize(10)).toBe(0.02);
+    expect(zoomRequestedCellSize(11)).toBe(0.01);
+    expect(zoomRequestedCellSize(12)).toBe(0.01);
+    expect(zoomRequestedCellSize(13)).toBe(0.005);
+    expect(zoomRequestedCellSize(14)).toBe(0.005);
+    expect(zoomRequestedCellSize(15)).toBe(0.002);
+    expect(zoomRequestedCellSize(19)).toBe(0.002);
+  });
+
+  it('preserves exact area proportionality r = 28 * sqrt(count / maxCount) separately from hit targets', () => {
+    const maxCount = 400;
+    const rMax = clusterBubbleRadius(400, maxCount);
+    const rQuarter = clusterBubbleRadius(100, maxCount);
+    const rOne = clusterBubbleRadius(1, maxCount);
+
+    expect(rMax).toBe(28);
+    expect(rQuarter).toBe(14);
+    expect(rOne).toBeCloseTo(1.4, 6);
+    expect((rQuarter ** 2) / (rMax ** 2)).toBeCloseTo(100 / 400, 9);
+    expect((rOne ** 2) / (rMax ** 2)).toBeCloseTo(1 / 400, 9);
+    expect(clusterBubbleRadius(0, maxCount)).toBe(0);
+
+    // Hit target is kept separate and guarantees >= 24px diameter (radius >= 12).
+    expect(clusterHitRadius(rOne) * 2).toBeGreaterThanOrEqual(24);
+    expect(clusterHitRadius(rMax)).toBeGreaterThan(rMax);
+    expect(clusterHaloRadius(rOne)).toBeGreaterThan(rOne);
+  });
+
+  it('checks whether an exact count label fits inside the visible bubble', () => {
+    expect(canFitClusterLabel(1.4, '1')).toBe(false);
+    expect(canFitClusterLabel(14, '100')).toBe(true);
+    expect(canFitClusterLabel(14, '123,456')).toBe(false);
+    expect(canFitClusterLabel(28, '1,420')).toBe(true);
+  });
+
+  it('produces ascending size legend stops', () => {
+    expect(clusterSizeLegend(0)).toEqual([]);
+    const stops = clusterSizeLegend(400);
+    expect(stops.map((s) => s.count)).toEqual([1, 100, 400]);
+    expect(stops[2].radius).toBe(28);
+  });
+
+  it('clamps observed zoom, deduplicates synchronous and re-entrant fallback reports, and reports delayed animated zoom completion', () => {
+    const reported: number[] = [];
+    const reporter = createZoomReporter((z) => {
+      reported.push(z);
+      // Simulate a synchronous re-entrant read during zoom notification.
+      reporter.report(z);
+    }, 11);
+
+    expect(reporter.lastZoom()).toBe(11);
+
+    // Unchanged zoom (including fractional rounding to 11 or NaN fallback to 11) never notifies.
+    expect(reporter.report(11)).toBe(11);
+    expect(reporter.report(11.3)).toBe(11);
+    expect(reporter.report(Number.NaN)).toBe(11);
+    expect(reported).toEqual([]);
+
+    // Synchronous zoomend + immediate fallback read after fitBounds/setView notifies once.
+    expect(reporter.report(14.8)).toBe(15);
+    expect(reporter.report(15)).toBe(15);
+    expect(reported).toEqual([15]);
+
+    // Clamping at boundaries 0..19.
+    expect(reporter.report(-4)).toBe(0);
+    expect(reporter.report(0)).toBe(0);
+    expect(reporter.report(24)).toBe(19);
+    expect(reporter.report(19)).toBe(19);
+    expect(reported).toEqual([15, 0, 19]);
+
+    // Resetting to 11 for a new map lifecycle, then simulating animated setView (11 -> 14):
+    // immediate read during animation still observes 11, then zoomend observes 14.
+    reporter.reset(11);
+    expect(reporter.lastZoom()).toBe(11);
+    expect(reporter.report(11)).toBe(11);
+    expect(reported).toEqual([15, 0, 19]);
+
+    expect(reporter.report(14)).toBe(14);
+    expect(reporter.report(14)).toBe(14);
+    expect(reported).toEqual([15, 0, 19, 14]);
   });
 });

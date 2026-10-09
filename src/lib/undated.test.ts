@@ -10,7 +10,12 @@ import {
 } from './undated';
 
 // Synthetic fixtures only.
-const NO_BACKFILL: SourceBackfill = { inProgress: false, order: null, frontierDate: null, coveredTypes: [] };
+const NO_BACKFILL: SourceBackfill = {
+  inProgress: false,
+  order: null,
+  frontierDate: null,
+  coveredTypes: [],
+};
 const ASCENDING: SourceBackfill = {
   inProgress: true,
   order: 'oldest_first',
@@ -46,9 +51,11 @@ const CRIMES = source('crimes', NO_BACKFILL);
 const CODES = ['TOW', 'PVTTOW', 'STLVEH', 'REPOSS', 'CTYTAG'];
 
 describe('unreadUndatedTail', () => {
-  it('returns the traversing source for every source and for its own filter', () => {
+  it('returns the traversing source for every source and for its own filter (string or sources array)', () => {
     expect(unreadUndatedTail([CRIMES, TAIL], null)).toBe(TAIL);
     expect(unreadUndatedTail([CRIMES, TAIL], 'cpd')).toBe(TAIL);
+    expect(unreadUndatedTail([CRIMES, TAIL], { sources: ['cpd'] })).toBe(TAIL);
+    expect(unreadUndatedTail([CRIMES, TAIL], { sources: ['crimes', 'cpd'] })).toBe(TAIL);
   });
 
   it('is gated on stage, so a failed or finished run status still warns', () => {
@@ -61,12 +68,21 @@ describe('unreadUndatedTail', () => {
   it('warns for a failed or partial run at stage undated, and is silent once the traversal completed', () => {
     const withRun = (status: string, reason: string | null) =>
       ({ ...source('cpd', ASCENDING), coverageRun: { id: 'r', status, reason } }) as unknown as MetaSource;
-    for (const [status, reason] of [['failed', 'error'], ['partial', 'page_budget'], ['running', null]] as const) {
+    for (const [status, reason] of [
+      ['failed', 'error'],
+      ['partial', 'page_budget'],
+      ['running', null],
+    ] as const) {
       const s = withRun(status, reason);
       expect(unreadUndatedTail([s], null)).toBe(s);
     }
     const complete = withRun('complete', 'traversal_complete');
-    expect(unreadUndatedTail([{ ...complete, backfill: { ...ASCENDING, inProgress: false } } as MetaSource], null)).toBeNull();
+    expect(
+      unreadUndatedTail(
+        [{ ...complete, backfill: { ...ASCENDING, inProgress: false } } as MetaSource],
+        null,
+      ),
+    ).toBeNull();
     expect(unreadUndatedTail([complete], null)).toBeNull();
   });
 
@@ -75,18 +91,29 @@ describe('unreadUndatedTail', () => {
     expect(unreadUndatedTail([source('cpd', { ...ASCENDING, stage: undefined })], null)).toBeNull();
   });
 
-  it('says nothing for another order, no backfill, another source or a missing block', () => {
+  it('says nothing for another order, no backfill, another source, empty sources[] or a missing block', () => {
     expect(unreadUndatedTail([source('cpd', { ...ASCENDING, order: 'newest_first' })], null)).toBeNull();
     expect(unreadUndatedTail([source('cpd', { ...ASCENDING, order: null })], null)).toBeNull();
     expect(unreadUndatedTail([CRIMES, TAIL], 'crimes')).toBeNull();
+    expect(unreadUndatedTail([CRIMES, TAIL], { sources: ['crimes'] })).toBeNull();
+    expect(unreadUndatedTail([CRIMES, TAIL], { sources: [] })).toBeNull();
     expect(unreadUndatedTail([source('cpd', undefined)], null)).toBeNull();
   });
 });
 
 describe('undatedTailTypes', () => {
-  it('marks the undated types, and STLVEH only when the source filter is that source', () => {
+  it('marks the undated types, and STLVEH only when the source filter is that source alone', () => {
     expect(undatedTailTypes(CODES, TAIL, null)).toEqual(['REPOSS', 'CTYTAG']);
     expect(undatedTailTypes(CODES, TAIL, 'cpd')).toEqual(['STLVEH', 'REPOSS', 'CTYTAG']);
+    expect(undatedTailTypes(CODES, TAIL, { sources: ['cpd'] })).toEqual([
+      'STLVEH',
+      'REPOSS',
+      'CTYTAG',
+    ]);
+    expect(undatedTailTypes(CODES, TAIL, { sources: ['crimes', 'cpd'] })).toEqual([
+      'REPOSS',
+      'CTYTAG',
+    ]);
     expect(undatedTailTypes(CODES, null, null)).toEqual([]);
   });
 });

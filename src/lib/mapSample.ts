@@ -1,17 +1,15 @@
 /**
- * The points layer in words: how much of the selection the markers are, and what one marker
- * holds. Every figure comes from the map response itself (`truncated`, `total` and the points),
- * and none restates how the server picks its sample, so the wording cannot drift from the rule.
- *
- * Above its point cap the API returns a sample of the matching rows, not all of them
- * (docs/API.md § GET /api/map). The footnote used to say only "server point cap", which hid
- * which part of the selection the markers were.
+ * Map modes in words:
+ *  - Areas (`mode=clusters`): full-population area aggregates with exact type/source composition
+ *    and explicit coarsening disclosures;
+ *  - Points (`mode=points`): legacy 3,000-row sample with explicit sample/date-span disclosures;
+ *  - Count grid (`mode=heatmap`): full-population grid cells.
  */
 
-import type { MapPoint, MapResponse } from '../types/api';
+import type { MapCluster, MapPoint, MapResponse } from '../types/api';
 import { formatCount, formatDateRange, formatEventDate } from './format';
 import type { PositionGroup } from './geo';
-import { locationMethodLabel } from './geo';
+import { describeCellSize, locationMethodLabel } from './geo';
 import { sourceName } from './sources';
 import type { TypeCatalogEntry } from './typeCatalog';
 import { typeLabel } from './typeCatalog';
@@ -115,7 +113,7 @@ function distinct(values: readonly string[]): string[] {
 /** Popup rows for a marker holding several records: types most first, then what they share. */
 export function groupPopupRows(
   points: readonly MapPoint[],
-  catalog: TypeCatalogEntry[],
+  catalog: readonly TypeCatalogEntry[],
   sourceNames: Record<string, string>,
 ): [string, string][] {
   const byType = new Map<string, number>();
@@ -143,4 +141,99 @@ export function groupPopupRows(
     distinct(points.map((point) => locationMethodLabel(point.locationMethod))).join('; '),
   ]);
   return rows;
+}
+
+/**
+ * Single record-type code when an area cluster holds only one type (`count > 0`),
+ * or null when the area mixes multiple record types.
+ */
+export function clusterPrimaryType(cluster: Pick<MapCluster, 'byType'>): string | null {
+  const nonZero = cluster.byType.filter((entry) => entry.count > 0);
+  if (nonZero.length === 1) return nonZero[0].code;
+  return null;
+}
+
+export function clusterPopupTitle(count: number): string {
+  return `${formatCount(count)} mapped ${count === 1 ? 'record' : 'records'} in this area`;
+}
+
+export function formatAreaShare(count: number, total: number): string {
+  if (!Number.isFinite(total) || total <= 0) return 'Not applicable';
+  if (count <= 0) return '0.0%';
+  if (count >= total) return '100.0%';
+  const pct = (count / total) * 100;
+  return pct < 0.05 ? '<0.1%' : `${pct.toFixed(1)}%`;
+}
+
+export function clusterPopupRows(
+  cluster: MapCluster,
+  cellSize: number,
+  requestedCellSize: number | undefined,
+  coarsened: boolean | undefined,
+  catalog: readonly TypeCatalogEntry[],
+  sourceNames: Record<string, string>,
+): [string, string][] {
+  const rows: [string, string][] = [];
+  const sortedTypes = [...cluster.byType]
+    .filter((entry) => entry.count > 0)
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+
+  for (const entry of sortedTypes) {
+    rows.push([
+      `${typeLabel(entry.code, catalog)} (${entry.code})`,
+      `${formatCount(entry.count)} (${formatAreaShare(entry.count, cluster.count)})`,
+    ]);
+  }
+
+  const sortedSources = [...cluster.bySource]
+    .filter((entry) => entry.count > 0)
+    .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id));
+
+  for (const entry of sortedSources) {
+    rows.push([
+      `Source: ${sourceName(entry.id, sourceNames)}`,
+      `${formatCount(entry.count)} (${formatAreaShare(entry.count, cluster.count)})`,
+    ]);
+  }
+
+  rows.push(['Area centre', `${cluster.latitude.toFixed(4)}, ${cluster.longitude.toFixed(4)}`]);
+  const resolutionText =
+    coarsened && requestedCellSize !== undefined && requestedCellSize !== cellSize
+      ? `${cellSize}° (coarsened from ${requestedCellSize}°)`
+      : `${cellSize}°`;
+  rows.push(['Area grid size', resolutionText]);
+  return rows;
+}
+
+/**
+ * Footnote and resolution disclosure for the Areas (`mode=clusters`) map.
+ */
+export function describeClusterMap(data: MapResponse | null): string {
+  if (!data || data.mode !== 'clusters') {
+    return 'Showing all 0 mapped matching records across 0 aggregate areas.';
+  }
+  const clusters = data.clusters ?? [];
+  const cellSize = data.cellSize ?? 0.01;
+  const requested = data.requestedCellSize ?? cellSize;
+  const maxClusters = data.maxClusters ?? 1200;
+  const parts: string[] = [
+    `${formatCount(clusters.length)} aggregate ${
+      clusters.length === 1 ? 'area' : 'areas'
+    } covering all ${formatCount(data.total)} mapped matching records (never a 3,000-record sample).`,
+    `${describeCellSize(cellSize)}.`,
+  ];
+
+  if (data.coarsened && cellSize !== requested) {
+    parts.push(
+      `Resolution coarsened from ${requested}° to ${cellSize}° so the full mapped selection fits within ${formatCount(
+        maxClusters,
+      )} areas without dropping any records; zooming in alone will not produce finer areas while the selected population requires coarsening.`,
+    );
+  }
+
+  parts.push(
+    'Visible circle area encodes record count (radius = 28 × √(count / max)); hit targets and halos are sized separately. Panning the map never changes the active filter scope.',
+  );
+
+  return parts.join(' ');
 }

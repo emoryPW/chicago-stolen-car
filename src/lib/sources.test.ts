@@ -4,6 +4,7 @@ import {
   coverageDetail,
   describeSourceCoverage,
   incompleteSources,
+  mergeSourceCatalog,
   statusPresentation,
   sumStale,
   sumUndated,
@@ -63,14 +64,10 @@ describe('coverageDetail', () => {
     const detail = coverageDetail([source('cpd', 'importing')]);
     expect(detail).toMatch(/still importing/i);
     expect(detail).toMatch(/still rising/i);
-    // "Partial" means a run stopped short of its scope. Saying it of a live traversal would
-    // read as a finished, gappy import instead of a total that is still climbing.
     expect(detail).not.toMatch(/partial/i);
   });
 
   it('warns that per-type counts are provisional while a run is in flight', () => {
-    // The concrete confusion this sentence exists to prevent: comparing a loaded type against
-    // one the traversal has not reached yet and reading the gap as a real-world difference.
     expect(coverageDetail([source('cpd', 'importing')])).toMatch(/per-type counts are provisional/i);
   });
 
@@ -104,9 +101,6 @@ describe('coverageDetail and the backfill front', () => {
   });
 
   it('keeps explaining the backfill when the latest chunk ended failed', () => {
-    // The defect this pins: the explanation used to be keyed on a healthy status, so it
-    // vanished exactly when a chunk failed or the heartbeat went stale — the moment the
-    // type counts look strangest and need it most.
     const detail = coverageDetail([source('cpd', 'failed', { backfill: backfilling() })]);
     expect(detail).toMatch(/Partial import: Source cpd — coverage run failed\./);
     expect(detail).toContain('Collected oldest first, up to Jan 17, 2024');
@@ -147,10 +141,6 @@ describe('source helpers', () => {
   });
 
   it('names the coverage run rather than the last run, which may be a newer scoped pass', () => {
-    // `status` is derived from the source-wide coverage run while `latestRun` is the latest
-    // run of any scope. During a TOW-only pass between blank chunks the two legitimately
-    // disagree, and the old wording put "Last run failed" on the badge beside "Latest
-    // attempt: running" on the same card.
     for (const status of ['ready', 'failed', 'unavailable'] as const) {
       const presentation = statusPresentation(status);
       expect(`${presentation.label} ${presentation.meaning}`).not.toMatch(
@@ -167,16 +157,27 @@ describe('source helpers', () => {
     expect(presentation.tone).toBe('neutral');
   });
 
-  it('sums undated and stale counts across sources, tolerating missing values', () => {
+  it('sums undated and stale counts across sources, respecting source selection when supplied', () => {
     const sources = [
       source('a', 'ready', { undated: 4, staleCount: 2 }),
-      source('b', 'ready', { undated: undefined as unknown as number, staleCount: 3 }),
+      source('b', 'ready', { undated: 9, staleCount: 3 }),
+      source('c', 'ready', { undated: undefined as unknown as number, staleCount: 0 }),
     ];
-    expect(sumUndated(sources)).toBe(4);
+    expect(sumUndated(sources)).toBe(13);
+    expect(sumUndated(sources, { sources: ['a'] })).toBe(4);
+    expect(sumUndated(sources, { sources: [] })).toBe(0);
     expect(sumStale(sources)).toBe(5);
   });
 
-  it('derives source-specific loaded-through, completion, unmapped and observation-expiry details', () => {
+  it('merges source catalog with summary.bySource marginal facet counts', () => {
+    const sources = [source('a', 'ready'), source('b', 'partial')];
+    expect(mergeSourceCatalog(sources, null)[0].selectedCount).toBeNull();
+    const merged = mergeSourceCatalog(sources, [{ id: 'a', count: 42 }]);
+    expect(merged[0].selectedCount).toBe(42);
+    expect(merged[1].selectedCount).toBe(0);
+  });
+
+  it('pairs raw metadata mapping counts with source.count and reports analyticsCount separately', () => {
     const crimes = source('synth-crimes', 'ready', {
       name: 'Synthetic crime reports',
       count: 1200,
@@ -207,7 +208,7 @@ describe('source helpers', () => {
       name: 'Synthetic vehicle search',
       count: 850,
       analyticsCount: 830,
-      mapped: 790,
+      mapped: 810,
       unmapped: 40,
       undated: 15,
       loadedDateRange: { from: '1991-08-29', to: '2026-09-27' },
@@ -238,7 +239,9 @@ describe('source helpers', () => {
     expect(crimeItem.loadedThrough).toContain('Loaded through Sep 21, 2026');
     expect(crimeItem.completion).toContain('Coverage run complete');
     expect(crimeItem.completion).toContain('whole source');
-    expect(crimeItem.unmapped).toBe('12 unmapped of 1,200 in analytics (1,188 mapped)');
+    expect(crimeItem.unmapped).toBe(
+      '12 unmapped of 1,200 stored records (1,188 mapped; 1,200 in analytics)',
+    );
     expect(crimeItem.observationExpiry).toMatch(/stale count of zero does not mean current coverage/i);
 
     expect(fmcItem.loadedThrough).toContain('Loaded through Sep 27, 2026');
@@ -247,7 +250,7 @@ describe('source helpers', () => {
     expect(fmcItem.completion).toContain('Tow only, newest first');
     expect(fmcItem.completion).toContain('dated records read up to Sep 27, 2026');
     expect(fmcItem.unmapped).toBe(
-      '40 unmapped of 830 in analytics (790 mapped, 850 stored raw)',
+      '40 unmapped of 850 stored records (810 mapped; 830 in analytics after suppression)',
     );
     expect(fmcItem.observationExpiry).toContain('810 expired observations (TTL 48 h)');
     expect(fmcItem.observationExpiry).toMatch(

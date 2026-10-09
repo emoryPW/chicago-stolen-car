@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { all, get, num, str } from './db';
 import { CPD_SOURCE_ID, CRIME_SOURCE_ID } from './catalog';
 import { likePattern, MAP_POINT_LIMIT, type Filters, type Paging, type View } from './validate';
+import type { SourceCount } from '../shared/api';
 
 /**
  * Default analytics suppression, expressed once and reused by every endpoint so totals,
@@ -21,6 +22,15 @@ const SUPPRESSED_SQL = `(
      WHERE ck.event_id = e.id AND ck.case_key <> ''
   )
 )`;
+
+/**
+ * Public geography semantics: a row is mapped only when both coordinates are present and its
+ * stored location method is not 'unmapped'. Missing paired coordinates are treated as 'unmapped'.
+ */
+export const MAPPED_SQL =
+  "e.latitude IS NOT NULL AND e.longitude IS NOT NULL AND e.location_method <> 'unmapped'";
+
+export const PUBLIC_LOCATION_METHOD_SQL = `CASE WHEN ${MAPPED_SQL} THEN e.location_method ELSE 'unmapped' END`;
 
 export interface WhereClause {
   sql: string;
@@ -56,13 +66,46 @@ export function buildWhere(filters: Filters, view: View): WhereClause {
     parts.push('e.occurred_date IS NOT NULL AND e.occurred_date <= ?');
     params.push(filters.to);
   }
+
+  const dated = filters.dated ?? 'all';
+  if (dated === 'known') {
+    parts.push('e.occurred_date IS NOT NULL');
+  } else if (dated === 'unknown') {
+    parts.push('e.occurred_date IS NULL');
+  }
+
   if (filters.q) {
     parts.push("e.block IS NOT NULL AND UPPER(e.block) LIKE ? ESCAPE '\\'");
     params.push(likePattern(filters.q));
   }
-  if (filters.source) {
+
+  if (filters.sources !== undefined && filters.sources !== null) {
+    if (filters.sources.length === 0) {
+      parts.push('1 = 0');
+    } else if (filters.sources.length === 1) {
+      parts.push('e.source_id = ?');
+      params.push(filters.sources[0]);
+    } else {
+      parts.push(`e.source_id IN (${filters.sources.map(() => '?').join(', ')})`);
+      params.push(...filters.sources);
+    }
+  } else if (filters.source) {
     parts.push('e.source_id = ?');
     params.push(filters.source);
+  }
+
+  if (filters.locations !== undefined && filters.locations !== null) {
+    if (filters.locations.length === 0) {
+      parts.push('1 = 0');
+    } else if (filters.locations.length === 1) {
+      parts.push(`(${PUBLIC_LOCATION_METHOD_SQL}) = ?`);
+      params.push(filters.locations[0]);
+    } else {
+      parts.push(
+        `(${PUBLIC_LOCATION_METHOD_SQL}) IN (${filters.locations.map(() => '?').join(', ')})`,
+      );
+      params.push(...filters.locations);
+    }
   }
 
   return { sql: parts.join(' AND '), params };
@@ -70,15 +113,24 @@ export function buildWhere(filters: Filters, view: View): WhereClause {
 
 /**
  * Facet counts for the record-type control apply every filter except the type selection,
- * so each type reports what selecting it would return under the current date, source and
- * search filters. Reusing the fully-filtered clause here would report zero for every
- * unchecked type, which reads as "this type holds no records" rather than "you filtered it
- * out" — with one preset selected the sidebar claimed the database held no stolen vehicles.
- * This is the one deliberate exception to the shared-clause rule above; totals, tables, maps
- * and monthly buckets all still use buildWhere so they cannot drift apart.
+ * so each type reports what selecting it would return under the current date, source, location,
+ * datedness and search filters. Reusing the fully-filtered clause here would report zero for
+ * every unchecked type, which reads as "this type holds no records" rather than "you filtered
+ * it out" — with one preset selected the sidebar claimed the database held no stolen vehicles.
+ * This is the deliberate marginal-facet exception to the shared-clause rule above; totals,
+ * tables, maps and monthly buckets all still use buildWhere so they cannot drift apart.
  */
 export function buildFacetWhere(filters: Filters, view: View): WhereClause {
   return buildWhere({ ...filters, types: null }, view);
+}
+
+/**
+ * Marginal facet counts for the source control apply every filter except source selection
+ * (`source` and `sources`), so each registered source reports what selecting it would return
+ * under the remaining type, date, location, datedness and search filters.
+ */
+export function buildSourceFacetWhere(filters: Filters, view: View): WhereClause {
+  return buildWhere({ ...filters, source: null, sources: null }, view);
 }
 
 export interface CountingBlock {
@@ -114,7 +166,7 @@ export function totals(db: DatabaseSync, where: WhereClause): Totals {
   const row = get(
     db,
     `SELECT COUNT(*) AS total,
-            SUM(CASE WHEN e.latitude IS NOT NULL AND e.longitude IS NOT NULL THEN 1 ELSE 0 END) AS mapped,
+            SUM(CASE WHEN ${MAPPED_SQL} THEN 1 ELSE 0 END) AS mapped,
             SUM(CASE WHEN e.occurred_date IS NULL THEN 1 ELSE 0 END) AS undated
        FROM events e
       WHERE ${where.sql}`,
@@ -147,7 +199,33 @@ export function byType(db: DatabaseSync, where: WhereClause, selected: string[] 
     .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
 }
 
-export function dateBounds(db: DatabaseSync, where: WhereClause): { from: string | null; to: string | null } {
+/**
+ * Counts per source. `where` is expected to come from buildSourceFacetWhere, and registered
+ * sources stay present at zero.
+ */
+export function bySource(
+  db: DatabaseSync,
+  where: WhereClause,
+  knownSourceIds: readonly string[],
+): SourceCount[] {
+  const rows = all(
+    db,
+    `SELECT e.source_id AS id, COUNT(*) AS count
+       FROM events e
+      WHERE ${where.sql}
+      GROUP BY e.source_id`,
+    where.params,
+  );
+  const counts = new Map<string, number>();
+  for (const id of knownSourceIds) counts.set(id, 0);
+  for (const row of rows) counts.set(String(row.id), num(row.count));
+  return Array.from(counts.entries()).map(([id, count]) => ({ id, count }));
+}
+
+export function dateBounds(
+  db: DatabaseSync,
+  where: WhereClause,
+): { from: string | null; to: string | null } {
   const row = get(
     db,
     `SELECT MIN(e.occurred_date) AS lo, MAX(e.occurred_date) AS hi
@@ -168,7 +246,7 @@ export function chicagoToday(now: Date = new Date()): string {
   }).format(now);
 }
 
-function nextMonth(month: string): string {
+export function nextMonth(month: string): string {
   const year = Number(month.slice(0, 4));
   const value = Number(month.slice(5, 7));
   return value === 12
@@ -289,7 +367,8 @@ function toPublicEvent(row: Record<string, unknown>, ctx: SerializeContext): Pub
   const lastSeenAt = utc(str(row.lastSeenAt));
   const latitude = row.latitude === null || row.latitude === undefined ? null : Number(row.latitude);
   const longitude = row.longitude === null || row.longitude === undefined ? null : Number(row.longitude);
-  const mapped = latitude !== null && longitude !== null;
+  const method = String(row.locationMethod);
+  const mapped = latitude !== null && longitude !== null && method !== 'unmapped';
   return {
     id: String(row.publicId),
     recordType: String(row.recordType),
@@ -297,7 +376,7 @@ function toPublicEvent(row: Record<string, unknown>, ctx: SerializeContext): Pub
     block: str(row.block),
     latitude: mapped ? latitude : null,
     longitude: mapped ? longitude : null,
-    locationMethod: mapped ? String(row.locationMethod) : 'unmapped',
+    locationMethod: mapped ? method : 'unmapped',
     source,
     description: str(row.description),
     make: str(row.make),
@@ -335,8 +414,6 @@ export interface MapPoint {
   freshness: Freshness;
   overlap: 'matched_crime_case' | 'none';
 }
-
-const MAPPED_SQL = 'e.latitude IS NOT NULL AND e.longitude IS NOT NULL';
 
 export function countMapped(db: DatabaseSync, where: WhereClause): number {
   const row = get(
@@ -422,7 +499,7 @@ export interface MapCell {
  * Grid aggregation over every matching mapped row, not just the 3000 sampled points.
  * FLOOR() is emulated so the query works on SQLite builds without math functions.
  */
-function floorDiv(column: string): string {
+export function floorDiv(column: string): string {
   return `(CAST(${column} / ? AS INTEGER) - CASE WHEN ${column} < 0 AND ${column} / ? <> CAST(${column} / ? AS INTEGER) THEN 1 ELSE 0 END)`;
 }
 

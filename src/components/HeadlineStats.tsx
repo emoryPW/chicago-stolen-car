@@ -1,4 +1,7 @@
+import { X } from 'lucide-react';
 import type { SummaryResponse } from '../types/api';
+import type { ActiveFilterChip, Filters } from '../lib/filters';
+import { DEFAULT_FILTERS } from '../lib/filters';
 import { formatCount, formatDateRange } from '../lib/format';
 import StateBlock from './StateBlock';
 
@@ -9,6 +12,9 @@ interface HeadlineStatsProps {
   error: string | null;
   onRetry: () => void;
   emptySelection: boolean;
+  emptyReason?: string | null;
+  chips?: ActiveFilterChip[];
+  onChangeFilters?: (next: Filters) => void;
 }
 
 export default function HeadlineStats({
@@ -18,6 +24,9 @@ export default function HeadlineStats({
   error,
   onRetry,
   emptySelection,
+  emptyReason,
+  chips = [],
+  onChangeFilters,
 }: HeadlineStatsProps) {
   if (error) {
     return (
@@ -78,9 +87,14 @@ export default function HeadlineStats({
             </span>
             <span className="headline__sub">
               {emptySelection
-                ? 'No record types are selected.'
+                ? (emptyReason ?? 'No record types are selected.')
                 : `Dated ${formatDateRange(dateRange.from, dateRange.to)}`}
             </span>
+            {stale ? (
+              <span className="updating-pill" role="status">
+                Updating…
+              </span>
+            ) : null}
           </span>
         </div>
 
@@ -110,6 +124,32 @@ export default function HeadlineStats({
           </div>
         </dl>
       </div>
+
+      {chips.length > 0 && onChangeFilters ? (
+        <div className="active-chips" role="group" aria-label="Active filter chips">
+          {chips.map((chip) => (
+            <button
+              key={chip.id}
+              type="button"
+              className="chip chip--active-scope"
+              aria-label={`${chip.removeLabel}: ${chip.label}`}
+              onClick={() => onChangeFilters(chip.nextFilters)}
+            >
+              <span>{chip.label}</span>
+              <X size={12} aria-hidden="true" />
+            </button>
+          ))}
+          {chips.length > 1 ? (
+            <button
+              type="button"
+              className="button button--quiet active-chips__clear"
+              onClick={() => onChangeFilters({ ...DEFAULT_FILTERS })}
+            >
+              Reset filters
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <p className="headline__caveat">
         Counts are <strong>source records</strong>, not unique crimes, vehicles, or current

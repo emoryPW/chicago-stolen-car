@@ -7,11 +7,14 @@ export interface Resource<T> {
   error: string | null;
   /** Loading while a previous successful response is still on screen. */
   stale: boolean;
+  /** The request URL that produced `data`, or null when no response is held. */
+  responseUrl: string | null;
   reload: () => void;
 }
 
 interface InternalState<T> {
   data: T | null;
+  responseUrl: string | null;
   loading: boolean;
   error: string | null;
 }
@@ -21,13 +24,15 @@ interface InternalState<T> {
  *
  * In-flight requests are aborted and out-of-order responses are discarded via a
  * monotonic request id, so a slow earlier filter can never overwrite a newer one.
- * A refetch keeps the previous render on screen (`stale`) instead of blanking the
- * layout; a failure clears the data so stale numbers are never shown beside an error.
+ * A refetch keeps the previous render on screen (`stale`) with its `responseUrl`
+ * instead of blanking the layout; a failure clears the data so stale numbers are
+ * never shown beside an error.
  * `url === null` means "no request is valid right now" (e.g. an invalid date range).
  */
 export function useApiResource<T>(url: string | null): Resource<T> {
   const [state, setState] = useState<InternalState<T>>({
     data: null,
+    responseUrl: null,
     loading: url !== null,
     error: null,
   });
@@ -37,7 +42,7 @@ export function useApiResource<T>(url: string | null): Resource<T> {
   useEffect(() => {
     if (url === null) {
       latestRequest.current += 1;
-      setState({ data: null, loading: false, error: null });
+      setState({ data: null, responseUrl: null, loading: false, error: null });
       return;
     }
 
@@ -45,16 +50,21 @@ export function useApiResource<T>(url: string | null): Resource<T> {
     latestRequest.current = requestId;
     const controller = new AbortController();
 
-    setState((previous) => ({ data: previous.data, loading: true, error: null }));
+    setState((previous) => ({
+      data: previous.data,
+      responseUrl: previous.responseUrl,
+      loading: true,
+      error: null,
+    }));
 
     apiGet<T>(url, controller.signal)
       .then((data) => {
         if (latestRequest.current !== requestId) return;
-        setState({ data, loading: false, error: null });
+        setState({ data, responseUrl: url, loading: false, error: null });
       })
       .catch((error: unknown) => {
         if (isAbort(error) || latestRequest.current !== requestId) return;
-        setState({ data: null, loading: false, error: describeError(error) });
+        setState({ data: null, responseUrl: null, loading: false, error: describeError(error) });
       });
 
     return () => controller.abort();
@@ -62,11 +72,16 @@ export function useApiResource<T>(url: string | null): Resource<T> {
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
+  const isOutdatedUrl = url !== null && state.data !== null && state.responseUrl !== url;
+  const loading = url !== null && (state.loading || isOutdatedUrl);
+  const stale = loading && state.data !== null;
+
   return {
-    data: state.data,
-    loading: state.loading,
-    error: state.error,
-    stale: state.loading && state.data !== null,
+    data: url === null ? null : state.data,
+    loading,
+    error: url === null ? null : state.error,
+    stale,
+    responseUrl: url === null ? null : state.responseUrl,
     reload,
   };
 }

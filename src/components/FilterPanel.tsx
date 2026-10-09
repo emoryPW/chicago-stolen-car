@@ -1,20 +1,38 @@
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { CalendarRange, Search, X } from 'lucide-react';
+import { CalendarRange, MapPin, Search, X } from 'lucide-react';
 import type { MetaSource, ViewMode } from '../types/api';
+import { LOCATION_METHODS } from '../types/api';
 import type { Filters } from '../lib/filters';
 import {
+  DATED_OPTIONS,
   DEFAULT_FILTERS,
+  LOCATION_PRESETS,
+  SOURCE_TYPE_PRESETS,
   TYPE_PRESETS,
+  activeLocationPresetId,
   activePresetId,
+  activeSourceTypePresetId,
+  applyDateBounds,
+  applyDatedFilter,
+  applySourceTypePreset,
+  effectiveSources,
+  isEmptyLocationSelection,
+  isEmptySourceSelection,
   isEmptyTypeSelection,
+  isLocationSelected,
+  isSourceSelected,
   isTypeSelected,
+  toggleLocation,
+  toggleSource,
   toggleType,
 } from '../lib/filters';
 import { DATE_PRESETS, activeDatePresetId, presetWindow } from '../lib/dates';
 import type { TypeCatalogEntry } from '../lib/typeCatalog';
 import { typeStyle } from '../lib/palette';
 import { formatCount } from '../lib/format';
+import { locationMethodLabel } from '../lib/geo';
+import type { SourceCatalogEntry } from '../lib/sources';
 import { statusPresentation } from '../lib/sources';
 import {
   DATED_TYPES_NOTE,
@@ -30,6 +48,7 @@ interface FilterPanelProps {
   onChange: (next: Filters) => void;
   catalog: TypeCatalogEntry[];
   sources: MetaSource[];
+  sourceCatalog?: SourceCatalogEntry[];
   today: Date;
   open: boolean;
   onClose: () => void;
@@ -63,6 +82,7 @@ export default function FilterPanel({
   onChange,
   catalog,
   sources,
+  sourceCatalog,
   today,
   open,
   onClose,
@@ -76,15 +96,24 @@ export default function FilterPanel({
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const wasModalOpenRef = useRef(false);
 
+  const resolvedSourceCatalog: SourceCatalogEntry[] =
+    sourceCatalog ?? sources.map((source) => ({ source, selectedCount: null }));
   const knownCodes = catalog.map((entry) => entry.code);
+  const knownSourceIds = sources.map((source) => source.id);
   const preset = activePresetId(filters.types);
-  const datePreset = activeDatePresetId(filters.from, filters.to, today);
-  const emptySelection = isEmptyTypeSelection(filters.types);
-  const dateFilterActive = Boolean(filters.from || filters.to);
+  const sourceTypePreset = activeSourceTypePresetId(filters);
+  const locationPreset = activeLocationPresetId(filters.locations);
+  const datedMode = filters.dated ?? 'all';
+  const datePreset = activeDatePresetId(filters.from, filters.to, today, datedMode);
+  const emptyTypes = isEmptyTypeSelection(filters.types);
+  const emptySources = isEmptySourceSelection(filters);
+  const emptyLocations = isEmptyLocationSelection(filters.locations);
+  const allSourcesSelected = effectiveSources(filters) === null;
+  const dateFilterActive = Boolean(filters.from || filters.to || datedMode === 'known');
   const tailTypes = new Set(
-    undatedTailTypes(knownCodes, unreadUndatedTail(sources, filters.source), filters.source),
+    undatedTailTypes(knownCodes, unreadUndatedTail(sources, filters), filters),
   );
-  const undatedTailUnread = unreadUndatedTail(sources, null) !== null;
+  const undatedTailUnread = unreadUndatedTail(sources, filters) !== null;
 
   const [query, setQuery] = useState(filters.q);
   const commit = useRef(onChange);
@@ -246,6 +275,91 @@ export default function FilterPanel({
         </div>
       </div>
 
+      <section className="field-group" aria-labelledby="filter-source">
+        <h3 className="field-group__title" id="filter-source">
+          Sources
+        </h3>
+        <div className="preset-row" role="group" aria-label="Source presets">
+          <button
+            type="button"
+            className="chip"
+            aria-pressed={allSourcesSelected}
+            title="Include records from every registered source."
+            onClick={() => update({ source: null, sources: null })}
+          >
+            All sources
+          </button>
+          <button
+            type="button"
+            className="chip"
+            aria-pressed={emptySources}
+            title="Select no sources. The query stays valid and returns nothing."
+            onClick={() => update({ source: null, sources: [] })}
+          >
+            No sources
+          </button>
+          {SOURCE_TYPE_PRESETS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="chip"
+              aria-pressed={sourceTypePreset === item.id}
+              title={item.description}
+              onClick={() => onChange(applySourceTypePreset(filters, item.id))}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {resolvedSourceCatalog.length === 0 ? (
+          <p className="field-note">No sources reported by the API yet.</p>
+        ) : (
+          <ul className="type-list">
+            {resolvedSourceCatalog.map(({ source, selectedCount }) => {
+              const checked = isSourceSelected(filters, source.id);
+              const pres = statusPresentation(source.status);
+              return (
+                <li key={source.id}>
+                  <label className="type-option type-option--source">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        update({
+                          source: null,
+                          sources: toggleSource(
+                            filters.sources,
+                            source.id,
+                            knownSourceIds,
+                            filters.source,
+                          ),
+                        })
+                      }
+                    />
+                    <span className="type-option__text">
+                      <span className="type-option__label">{source.name}</span>
+                      <span className="type-option__code">
+                        {source.id} · {pres.label}
+                      </span>
+                    </span>
+                    <span className="type-option__count" aria-hidden={selectedCount === null}>
+                      {selectedCount === null ? '—' : formatCount(selectedCount)}
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        <p className="field-note">
+          Counts apply your type, date, geography and search filters but ignore source selection, so
+          an unchecked source shows what ticking it would add. Crime reports (STLVEH) and Find My
+          Car tows (TOW, PVTTOW) presets change only source and record type.
+          {emptySources ? ' No sources are selected, so no records match.' : ''}
+        </p>
+      </section>
+
       <section className="field-group" aria-labelledby="filter-types">
         <h3 className="field-group__title" id="filter-types">
           Record types
@@ -266,7 +380,7 @@ export default function FilterPanel({
           <button
             type="button"
             className="chip"
-            aria-pressed={emptySelection}
+            aria-pressed={emptyTypes}
             title="Select no record types. The query stays valid and returns nothing."
             onClick={() => update({ types: [] })}
           >
@@ -312,10 +426,62 @@ export default function FilterPanel({
           })}
         </ul>
         <p className="field-note">
-          Counts apply your date, source and search filters but ignore this selection, so an
-          unchecked type shows what ticking it would add.{' '}
-          {emptySelection ? 'No types are selected, so no records match.' : null}
+          Counts apply your date, source, geography and search filters but ignore this selection, so
+          an unchecked type shows what ticking it would add.{' '}
+          {emptyTypes ? 'No types are selected, so no records match.' : null}
           {tailTypes.size > 0 ? ` ${UNDATED_TAIL_TYPE_NOTE}` : null}
+        </p>
+      </section>
+
+      <section className="field-group" aria-labelledby="filter-locations">
+        <h3 className="field-group__title" id="filter-locations">
+          <MapPin size={14} aria-hidden="true" /> Geography provenance
+        </h3>
+        <div className="preset-row" role="group" aria-label="Geography presets">
+          {LOCATION_PRESETS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="chip"
+              aria-pressed={locationPreset === item.id}
+              title={item.description}
+              onClick={() =>
+                update({
+                  locations: item.locations === null ? null : [...item.locations],
+                })
+              }
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <ul className="type-list">
+          {LOCATION_METHODS.map((method) => {
+            const checked = isLocationSelected(filters.locations, method);
+            return (
+              <li key={method}>
+                <label className="type-option type-option--location">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() =>
+                      update({ locations: toggleLocation(filters.locations, method) })
+                    }
+                  />
+                  <span className="type-option__text">
+                    <span className="type-option__label">{locationMethodLabel(method)}</span>
+                    <span className="type-option__code">{method}</span>
+                  </span>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+        <p className="field-note">
+          Describes public coordinate provenance (publisher block coordinates, local hundred-block
+          centroid, or not mapped), not location accuracy or current vehicle status.
+          {emptyLocations ? ' No location methods are selected, so no records match.' : ''}
         </p>
       </section>
 
@@ -323,6 +489,21 @@ export default function FilterPanel({
         <h3 className="field-group__title" id="filter-dates">
           <CalendarRange size={14} aria-hidden="true" /> Event date
         </h3>
+        <div className="preset-row" role="group" aria-label="Event date presence">
+          {DATED_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              className="chip"
+              aria-pressed={datedMode === option.value}
+              title={option.hint}
+              onClick={() => onChange(applyDatedFilter(filters, option.value))}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+
         <div className="preset-row" role="group" aria-label="Date range presets">
           {DATE_PRESETS.map((item) => (
             <button
@@ -331,7 +512,11 @@ export default function FilterPanel({
               className="chip"
               aria-pressed={datePreset === item.id}
               title={item.hint}
-              onClick={() => update(presetWindow(item.years, today))}
+              onClick={() =>
+                onChange(
+                  applyDateBounds(filters, presetWindow(item.years, today), item.years === null),
+                )
+              }
             >
               {item.label}
             </button>
@@ -344,7 +529,9 @@ export default function FilterPanel({
               type="date"
               value={filters.from ?? ''}
               max={filters.to ?? undefined}
-              onChange={(event) => update({ from: event.target.value || null })}
+              onChange={(event) =>
+                onChange(applyDateBounds(filters, { from: event.target.value || null }))
+              }
             />
           </label>
           <label className="field">
@@ -353,7 +540,9 @@ export default function FilterPanel({
               type="date"
               value={filters.to ?? ''}
               min={filters.from ?? undefined}
-              onChange={(event) => update({ to: event.target.value || null })}
+              onChange={(event) =>
+                onChange(applyDateBounds(filters, { to: event.target.value || null }))
+              }
             />
           </label>
         </div>
@@ -363,39 +552,18 @@ export default function FilterPanel({
           </p>
         ) : null}
         <p className="field-note">
-          {dateFilterActive
-            ? `A date filter excludes every record with no known event date${
-                undatedTotal > 0
-                  ? ` — ${formatCount(undatedTotal)} loaded ${
-                      undatedTotal === 1 ? 'record has' : 'records have'
-                    } none`
-                  : ''
-              }. ${DATED_TYPES_NOTE}${undatedTailUnread ? ` ${UNDATED_TAIL_COUNT_NOTE}` : ''}`
-            : 'No date bounds: records without an event date stay visible. This is the default so undated rows are never hidden.'}
+          {datedMode === 'unknown'
+            ? 'Showing only records with no recorded event date. Entering a start or end date switches to Known date only.'
+            : dateFilterActive
+              ? `A date filter excludes every record with no known event date${
+                  undatedTotal > 0
+                    ? ` — ${formatCount(undatedTotal)} loaded ${
+                        undatedTotal === 1 ? 'record has' : 'records have'
+                      } none`
+                    : ''
+                }. ${DATED_TYPES_NOTE}${undatedTailUnread ? ` ${UNDATED_TAIL_COUNT_NOTE}` : ''}`
+              : 'No date bounds: records without an event date stay visible. This is the default so undated rows are never hidden.'}
         </p>
-      </section>
-
-      <section className="field-group" aria-labelledby="filter-source">
-        <h3 className="field-group__title" id="filter-source">
-          Source
-        </h3>
-        <label className="field">
-          <span className="visually-hidden">Source</span>
-          <select
-            value={filters.source ?? ''}
-            onChange={(event) => update({ source: event.target.value || null })}
-          >
-            <option value="">All sources</option>
-            {sources.map((source) => (
-              <option key={source.id} value={source.id}>
-                {source.name} · {statusPresentation(source.status).label}
-              </option>
-            ))}
-          </select>
-        </label>
-        {sources.length === 0 ? (
-          <p className="field-note">No sources reported by the API yet.</p>
-        ) : null}
       </section>
 
       <section className="field-group" aria-labelledby="filter-block">

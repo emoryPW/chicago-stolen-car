@@ -349,11 +349,11 @@ function SourceCard({ source }: { source: MetaSource }) {
 
       <dl className="source-card__grid">
         <div>
-          <dt>Stored records</dt>
+          <dt>Stored records (raw)</dt>
           <dd>{formatCount(source.count)}</dd>
         </div>
         <div>
-          <dt>After suppression</dt>
+          <dt>In analytics (after suppression)</dt>
           <dd>{formatCount(source.analyticsCount)}</dd>
         </div>
         <div>
@@ -361,13 +361,13 @@ function SourceCard({ source }: { source: MetaSource }) {
           <dd>{formatDateRange(source.loadedDateRange.from, source.loadedDateRange.to)}</dd>
         </div>
         <div>
-          <dt>Mapped / unmapped</dt>
+          <dt>Mapped / unmapped (of {formatCount(source.count)} stored)</dt>
           <dd>
             {formatCount(source.mapped)} / {formatCount(source.unmapped)}
           </dd>
         </div>
         <div>
-          <dt>No event date</dt>
+          <dt>No event date (of stored)</dt>
           <dd>{formatCount(source.undated)}</dd>
         </div>
         <div>

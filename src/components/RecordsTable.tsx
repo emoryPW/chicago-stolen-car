@@ -22,6 +22,7 @@ interface RecordsTableProps {
   sourceNames: Record<string, string>;
   onFocusRecord: (event: AtlasEvent) => void;
   emptySelection: boolean;
+  emptyReason?: string | null;
 }
 
 const PAGE_SIZES = [25, 50, 100];
@@ -52,6 +53,7 @@ export default function RecordsTable({
   sourceNames,
   onFocusRecord,
   emptySelection,
+  emptyReason,
 }: RecordsTableProps) {
   const total = data?.total ?? 0;
   const events = data?.events ?? [];
@@ -110,7 +112,7 @@ export default function RecordsTable({
           title="No records match these filters"
           detail={
             emptySelection
-              ? 'No record types are selected. Choose at least one type, or use a preset.'
+              ? `${emptyReason ?? 'No record types are selected.'} Choose at least one option, or use a preset.`
               : 'Nothing in the loaded database matches. Try clearing the date range or the block search, and check the coverage panel for what has actually been imported.'
           }
         />

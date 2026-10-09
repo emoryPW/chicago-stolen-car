@@ -88,10 +88,39 @@ const ENDPOINTS = [
   '/api/meta',
   '/api/summary',
   '/api/summary?view=records',
+  '/api/analysis',
+  '/api/analysis?view=records',
   '/api/events?view=records&limit=100',
   '/api/map',
   '/api/map?mode=heatmap',
+  '/api/map?mode=clusters',
+  '/api/map?mode=clusters&view=records',
   '/api/health',
+];
+
+const PUBLIC_CLUSTER_KEYS = [
+  'key',
+  'latitude',
+  'longitude',
+  'count',
+  'byType',
+  'bySource',
+];
+
+const PUBLIC_ANALYSIS_KEYS = [
+  'scope',
+  'total',
+  'mapped',
+  'unmapped',
+  'dated',
+  'undated',
+  'dateRange',
+  'composition',
+  'mapping',
+  'monthly',
+  'weekday',
+  'counting',
+  'warnings',
 ];
 
 describe('public output allowlist', () => {
@@ -159,5 +188,55 @@ describe('public output allowlist', () => {
     expect(Object.keys(cpd.coverageRun).sort()).toEqual(Object.keys(cpd.latestRun).sort());
     expect(cpd.latestRun.status).toBe('partial');
     expect(cpd.lastCompletedRun).toBeNull();
+  });
+
+  it('exposes only contracted public fields on analysis and cluster responses', async () => {
+    const analysis = await getJson(server, '/api/analysis?view=records');
+    expect(analysis.status).toBe(200);
+    expect(Object.keys(analysis.body).sort()).toEqual([...PUBLIC_ANALYSIS_KEYS].sort());
+    for (const row of analysis.body.composition) {
+      expect(Object.keys(row).sort()).toEqual(['count', 'recordType', 'source']);
+    }
+    for (const row of analysis.body.mapping) {
+      expect(Object.keys(row).sort()).toEqual(['count', 'locationMethod', 'source']);
+    }
+    expect(Object.keys(analysis.body.monthly).sort()).toEqual(
+      ['buckets', 'capMonths', 'excludedOutsideRange', 'excludedUndated', 'from', 'included', 'to'].sort(),
+    );
+    expect(Object.keys(analysis.body.weekday).sort()).toEqual(
+      ['buckets', 'excludedUndated', 'included'].sort(),
+    );
+
+    const clusters = await getJson(server, '/api/map?mode=clusters&view=records');
+    expect(clusters.status).toBe(200);
+    expect(Object.keys(clusters.body).sort()).toEqual(
+      [
+        'mode',
+        'total',
+        'truncated',
+        'points',
+        'cells',
+        'clusters',
+        'cellSize',
+        'requestedCellSize',
+        'coarsened',
+        'maxClusters',
+        'scope',
+        'counting',
+        'warnings',
+      ].sort(),
+    );
+    expect(clusters.body.clusters.length).toBeGreaterThan(0);
+    for (const cluster of clusters.body.clusters) {
+      expect(Object.keys(cluster).sort()).toEqual([...PUBLIC_CLUSTER_KEYS].sort());
+      expect(cluster.key).toMatch(/^grid:\d+(?:\.\d+)?:-?\d+:-?\d+$/);
+      expect(cluster.key).not.toContain('SYNTHETIC');
+      for (const entry of cluster.byType) {
+        expect(Object.keys(entry).sort()).toEqual(['code', 'count']);
+      }
+      for (const entry of cluster.bySource) {
+        expect(Object.keys(entry).sort()).toEqual(['count', 'id']);
+      }
+    }
   });
 });

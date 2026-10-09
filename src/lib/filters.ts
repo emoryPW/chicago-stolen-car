@@ -1,15 +1,28 @@
-import type { ViewMode } from '../types/api';
+import type {
+  DatedFilter,
+  KnownLocationMethod,
+  SourceFilterSelection,
+  ViewMode,
+} from '../types/api';
+import { LOCATION_METHODS, MAX_SOURCES_FILTER } from '../types/api';
+import { formatDateRange } from './format';
+import { locationMethodLabel } from './geo';
+import { sourceName } from './sources';
+import type { TypeCatalogEntry } from './typeCatalog';
+import { OFFICIAL_TYPE_LABELS, typeLabel } from './typeCatalog';
 
 /**
  * The client filter model.
  *
- * `types === null` means "every record type, including codes this build has never
- * seen". `types === []` means "no record types at all" and is sent to the API as an
- * explicitly empty `types=` parameter — per docs/API.md, omitted means all and empty
- * means none, so the two states must never collapse into one.
+ * `types === null`, `sources === null` and `locations === null` mean "every value in
+ * that dimension, including codes this build has never seen". An empty array `[]` means
+ * "explicitly none" and is sent to the API as an empty parameter (`types=`, `sources=`,
+ * `locations=`) — per docs/API.md, omitted means all and empty means none, so the two
+ * states never collapse into one.
  *
- * `from`/`to` default to null: the Atlas shows ALL dates by default so that undated
- * CPD rows stay visible instead of silently vanishing behind a date window.
+ * `from`/`to` default to null and `dated` defaults to `'all'`: the Atlas shows ALL
+ * dates by default so that undated CPD rows stay visible instead of silently vanishing
+ * behind a date window.
  */
 export interface Filters {
   types: string[] | null;
@@ -17,6 +30,9 @@ export interface Filters {
   to: string | null;
   q: string;
   source: string | null;
+  sources?: string[] | null;
+  locations?: KnownLocationMethod[] | null;
+  dated?: DatedFilter;
   view: ViewMode;
 }
 
@@ -26,6 +42,9 @@ export const DEFAULT_FILTERS: Filters = {
   to: null,
   q: '',
   source: null,
+  sources: null,
+  locations: null,
+  dated: 'all',
   view: 'analytics',
 };
 
@@ -70,6 +89,94 @@ export const TYPE_PRESETS: TypePreset[] = [
   },
 ];
 
+export interface SourceTypePreset {
+  id: 'crime-reports' | 'fmc-tows';
+  label: string;
+  sources: string[];
+  types: string[];
+  description: string;
+}
+
+/**
+ * Combined source + record-type presets. Per docs/VISUALIZATION.md, these alter ONLY
+ * their labeled source and record-type dimensions, never date bounds, datedness,
+ * locations, block search or counting view.
+ */
+export const SOURCE_TYPE_PRESETS: SourceTypePreset[] = [
+  {
+    id: 'crime-reports',
+    label: 'Crime reports',
+    sources: ['chicago-crimes'],
+    types: ['STLVEH'],
+    description: 'Selects Chicago crime reports and Stolen vehicle (STLVEH) only.',
+  },
+  {
+    id: 'fmc-tows',
+    label: 'Find My Car tows',
+    sources: ['cpd-find-my-car'],
+    types: ['TOW', 'PVTTOW'],
+    description: 'Selects Find My Car search and Tow + Private tow (TOW, PVTTOW) only.',
+  },
+];
+
+export interface LocationPreset {
+  id: 'all' | 'mapped' | 'unmapped' | 'none';
+  label: string;
+  locations: KnownLocationMethod[] | null;
+  description: string;
+}
+
+export const LOCATION_PRESETS: LocationPreset[] = [
+  {
+    id: 'all',
+    label: 'All locations',
+    locations: null,
+    description: 'Every record regardless of geography provenance, mapped or unmapped.',
+  },
+  {
+    id: 'mapped',
+    label: 'Mapped only',
+    locations: ['source', 'block-centroid'],
+    description: 'Records with official block-level coordinates or an approximate block centroid.',
+  },
+  {
+    id: 'unmapped',
+    label: 'Unmapped only',
+    locations: ['unmapped'],
+    description: 'Records with no mapped coordinates.',
+  },
+  {
+    id: 'none',
+    label: 'None',
+    locations: [],
+    description: 'Select no location methods. The query stays valid and returns nothing.',
+  },
+];
+
+export interface DatedOption {
+  value: DatedFilter;
+  label: string;
+  hint: string;
+}
+
+export const DATED_OPTIONS: DatedOption[] = [
+  {
+    value: 'all',
+    label: 'All dates & undated',
+    hint: 'Includes records with a known event date and records with no event date.',
+  },
+  {
+    value: 'known',
+    label: 'Known date only',
+    hint: 'Excludes records that have no recorded event date.',
+  },
+  {
+    value: 'unknown',
+    label: 'No event date only',
+    hint: 'Only records without an event date. Clears any start or end date bound.',
+  },
+];
+
 function sameCodeSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   const left = [...a].sort();
@@ -77,7 +184,16 @@ function sameCodeSet(a: readonly string[], b: readonly string[]): boolean {
   return left.every((code, index) => code === right[index]);
 }
 
-/** Which preset (if any) exactly describes the current selection. */
+function orderCodes<T extends string>(codes: readonly T[], knownCodes: readonly T[]): T[] {
+  const rank = new Map<string, number>(knownCodes.map((code, index) => [code, index]));
+  return Array.from(new Set(codes)).sort((a, b) => {
+    const ra = rank.get(a) ?? Number.MAX_SAFE_INTEGER;
+    const rb = rank.get(b) ?? Number.MAX_SAFE_INTEGER;
+    return ra === rb ? a.localeCompare(b) : ra - rb;
+  });
+}
+
+/** Which type preset (if any) exactly describes the current type selection. */
 export function activePresetId(types: string[] | null): string | null {
   for (const preset of TYPE_PRESETS) {
     if (preset.types === null) {
@@ -101,7 +217,8 @@ export function isEmptyTypeSelection(types: string[] | null): boolean {
 /**
  * Toggle one code. Expanding a selection back to "everything currently known"
  * returns null (all types) so newly discovered codes keep appearing; unchecking
- * from "all" materialises the known codes minus that one.
+ * from "all" materialises the known codes minus that one. Unknown codes already in
+ * `types` are always preserved.
  */
 export function toggleType(
   types: string[] | null,
@@ -114,13 +231,296 @@ export function toggleType(
   return orderCodes(next, knownCodes);
 }
 
-function orderCodes(codes: string[], knownCodes: readonly string[]): string[] {
-  const rank = new Map(knownCodes.map((code, index) => [code, index]));
-  return [...new Set(codes)].sort((a, b) => {
-    const ra = rank.get(a) ?? Number.MAX_SAFE_INTEGER;
-    const rb = rank.get(b) ?? Number.MAX_SAFE_INTEGER;
-    return ra === rb ? a.localeCompare(b) : ra - rb;
-  });
+/** Effective source selection list (`null` = all, `[]` = none, `[...]` = subset). */
+export function effectiveSources(
+  selection: SourceFilterSelection | readonly string[] | null | undefined,
+): readonly string[] | null {
+  if (selection === null || selection === undefined) return null;
+  if (Array.isArray(selection)) return selection;
+  const obj = selection as SourceFilterSelection;
+  if (obj.sources !== undefined && obj.sources !== null) return obj.sources;
+  if (obj.source) return [obj.source];
+  return null;
+}
+
+export function isSourceSelected(
+  selection: SourceFilterSelection | readonly string[] | null | undefined,
+  sourceId: string,
+): boolean {
+  const active = effectiveSources(selection);
+  return active === null ? true : active.includes(sourceId);
+}
+
+export function isEmptySourceSelection(
+  selection: SourceFilterSelection | readonly string[] | null | undefined,
+): boolean {
+  const active = effectiveSources(selection);
+  return active !== null && active.length === 0;
+}
+
+export function toggleSource(
+  sources: readonly string[] | null | undefined,
+  sourceId: string,
+  knownSourceIds: readonly string[],
+  legacySource: string | null = null,
+): string[] | null {
+  const base =
+    sources !== undefined && sources !== null
+      ? [...sources]
+      : legacySource
+        ? [legacySource]
+        : [...knownSourceIds];
+  const next = base.includes(sourceId)
+    ? base.filter((id) => id !== sourceId)
+    : [...base, sourceId];
+  if (knownSourceIds.length > 0 && sameCodeSet(next, knownSourceIds)) return null;
+  return orderCodes(next, knownSourceIds);
+}
+
+export function applySourceTypePreset(
+  filters: Filters,
+  presetId: SourceTypePreset['id'],
+): Filters {
+  const preset = SOURCE_TYPE_PRESETS.find((item) => item.id === presetId);
+  if (!preset) return filters;
+  return {
+    ...filters,
+    source: null,
+    sources: [...preset.sources],
+    types: [...preset.types],
+  };
+}
+
+export function activeSourceTypePresetId(
+  filters: Pick<Filters, 'source' | 'sources' | 'types'>,
+): SourceTypePreset['id'] | null {
+  const activeSources = effectiveSources(filters);
+  if (activeSources === null || filters.types === null) return null;
+  for (const preset of SOURCE_TYPE_PRESETS) {
+    if (sameCodeSet(activeSources, preset.sources) && sameCodeSet(filters.types, preset.types)) {
+      return preset.id;
+    }
+  }
+  return null;
+}
+
+export function isLocationSelected(
+  locations: readonly KnownLocationMethod[] | null | undefined,
+  method: KnownLocationMethod,
+): boolean {
+  return locations === null || locations === undefined ? true : locations.includes(method);
+}
+
+export function isEmptyLocationSelection(
+  locations: readonly KnownLocationMethod[] | null | undefined,
+): boolean {
+  return Array.isArray(locations) && locations.length === 0;
+}
+
+export function toggleLocation(
+  locations: readonly KnownLocationMethod[] | null | undefined,
+  method: KnownLocationMethod,
+  knownMethods: readonly KnownLocationMethod[] = LOCATION_METHODS,
+): KnownLocationMethod[] | null {
+  const base =
+    locations === null || locations === undefined ? [...knownMethods] : [...locations];
+  const next = base.includes(method)
+    ? base.filter((item) => item !== method)
+    : [...base, method];
+  if (knownMethods.length > 0 && sameCodeSet(next, knownMethods)) return null;
+  return orderCodes(next, knownMethods);
+}
+
+export function activeLocationPresetId(
+  locations: readonly KnownLocationMethod[] | null | undefined,
+): LocationPreset['id'] | null {
+  if (locations === null || locations === undefined) return 'all';
+  if (locations.length === 0) return 'none';
+  if (sameCodeSet(locations, ['source', 'block-centroid'])) return 'mapped';
+  if (sameCodeSet(locations, ['unmapped'])) return 'unmapped';
+  return null;
+}
+
+/**
+ * Selecting `dated = 'unknown'` clears any date bounds; otherwise sets `dated` while
+ * preserving existing bounds.
+ */
+export function applyDatedFilter(filters: Filters, dated: DatedFilter): Filters {
+  if (dated === 'unknown') {
+    return {
+      ...filters,
+      dated: 'unknown',
+      from: null,
+      to: null,
+    };
+  }
+  return {
+    ...filters,
+    dated,
+  };
+}
+
+/**
+ * Entering any date bound selects `dated = 'known'` so `dated=unknown` never conflicts
+ * with a date bound. Clearing bounds via the "All dates" preset resets `dated` to `'all'`.
+ */
+export function applyDateBounds(
+  filters: Filters,
+  bounds: { from?: string | null; to?: string | null },
+  resetDatedWhenCleared = false,
+): Filters {
+  const nextFrom = bounds.from !== undefined ? bounds.from || null : filters.from;
+  const nextTo = bounds.to !== undefined ? bounds.to || null : filters.to;
+  let nextDated: DatedFilter = filters.dated ?? 'all';
+  if (nextFrom || nextTo) {
+    nextDated = 'known';
+  } else if (resetDatedWhenCleared || nextDated === 'unknown') {
+    nextDated = 'all';
+  }
+  return {
+    ...filters,
+    from: nextFrom,
+    to: nextTo,
+    dated: nextDated,
+  };
+}
+
+/** True when any combinable dimension (`types`, `sources`, `locations`) is explicitly empty. */
+export function isEmptySelection(filters: Filters): boolean {
+  return (
+    isEmptyTypeSelection(filters.types) ||
+    isEmptySourceSelection(filters) ||
+    isEmptyLocationSelection(filters.locations)
+  );
+}
+
+export function describeEmptySelection(filters: Filters): string | null {
+  const emptyDimensions: string[] = [];
+  if (isEmptySourceSelection(filters)) emptyDimensions.push('sources');
+  if (isEmptyTypeSelection(filters.types)) emptyDimensions.push('record types');
+  if (isEmptyLocationSelection(filters.locations)) emptyDimensions.push('location methods');
+  if (emptyDimensions.length === 0) return null;
+  if (emptyDimensions.length === 1) {
+    return `No ${emptyDimensions[0]} are selected.`;
+  }
+  return `No ${emptyDimensions.slice(0, -1).join(', ')} or ${emptyDimensions[emptyDimensions.length - 1]} are selected.`;
+}
+
+export interface ActiveFilterChip {
+  id: string;
+  label: string;
+  removeLabel: string;
+  nextFilters: Filters;
+}
+
+/**
+ * Removable scope chips for active filter constraints. Preserves unknown record-type
+ * codes and leaves unrelated filter dimensions intact when removing a chip.
+ */
+export function activeFilterChips(
+  filters: Filters,
+  options: {
+    catalog?: readonly TypeCatalogEntry[];
+    sourceNames?: Record<string, string>;
+  } = {},
+): ActiveFilterChip[] {
+  const { catalog = [], sourceNames = {} } = options;
+  const chips: ActiveFilterChip[] = [];
+
+  const activeSources = effectiveSources(filters);
+  if (activeSources !== null) {
+    const valueText =
+      activeSources.length === 0
+        ? 'None'
+        : activeSources.map((id) => sourceName(id, sourceNames)).join(', ');
+    chips.push({
+      id: 'sources',
+      label: `Sources: ${valueText}`,
+      removeLabel: 'Remove source filter',
+      nextFilters: { ...filters, source: null, sources: null },
+    });
+  }
+
+  if (filters.types !== null) {
+    const valueText =
+      filters.types.length === 0
+        ? 'None'
+        : filters.types
+            .map((code) => {
+              const label = typeLabel(code, [...catalog]);
+              return label === code ? code : `${label} (${code})`;
+            })
+            .join(', ');
+    chips.push({
+      id: 'types',
+      label: `Types: ${valueText}`,
+      removeLabel: 'Remove record type filter',
+      nextFilters: { ...filters, types: null },
+    });
+  }
+
+  if (filters.locations !== undefined && filters.locations !== null) {
+    const locPreset = activeLocationPresetId(filters.locations);
+    const valueText =
+      filters.locations.length === 0
+        ? 'None'
+        : locPreset === 'mapped'
+          ? 'Mapped only'
+          : locPreset === 'unmapped'
+            ? 'Unmapped only'
+            : filters.locations.map((method) => locationMethodLabel(method)).join(', ');
+    chips.push({
+      id: 'locations',
+      label: `Geography: ${valueText}`,
+      removeLabel: 'Remove geography filter',
+      nextFilters: { ...filters, locations: null },
+    });
+  }
+
+  const dated = filters.dated ?? 'all';
+  if (filters.from || filters.to) {
+    chips.push({
+      id: 'dates',
+      label: `Event date: ${formatDateRange(filters.from, filters.to)}`,
+      removeLabel: 'Remove event date filter',
+      nextFilters: { ...filters, from: null, to: null, dated: 'all' },
+    });
+  } else if (dated === 'known') {
+    chips.push({
+      id: 'dates',
+      label: 'Event date: Known date only',
+      removeLabel: 'Remove event date filter',
+      nextFilters: { ...filters, dated: 'all' },
+    });
+  } else if (dated === 'unknown') {
+    chips.push({
+      id: 'dates',
+      label: 'Event date: No event date only',
+      removeLabel: 'Remove event date filter',
+      nextFilters: { ...filters, dated: 'all' },
+    });
+  }
+
+  const trimmedQuery = filters.q.trim();
+  if (trimmedQuery) {
+    chips.push({
+      id: 'q',
+      label: `Block: ${trimmedQuery}`,
+      removeLabel: 'Remove block search filter',
+      nextFilters: { ...filters, q: '' },
+    });
+  }
+
+  if (filters.view !== DEFAULT_FILTERS.view) {
+    chips.push({
+      id: 'view',
+      label: 'View: All source rows',
+      removeLabel: 'Reset counting view to Analytics',
+      nextFilters: { ...filters, view: 'analytics' },
+    });
+  }
+
+  return chips;
 }
 
 /** Client-side guard for states the API answers with 400. */
@@ -129,6 +529,15 @@ export function validateFilters(filters: Filters): string | null {
   if (from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) return 'Start date must be a YYYY-MM-DD date.';
   if (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) return 'End date must be a YYYY-MM-DD date.';
   if (from && to && from > to) return 'The start date is after the end date.';
+  if (filters.dated === 'unknown' && (from || to)) {
+    return 'Records with no event date cannot be combined with a start or end date.';
+  }
+  if (filters.source && filters.sources !== undefined && filters.sources !== null) {
+    return 'Cannot combine single-source and multi-source parameters.';
+  }
+  if (Array.isArray(filters.sources) && filters.sources.length > MAX_SOURCES_FILTER) {
+    return `At most ${MAX_SOURCES_FILTER} sources may be selected.`;
+  }
   return null;
 }
 
@@ -140,7 +549,17 @@ export function buildFilterParams(filters: Filters): URLSearchParams {
   if (filters.to) params.set('to', filters.to);
   const q = filters.q.trim();
   if (q) params.set('q', q);
-  if (filters.source) params.set('source', filters.source);
+  if (filters.sources !== undefined && filters.sources !== null) {
+    params.set('sources', filters.sources.join(','));
+  } else if (filters.source) {
+    params.set('source', filters.source);
+  }
+  if (filters.locations !== undefined && filters.locations !== null) {
+    params.set('locations', filters.locations.join(','));
+  }
+  if (filters.dated && filters.dated !== 'all') {
+    params.set('dated', filters.dated);
+  }
   params.set('view', filters.view);
   return params;
 }
@@ -155,8 +574,18 @@ export function countActiveFilters(filters: Filters): number {
   if (filters.types !== null) active += 1;
   if (filters.from) active += 1;
   if (filters.to) active += 1;
+  if (!filters.from && !filters.to && filters.dated && filters.dated !== 'all') {
+    active += 1;
+  }
   if (filters.q.trim()) active += 1;
-  if (filters.source) active += 1;
+  if ((filters.sources !== undefined && filters.sources !== null) || Boolean(filters.source)) {
+    active += 1;
+  }
+  if (filters.locations !== undefined && filters.locations !== null) {
+    active += 1;
+  }
   if (filters.view !== DEFAULT_FILTERS.view) active += 1;
   return active;
 }
+
+export { OFFICIAL_TYPE_LABELS };

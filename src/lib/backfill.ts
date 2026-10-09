@@ -10,7 +10,8 @@
  * here exists to say so in the places a reader would otherwise draw it.
  */
 
-import type { LatestRun, MetaSource } from '../types/api';
+import type { LatestRun, MetaSource, SourceFilterSelection } from '../types/api';
+import { isSourceSelected } from './filters';
 import { formatEventDate } from './format';
 import { OFFICIAL_TYPE_LABELS } from './typeCatalog';
 
@@ -27,11 +28,13 @@ import { OFFICIAL_TYPE_LABELS } from './typeCatalog';
 export const DATED_TOW_TYPES = ['TOW', 'PVTTOW'] as const;
 
 /** The parts of the filter model this module reads. */
-export interface TypeSelection {
+export interface TypeSelection extends SourceFilterSelection {
   /** Exact source id, or null for every source. */
-  source: string | null;
+  source?: string | null;
+  /** Multi-source selection (`sources=`), null/undefined = all sources, [] = none. */
+  sources?: readonly string[] | null;
   /** null = every record type (including codes this build has never seen); [] = none. */
-  types: string[] | null;
+  types: readonly string[] | null;
 }
 
 export interface BackfillFront {
@@ -82,9 +85,12 @@ export function activeBackfills(sources: readonly MetaSource[]): BackfillFront[]
       frontierDate,
       frontierMonth: frontierDate ? frontierDate.slice(0, 7) : null,
       pastDated,
-      collectedThrough: frontierDate && loaded ? (loaded > frontierDate ? loaded : frontierDate) : (frontierDate ?? loaded),
-      // PVTTOW stayed pending here after the traversal passed the dated records on 2026-09-27,
-      // so a plotted month after the front would have been shaded with "counts there will rise".
+      collectedThrough:
+        frontierDate && loaded
+          ? loaded > frontierDate
+            ? loaded
+            : frontierDate
+          : (frontierDate ?? loaded),
       pendingTypes: pastDated ? [] : DATED_TOW_TYPES.filter((code) => !covered.has(code)),
       coveredTypes,
     });
@@ -143,15 +149,14 @@ export function uncollectedMonths(
   if (filters.types !== null && filters.types.length === 0) return null;
 
   for (const front of activeBackfills(sources)) {
-    if (filters.source !== null && filters.source !== front.source.id) continue;
+    if (!isSourceSelected(filters, front.source.id)) continue;
 
     if (front.pastDated) {
-      // The traversal is past its dated records, so no type is "still rising" through it: but
-      // months after everything the source has collected are empty because nothing was
-      // collected, and drawing them as zero columns would claim that nothing happened.
       if (front.collectedThrough === null) continue;
       const selectedTypes = filters.types;
-      const types = DATED_TOW_TYPES.filter((code) => selectedTypes === null || selectedTypes.includes(code));
+      const types = DATED_TOW_TYPES.filter(
+        (code) => selectedTypes === null || selectedTypes.includes(code),
+      );
       if (types.length === 0) continue;
       const collectedMonth = front.collectedThrough.slice(0, 7);
       const from = months.findIndex((month) => month > collectedMonth);
@@ -172,7 +177,7 @@ export function uncollectedMonths(
     if (types.length === 0) continue;
 
     const fromIndex = months.findIndex((month) => month > (front.frontierMonth as string));
-    if (fromIndex < 0) continue; // the front is at or past the end of the plotted range
+    if (fromIndex < 0) continue;
 
     return {
       fromIndex,
@@ -188,16 +193,7 @@ export function uncollectedMonths(
 
 /**
  * The coverage-strip clause, emitted whenever a backfill is in flight — including
- * when its latest chunk ended failed or its heartbeat went stale. A run that stalls
- * mid-traversal has *more* need of this sentence, not less; keying it on a healthy
- * status is what made the explanation disappear exactly when the numbers looked
- * strangest.
- *
- * Worded for the strip, shorter than the API's warning, but every clause rests on the same
- * published field as server/catalog.ts `cpdBackfillWarning`, `backfill.stage` above all; change
- * both together. Once past the dated records it says what this traversal did and describes
- * later dated rows from the loaded range, so it stays true before and after a refresh loads
- * dated rows beyond the frontier.
+ * when its latest chunk ended failed or its heartbeat went stale.
  */
 export function backfillDetail(sources: readonly MetaSource[]): string | null {
   const sentences: string[] = [];
@@ -205,7 +201,9 @@ export function backfillDetail(sources: readonly MetaSource[]): string | null {
     if (front.pastDated) {
       const through = front.frontierDate ? `, up to ${formatEventDate(front.frontierDate)}` : '';
       const refreshed =
-        front.frontierDate !== null && front.collectedThrough !== null && front.collectedThrough > front.frontierDate;
+        front.frontierDate !== null &&
+        front.collectedThrough !== null &&
+        front.collectedThrough > front.frontierDate;
       sentences.push(
         `This traversal read dated Find My Car records oldest first${through}; undated records are still only partly collected. ` +
           (refreshed
@@ -219,16 +217,16 @@ export function backfillDetail(sources: readonly MetaSource[]): string | null {
       `Collected oldest first${reached}; later Find My Car records are not yet collected.`,
     );
     if (front.coveredTypes.length > 0) {
-      sentences.push(`${typeLabelList(front.coveredTypes)} collected across every date by a separate pass.`);
+      sentences.push(
+        `${typeLabelList(front.coveredTypes)} collected across every date by a separate pass.`,
+      );
     }
   }
   return sentences.length > 0 ? sentences.join(' ') : null;
 }
 
 /**
- * Per-source traversal detail for the methodology panel's run details. Null when meta
- * reports no order, no front and no separately collected type — an unknown position is
- * left unstated rather than dressed up as "not started".
+ * Per-source traversal detail for the methodology panel's run details.
  */
 export function backfillRunNote(source: MetaSource): string | null {
   const backfill = source.backfill;
@@ -240,7 +238,6 @@ export function backfillRunNote(source: MetaSource): string | null {
       : backfill.order === 'newest_first'
         ? 'newest records first'
         : null;
-  // A front only means anything against a known order.
   const frontier = order && isCalendarDate(backfill.frontierDate) ? backfill.frontierDate : null;
   const covered = backfill.coveredTypes ?? [];
   if (!order && !frontier && covered.length === 0) return null;
@@ -249,20 +246,21 @@ export function backfillRunNote(source: MetaSource): string | null {
   const parts: string[] = [];
   if (order) parts.push(`Traversal order: ${order}`);
   if (pastDated) {
-    parts.push(frontier ? `dated records read up to ${formatEventDate(frontier)}` : 'past the last dated record');
+    parts.push(
+      frontier ? `dated records read up to ${formatEventDate(frontier)}` : 'past the last dated record',
+    );
     if (backfill.inProgress) parts.push('undated records still loading');
   } else {
     if (frontier) parts.push(`reached ${formatEventDate(frontier)}`);
-    if (covered.length > 0) parts.push(`${typeLabelList(covered)} collected across every date by a separate pass`);
+    if (covered.length > 0) {
+      parts.push(`${typeLabelList(covered)} collected across every date by a separate pass`);
+    }
   }
   return `${parts.join(' · ')}.`;
 }
 
 /**
- * Which population a run read, for the label beside it: "whole source, oldest first",
- * "Tow only, newest first". A run line without it read a TOW-only pass as the source's own
- * completion (coverage audit, 2026-09-29). Null from an API that predates `scope`, so a caller
- * says nothing rather than guessing.
+ * Which population a run read, for the label beside it.
  */
 export function runScopeLabel(run: LatestRun | null | undefined): string | null {
   if (!run?.scope) return null;
@@ -273,7 +271,11 @@ export function runScopeLabel(run: LatestRun | null | undefined): string | null 
         : 'one record type'
       : 'whole source';
   const order =
-    run.order === 'oldest_first' ? ', oldest first' : run.order === 'newest_first' ? ', newest first' : '';
+    run.order === 'oldest_first'
+      ? ', oldest first'
+      : run.order === 'newest_first'
+        ? ', newest first'
+        : '';
   return `${scope}${order}`;
 }
 
@@ -284,11 +286,6 @@ export function typeLabelList(codes: readonly string[]): string {
   return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
 }
 
-/**
- * Strict calendar date. The server is the gate for this, but a malformed value must
- * shade nothing rather than slice a bogus month out of it, so the shape and the
- * day-of-month are re-checked here (2026-02-30 is not a date).
- */
 function isCalendarDate(value: string | null | undefined): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const [year, month, day] = value.split('-').map(Number);

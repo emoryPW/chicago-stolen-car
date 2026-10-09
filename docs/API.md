@@ -5,7 +5,15 @@ All endpoints return JSON. Errors: `{ "error": "human-readable message" }` with 
 Event dates are Chicago local calendar strings `YYYY-MM-DD` / timestamps `YYYY-MM-DDTHH:mm:ss` without a fabricated UTC suffix. CPD tow dates later than the collection's Chicago calendar date are unverified: retain the record, set both event-date fields to null, and preserve the reported ISO date with an explicit future-date warning in `description`. Never guess a replacement date. Import/observation timestamps (`lastUpdated`, `lastSeenAt`, run timestamps) are actual UTC instants with `Z`. Never substitute an import timestamp for an unknown event date.
 
 ## Common filters and counting semantics
-`types=TOW,PVTTOW,STLVEH` (omitted = all, empty = none); `from=YYYY-MM-DD`; `to=YYYY-MM-DD` (inclusive); `q=` normalized occurrence block substring; `source=` exact source id (omitted = all); `view=analytics|records` (default analytics). Types unknown to the app are allowed if a safe short code. All database values parameterized. Invalid inputs, unknown view or inverted date bounds return 400.
+`types=TOW,PVTTOW,STLVEH` (omitted = all, empty = none); `from=YYYY-MM-DD`; `to=YYYY-MM-DD` (inclusive); `q=` normalized occurrence block substring; legacy `source=` exact source id (omitted or empty = all); `view=analytics|records` (default analytics). Types unknown to the app are allowed if a safe short code. All database values parameterized. Invalid inputs, unknown view or inverted date bounds return 400.
+
+Additive exploration filters (2026-10-09) apply identically to summary, events, map and analysis:
+- `sources=` comma-separated registered source IDs, at most 32 members. Omitted means all, empty means none. Legacy `source` and new `sources` may not be supplied together, even if either is empty; conflict is 400. Legacy source behavior remains compatible.
+- `locations=source,block-centroid,unmapped`: omitted means all, empty means none. These describe public geography provenance, not precision/current vehicle status. Missing paired coordinates are treated as unmapped under the public semantics.
+- `dated=all|known|unknown`, default all. Known means a non-null event date, unknown means null. Either date bound excludes unknown dates; `dated=unknown` together with a date bound is 400.
+- OR within a selected list, AND across dimensions. Lists are deduplicated/canonicalized; repeated/structured parameters, empty list members, unknown new-list source/location values, invalid enums and oversized lists return sanitized 400s. Explicit none yields no selected records, never an implicit all fallback.
+
+The new analysis endpoint uses fully selected composition; summary marginal facets intentionally omit only their own dimension. Source-wide metadata remains unfiltered and is not a selected-population denominator.
 
 - `analytics`: exclude CPD STLVEH rows with a nonempty exact normalized RD/case-number match to any loaded official motor-vehicle-theft report. Normalize case and surrounding whitespace only. Apply this rule globally **before** source/date/type filters; a CPD-only analytics view still excludes matched CPD theft rows even when the corresponding crime row falls outside the filters. Never suppress tow/other types, or infer matches from dates, locations or vehicle attributes.
 - `records`: retain all distinct source rows after within-source idempotent upserts. Provide this explicit source-inspection view in the UI. Cross-source links do not delete records. Recompute links when either source is added or corrected. Several vehicle rows can share one case, so neither view guarantees unique incidents or vehicles.
@@ -69,7 +77,9 @@ No other part of the private cursor or signature is ever published: page numbers
   "warnings":[]
 }
 ```
-`mapped + unmapped = total`. `byType` is a facet count: it applies every filter except `types`, so each entry reports what selecting that type would return under the remaining date, source and search filters, and an unchecked type shows its real holdings instead of the zero its own exclusion would produce. It therefore does **not** sum to `total` whenever a type filter is active. Selected types with no matching records stay present at zero. Monthly counts include all selected dated records, not just mapped records. Return zero-filled months within selected/observed bounds, capped to the supported dataset span (2001 through the current Chicago calendar date). When no dated records or date bounds supply a range, return an empty monthly array. Undated records are counted separately, never assigned a synthetic month.
+`mapped + unmapped = total`. `byType` is a facet count: it applies every filter except `types`, so each entry reports what selecting that type would return under the remaining date, source, location, datedness and search filters, and an unchecked type shows its real holdings instead of the zero its own exclusion would produce. It therefore does **not** sum to `total` whenever a type filter is active. Selected types with no matching records stay present at zero.
+
+The additive `bySource: [{"id":"chicago-crimes","count":0}]` facet applies every filter/view except source selection (`source`/`sources`) and includes registered sources at zero. Neither marginal facet is selected composition. If a dimension is explicitly none, its own facet may remain nonzero when that dimension is intentionally ignored; facets for other dimensions still honor the none selection. `/api/analysis` provides selected composition that does sum to its selected total. Monthly counts include all selected dated records, not just mapped records. Return zero-filled months within selected/observed bounds, capped to the supported dataset span (2001 through the current Chicago calendar date). When no dated records or date bounds supply a range, return an empty monthly array. Undated records are counted separately, never assigned a synthetic month.
 
 ## GET /api/events (+ common filters)
 `limit` default 25, max 100; `offset` default 0. Nonnegative integers required. Returns `{ "total":0, "limit":25, "offset":0, "events": [], "counting":{"view":"analytics","unit":"source_records","suppressed":0}, "warnings":[] }`. Sort occurredAt descending, nulls last, then id ascending. Pagination is deterministic for unchanged data, not a snapshot across concurrent writes.
@@ -92,6 +102,64 @@ Public IDs must not encode private identifiers; use a persistent opaque ID where
 ```
 Each cell is `{ "latitude":41.88, "longitude":-87.63, "count":25 }`; coordinates denote the **cell center**, not its south-west anchor. Render bounds at center ± cellSize/2 in both dimensions. Cell counts sum to mapped total. Points use the same ordering as events. Heatmap cells use a sequential single-hue ramp and explain counts are not population/parking-adjusted rates or current vehicle locations. No claim of precise addresses. Per-response queries should share one database read snapshot so totals and returned rows/cells agree during ingestion.
 
+## GET /api/analysis (+ common filters)
+
+Additive selected-record analysis, never a derivation from the point sample or marginal facets. One synchronous database snapshot per response; global exact-case suppression applies before all user filters. Counts are retained source records, not unique incidents/vehicles, rates, risk or current vehicle status.
+
+```json
+{
+  "scope": "selected_records",
+  "total": 0, "mapped": 0, "unmapped": 0, "dated": 0, "undated": 0,
+  "dateRange": {"from": null, "to": null},
+  "composition": [{"source": "chicago-crimes", "recordType": "STLVEH", "count": 0}],
+  "mapping": [{"source": "chicago-crimes", "locationMethod": "source", "count": 0}],
+  "monthly": {
+    "from": null, "to": null, "capMonths": 600,
+    "included": 0, "excludedUndated": 0, "excludedOutsideRange": 0,
+    "buckets": [{"month": "2026-01", "counts": [{"source": "chicago-crimes", "count": 0}]}]
+  },
+  "weekday": {
+    "included": 0, "excludedUndated": 0,
+    "buckets": [{"weekday": 1, "counts": [{"source": "chicago-crimes", "count": 0}]}]
+  },
+  "counting": {"view": "analytics", "unit": "source_records", "suppressed": 0},
+  "warnings": []
+}
+```
+
+The shape above illustrates fields, not a fabricated empty-data response. Empty populations have empty composition/monthly bucket arrays, zero totals, and zero-valued source/mapping/weekday entries. Weekdays are 1=Monday through 7=Sunday, computed from recorded calendar dates; date-only CPD rows are never converted into observed midnight times. Source IDs/type codes are public safe values and unknown safe type codes remain visible. Mapping methods are source/block-centroid/unmapped.
+
+Selected composition and mapping sum to total; dated + undated = total. Weekday included + excludedUndated = total. Monthly begins at selected/observed bounds, includes pre-2001 holdings, ends at selected/observed bounds capped to the current Chicago month, and retains at most the latest 600 months. Zero-fill rendered months per selected source. Monthly included + excludedOutsideRange + excludedUndated = total, explicitly accounting for selected dates outside the rendered range. Legacy summary monthly retains its existing 2001 cap. A zero denominator has no percentage; show not applicable, not a fabricated share.
+
+Source populations/coverage differ. Zeros mean no matching records retained in this copy, not that no events occurred; no automatic causal, rarity, current-status or calibrated-risk interpretation is supported. Preserve selected-source warnings even when other filters yield empty results. Selecting no sources removes source-specific warnings, not the general counting/geography cautions.
+
+## GET /api/map — additive aggregate areas
+
+`mode=clusters` adds a full-population area-bubble representation; legacy default points and heatmap remain compatible. `zoom=` integer 0–19, default 11, applies only to clusters. Clusters reject `cell`; existing points/heatmap handling of cell stays unchanged.
+
+```json
+{
+  "mode": "clusters", "total": 1, "truncated": false,
+  "points": [], "cells": [],
+  "clusters": [{
+    "key": "public-grid-key", "latitude": 41.88, "longitude": -87.63, "count": 1,
+    "byType": [{"code": "STLVEH", "count": 1}],
+    "bySource": [{"id": "chicago-crimes", "count": 1}]
+  }],
+  "cellSize": 0.01, "requestedCellSize": 0.01,
+  "coarsened": false, "maxClusters": 1200,
+  "scope": "all_matching_mapped_records",
+  "counting": {"view": "analytics", "unit": "source_records", "suppressed": 0},
+  "warnings": []
+}
+```
+
+These are field examples, not default data. Empty results have `clusters: []`. Every cluster count is from all matching mapped rows, never the legacy 3,000-row sample. Counts sum to map total; each cluster's type/source breakdown sums to its own count. Suppressed retains its existing full-selected-filter meaning, not just the mapped population.
+
+Requested grid sizes in degrees: zoom 0–8 = .05; 9–10 = .02; 11–12 = .01; 13–14 = .005; 15–19 = .002. Coarsen on a fixed resolution ladder through 10 degrees until the selected coordinate bounding grid guarantees at most 1,200 cells. Do not `LIMIT` away cells or records. Return requested/effective sizes and coarsening; fail visibly if a valid complete result cannot be produced. Integer flooring must work for negative longitudes and exact boundaries; output/order/keys are deterministic for unchanged data.
+
+Centers and keys identify public aggregate grid areas, not new geocodes, precise event locations, storage addresses or current vehicle positions. Render cell bounds at center ± effective cellSize/2; zoom alone may not yield finer cells when full-population coarsening is still required. Panning never silently changes scope. Do not expose private row identity, case keys, raw responses or cursor material. Legacy points/heatmap successful response keys, deterministic sampling, ordering and complete grid weights are unchanged.
+
 ## GET /api/health
 `{"ok":true}` after successful database query. Database health does not imply imports are complete or fresh; use meta for coverage.
 
@@ -99,4 +167,4 @@ Each cell is `{ "latitude":41.88, "longitude":-87.63, "count":25 }`; coordinates
 The server memoizes the rows of its pure SQL reads, per database connection and per database state. The state is read at the start of every response's own read transaction as `PRAGMA data_version` (moves when any other connection commits, the collectors included), `PRAGMA schema_version` and the server connection's own `total_changes()`; when any of the three has moved, every memoized row is discarded before the response is computed, so a committed collector page is visible on the very next request, as without the memo. A commit that lands while a response is being computed is not in that response (one snapshot per response, unchanged) and is in the next. Only SQL rows are memoized. Everything that depends on the clock is still evaluated on every request against the current time: event and point `freshness`, `staleCount` and the stale-observation warning (the count is carried between requests and corrected by the rows whose observation crossed the TTL in between, which equals a full recount), the stale-heartbeat conversion of `running` runs to `partial`/`interrupted`, and the monthly cap at the current Chicago month. No field is served from an earlier time. SQL that reads the clock or connection state is never memoized. Bounds: at most 2048 memoized statements and about 48 MiB of estimated row memory (an estimate: measured at 0.7-1.4x the heap actually retained, so the real ceiling is about 70 MiB), least recently used first out; a result estimated above 8 MiB is returned but not kept. The first request after each commit costs what it did before the memo (measured 2026-10-01 on a 690,212-event copy: default page load 2.7 s uncached, about 1.15 s for the first load after a commit, about 6 ms warm). `/api/health` never uses the memo.
 
 ## Runtime
-Vite dev port 5173 proxies /api to Express port 3001. `npm run dev` starts both. `npm run build` typechecks and builds UI. `npm start` starts API serving dist/. `DATABASE_PATH` defaults to data/vehicles.sqlite; init creates schema on empty DB. `PORT` defaults 3001; bind localhost by default with configurable HOST for deployment.
+Vite dev port 5173 proxies /api to Express port 3001. `npm run dev` starts both. `npm run build` typechecks and builds UI. `npm start` starts API serving dist/. `DATABASE_PATH` defaults to data/vehicles.sqlite; init creates schema on empty DB. `PORT` defaults 3001; bind localhost by default with configurable HOST for deployment. Optional `DIST_PATH` selects the static client-build directory, defaulting to the existing `dist/`; isolated API previews must pair it with an explicit private `DATABASE_PATH` and a separate `PORT`, never replace the production client or database during coding.

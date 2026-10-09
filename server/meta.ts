@@ -25,7 +25,7 @@ import {
   totals,
   type SerializeContext,
 } from './query';
-import { isValidDate, type Filters, type View } from './validate';
+import { isValidDate, selectedSourceIds, type Filters, type View } from './validate';
 
 export interface SourceRow {
   id: string;
@@ -529,7 +529,17 @@ export interface SourceMeta {
 }
 
 function sourceFilters(sourceId: string): Filters {
-  return { types: null, from: null, to: null, q: null, source: sourceId, view: 'analytics' };
+  return {
+    types: null,
+    from: null,
+    to: null,
+    q: null,
+    source: sourceId,
+    sources: [sourceId],
+    locations: null,
+    dated: 'all',
+    view: 'analytics',
+  };
 }
 
 /**
@@ -683,9 +693,9 @@ export function buildWarnings(
   if (view === 'records') warnings.push(WARNINGS.recordsViewRetainsMatches);
   warnings.push(WARNINGS.approximateGeography);
 
-  const sources = listSources(db, config).filter(
-    (source) => filters.source === null || source.id === filters.source,
-  );
+  const allSources = listSources(db, config);
+  const selectedIds = new Set(selectedSourceIds(filters, allSources.map((source) => source.id)));
+  const sources = allSources.filter((source) => selectedIds.has(source.id));
   for (const source of sources) {
     const meta = sourceMeta(db, source, config, now);
     if (meta.count === 0 && meta.status === 'not_imported') continue;
@@ -750,7 +760,17 @@ export interface MetaResponse {
 }
 
 export function buildMeta(db: DatabaseSync, config: Config, now: Date = new Date()): MetaResponse {
-  const unfiltered: Filters = { types: null, from: null, to: null, q: null, source: null, view: 'analytics' };
+  const unfiltered: Filters = {
+    types: null,
+    from: null,
+    to: null,
+    q: null,
+    source: null,
+    sources: null,
+    locations: null,
+    dated: 'all',
+    view: 'analytics',
+  };
   const where = buildWhere(unfiltered, 'analytics');
   const overall = totals(db, where);
 

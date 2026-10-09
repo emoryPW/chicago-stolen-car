@@ -75,12 +75,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     projectRoot,
     strFromEnv(env, 'DATABASE_PATH', path.join('data', 'vehicles.sqlite')),
   );
+  const distPath = path.resolve(
+    projectRoot,
+    strFromEnv(env, 'DIST_PATH', 'dist'),
+  );
   const ttlRaw = env.CPD_FRESHNESS_TTL_SECONDS;
   return {
     databasePath,
     host: strFromEnv(env, 'HOST', '127.0.0.1'),
     port: intFromEnv(env, 'PORT', 3001, PORT_RANGE),
-    distPath: path.join(projectRoot, 'dist'),
+    distPath,
     // Unset means "use the TTL stored with the source"; a supplied value must still be valid.
     cpdFreshnessTtlSeconds:
       ttlRaw === undefined || ttlRaw.trim() === ''

@@ -4,6 +4,50 @@
  * parameters downstream; validation is defence in depth, not the only protection.
  */
 
+import {
+  DATED_FILTERS,
+  LOCATION_METHODS,
+  MAP_CELL_MAX,
+  MAP_CELL_MIN,
+  MAP_DEFAULT_CELL_SIZE,
+  MAP_DEFAULT_ZOOM,
+  MAP_POINT_LIMIT,
+  MAP_ZOOM_MAX,
+  MAP_ZOOM_MIN,
+  MAX_SOURCES_FILTER,
+  type DatedFilter,
+  type Filters,
+  type KnownLocationMethod,
+  type MapMode,
+  type MapParams,
+  type NormalizedFilters,
+  type Paging,
+  type View,
+  type ViewMode,
+} from '../shared/api';
+
+export {
+  DATED_FILTERS,
+  LOCATION_METHODS,
+  MAP_CELL_MAX,
+  MAP_CELL_MIN,
+  MAP_DEFAULT_CELL_SIZE,
+  MAP_DEFAULT_ZOOM,
+  MAP_POINT_LIMIT,
+  MAP_ZOOM_MAX,
+  MAP_ZOOM_MIN,
+  MAX_SOURCES_FILTER,
+  type DatedFilter,
+  type Filters,
+  type KnownLocationMethod,
+  type MapMode,
+  type MapParams,
+  type NormalizedFilters,
+  type Paging,
+  type View,
+  type ViewMode,
+};
+
 export class HttpError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -13,30 +57,6 @@ export class HttpError extends Error {
   }
 }
 
-export type View = 'analytics' | 'records';
-export type MapMode = 'points' | 'heatmap';
-
-export interface Filters {
-  /** null = all types, [] = explicitly none. */
-  types: string[] | null;
-  from: string | null;
-  to: string | null;
-  q: string | null;
-  source: string | null;
-  view: View;
-}
-
-export interface Paging {
-  limit: number;
-  offset: number;
-}
-
-export interface MapParams {
-  mode: MapMode;
-  cell: number;
-}
-
-export const MAP_POINT_LIMIT = 3000;
 const MAX_Q_LENGTH = 120;
 const TYPE_PATTERN = /^[A-Z0-9_-]{1,16}$/;
 const SOURCE_PATTERN = /^[a-z0-9-]{1,40}$/;
@@ -82,7 +102,7 @@ function parseDate(query: Record<string, QueryValue>, name: string): string | nu
 export function parseFilters(
   query: Record<string, QueryValue>,
   knownSourceIds: readonly string[],
-): Filters {
+): NormalizedFilters {
   const rawTypes = single(query, 'types');
   let types: string[] | null = null;
   if (rawTypes !== undefined) {
@@ -97,7 +117,7 @@ export function parseFilters(
           throw new HttpError(400, 'Invalid types: use comma-separated short record type codes');
         }
       }
-      types = Array.from(new Set(codes));
+      types = Array.from(new Set(codes)).sort();
     }
   }
 
@@ -105,6 +125,22 @@ export function parseFilters(
   const to = parseDate(query, 'to');
   if (from && to && from > to) {
     throw new HttpError(400, 'Invalid date range: from must not be later than to');
+  }
+
+  const rawDated = single(query, 'dated');
+  let dated: DatedFilter = 'all';
+  if (rawDated !== undefined) {
+    const value = rawDated.trim();
+    if (value !== 'all' && value !== 'known' && value !== 'unknown') {
+      throw new HttpError(400, 'Invalid dated: expected all, known or unknown');
+    }
+    dated = value;
+  }
+  if (dated === 'unknown' && (from !== null || to !== null)) {
+    throw new HttpError(
+      400,
+      'Invalid dated: dated=unknown cannot be combined with from or to date bounds',
+    );
   }
 
   const rawQ = single(query, 'q');
@@ -115,19 +151,74 @@ export function parseFilters(
       throw new HttpError(400, `Invalid q: maximum ${MAX_Q_LENGTH} characters`);
     }
     if (!Q_PATTERN.test(value)) {
-      throw new HttpError(400, 'Invalid q: only letters, digits, spaces and . , \' / # & - are allowed');
+      throw new HttpError(
+        400,
+        "Invalid q: only letters, digits, spaces and . , ' / # & - are allowed",
+      );
     }
     q = value.toUpperCase();
   }
 
   const rawSource = single(query, 'source');
+  const rawSources = single(query, 'sources');
+  if (rawSource !== undefined && rawSources !== undefined) {
+    throw new HttpError(400, 'Invalid sources: do not combine source and sources parameters');
+  }
+
   let source: string | null = null;
+  let sources: string[] | null = null;
   if (rawSource !== undefined && rawSource.trim() !== '') {
     const value = rawSource.trim();
     if (!SOURCE_PATTERN.test(value) || !knownSourceIds.includes(value)) {
       throw new HttpError(400, 'Invalid source: unknown source id');
     }
     source = value;
+    sources = [value];
+  }
+
+  if (rawSources !== undefined) {
+    const trimmed = rawSources.trim();
+    if (trimmed === '') {
+      // Explicit "no sources selected": a valid, empty selection.
+      sources = [];
+    } else {
+      const parts = trimmed.split(',').map((part) => part.trim());
+      if (parts.length > MAX_SOURCES_FILTER) {
+        throw new HttpError(400, `Invalid sources: maximum ${MAX_SOURCES_FILTER} source ids`);
+      }
+      for (const part of parts) {
+        if (!SOURCE_PATTERN.test(part) || !knownSourceIds.includes(part)) {
+          throw new HttpError(400, 'Invalid sources: unknown source id');
+        }
+      }
+      const unique = new Set(parts);
+      sources = knownSourceIds.filter((id) => unique.has(id));
+      if (sources.length === 1) {
+        source = sources[0];
+      }
+    }
+  }
+
+  const rawLocations = single(query, 'locations');
+  let locations: KnownLocationMethod[] | null = null;
+  if (rawLocations !== undefined) {
+    const trimmed = rawLocations.trim();
+    if (trimmed === '') {
+      // Explicit "no location methods selected": a valid, empty selection.
+      locations = [];
+    } else {
+      const parts = trimmed.split(',').map((part) => part.trim());
+      for (const part of parts) {
+        if (!(LOCATION_METHODS as readonly string[]).includes(part)) {
+          throw new HttpError(
+            400,
+            'Invalid locations: expected comma-separated values from source, block-centroid, unmapped',
+          );
+        }
+      }
+      const unique = new Set(parts as KnownLocationMethod[]);
+      locations = LOCATION_METHODS.filter((method) => unique.has(method));
+    }
   }
 
   const rawView = single(query, 'view');
@@ -140,7 +231,23 @@ export function parseFilters(
     view = value;
   }
 
-  return { types, from, to, q, source, view };
+  return { types, from, to, q, source, sources, locations, dated, view };
+}
+
+/** Resolves the effective list of selected source IDs in registered-source order. */
+export function selectedSourceIds(
+  filters: Filters,
+  knownSourceIds: readonly string[],
+): string[] {
+  if (filters.sources !== undefined && filters.sources !== null) {
+    if (filters.sources.length === 0) return [];
+    const allowed = new Set(filters.sources);
+    return knownSourceIds.filter((id) => allowed.has(id));
+  }
+  if (filters.source !== null) {
+    return knownSourceIds.filter((id) => id === filters.source);
+  }
+  return [...knownSourceIds];
 }
 
 function parseNonNegativeInt(
@@ -171,30 +278,55 @@ export function parsePaging(query: Record<string, QueryValue>): Paging {
 
 export function parseMapParams(query: Record<string, QueryValue>): MapParams {
   const rawMode = single(query, 'mode');
+  const rawCell = single(query, 'cell');
+  const rawZoom = single(query, 'zoom');
+
   let mode: MapMode = 'points';
   if (rawMode !== undefined && rawMode.trim() !== '') {
     const value = rawMode.trim();
-    if (value !== 'points' && value !== 'heatmap') {
-      throw new HttpError(400, 'Invalid mode: expected points or heatmap');
+    if (value !== 'points' && value !== 'heatmap' && value !== 'clusters') {
+      throw new HttpError(400, 'Invalid mode: expected points, heatmap or clusters');
     }
     mode = value;
   }
 
-  const rawCell = single(query, 'cell');
-  let cell = 0.005;
+  if (mode === 'clusters' && rawCell !== undefined) {
+    throw new HttpError(400, 'Invalid cell: cell parameter is not supported when mode=clusters');
+  }
+
+  let cell = MAP_DEFAULT_CELL_SIZE;
   if (rawCell !== undefined && rawCell.trim() !== '') {
     const value = rawCell.trim();
     if (!/^\d*(\.\d+)?$/.test(value) || value === '.') {
       throw new HttpError(400, 'Invalid cell: expected a decimal degree value');
     }
     const parsed = Number.parseFloat(value);
-    if (!Number.isFinite(parsed) || parsed < 0.002 || parsed > 0.05) {
+    if (!Number.isFinite(parsed) || parsed < MAP_CELL_MIN || parsed > MAP_CELL_MAX) {
       throw new HttpError(400, 'Invalid cell: expected a value between 0.002 and 0.05 degrees');
     }
     cell = parsed;
   }
 
-  return { mode, cell };
+  let zoom = MAP_DEFAULT_ZOOM;
+  if (rawZoom !== undefined) {
+    const value = rawZoom.trim();
+    if (!/^\d{1,2}$/.test(value)) {
+      throw new HttpError(
+        400,
+        `Invalid zoom: expected an integer between ${MAP_ZOOM_MIN} and ${MAP_ZOOM_MAX}`,
+      );
+    }
+    const parsed = Number.parseInt(value, 10);
+    if (parsed < MAP_ZOOM_MIN || parsed > MAP_ZOOM_MAX) {
+      throw new HttpError(
+        400,
+        `Invalid zoom: expected an integer between ${MAP_ZOOM_MIN} and ${MAP_ZOOM_MAX}`,
+      );
+    }
+    zoom = parsed;
+  }
+
+  return { mode, cell, zoom };
 }
 
 /** Escapes LIKE wildcards so a user query cannot widen its own match. */

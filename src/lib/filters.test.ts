@@ -1,39 +1,72 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_FILTERS,
+  activeFilterChips,
+  activeLocationPresetId,
   activePresetId,
+  activeSourceTypePresetId,
+  applyDateBounds,
+  applyDatedFilter,
+  applySourceTypePreset,
   buildFilterParams,
   countActiveFilters,
+  describeEmptySelection,
   filterKey,
+  isEmptyLocationSelection,
+  isEmptySelection,
+  isEmptySourceSelection,
   isEmptyTypeSelection,
+  isLocationSelected,
+  isSourceSelected,
   isTypeSelected,
+  toggleLocation,
+  toggleSource,
   toggleType,
   validateFilters,
 } from './filters';
 import type { Filters } from './filters';
 
 const KNOWN = ['TOW', 'PVTTOW', 'STLVEH', 'REPOSS'];
+const KNOWN_SOURCES = ['chicago-crimes', 'cpd-find-my-car'];
 
 function make(patch: Partial<Filters> = {}): Filters {
   return { ...DEFAULT_FILTERS, ...patch };
 }
 
 describe('buildFilterParams', () => {
-  it('omits types entirely when every type is selected', () => {
+  it('omits types, sources, locations and dated when all are at default', () => {
     const params = buildFilterParams(make({ types: null }));
     expect(params.has('types')).toBe(false);
+    expect(params.has('sources')).toBe(false);
+    expect(params.has('source')).toBe(false);
+    expect(params.has('locations')).toBe(false);
+    expect(params.has('dated')).toBe(false);
     expect(params.get('view')).toBe('analytics');
   });
 
-  it('sends an explicitly empty types parameter when no types are selected', () => {
-    const params = buildFilterParams(make({ types: [] }));
-    expect(params.has('types')).toBe(true);
+  it('sends explicitly empty parameters when none are selected', () => {
+    const params = buildFilterParams(make({ types: [], sources: [], locations: [] }));
     expect(params.get('types')).toBe('');
+    expect(params.get('sources')).toBe('');
+    expect(params.get('locations')).toBe('');
     expect(params.toString()).toContain('types=&');
+    expect(params.toString()).toContain('sources=&');
+    expect(params.toString()).toContain('locations=&');
   });
 
-  it('serialises a type selection as a comma list', () => {
-    expect(buildFilterParams(make({ types: ['TOW', 'PVTTOW'] })).get('types')).toBe('TOW,PVTTOW');
+  it('serialises type, source, location and dated selections', () => {
+    const params = buildFilterParams(
+      make({
+        types: ['TOW', 'PVTTOW'],
+        sources: ['chicago-crimes', 'cpd-find-my-car'],
+        locations: ['source', 'block-centroid'],
+        dated: 'known',
+      }),
+    );
+    expect(params.get('types')).toBe('TOW,PVTTOW');
+    expect(params.get('sources')).toBe('chicago-crimes,cpd-find-my-car');
+    expect(params.get('locations')).toBe('source,block-centroid');
+    expect(params.get('dated')).toBe('known');
   });
 
   it('defaults to no date bounds so undated records stay visible', () => {
@@ -42,7 +75,7 @@ describe('buildFilterParams', () => {
     expect(params.has('to')).toBe(false);
   });
 
-  it('passes dates, trimmed block search and source through', () => {
+  it('passes dates, trimmed block search and legacy source through', () => {
     const params = buildFilterParams(
       make({ from: '2023-01-01', to: '2024-01-01', q: '  001XX W MADISON  ', source: 'cpd-find-my-car' }),
     );
@@ -50,6 +83,7 @@ describe('buildFilterParams', () => {
     expect(params.get('to')).toBe('2024-01-01');
     expect(params.get('q')).toBe('001XX W MADISON');
     expect(params.get('source')).toBe('cpd-find-my-car');
+    expect(params.has('sources')).toBe(false);
   });
 
   it('omits a blank block search', () => {
@@ -74,29 +108,53 @@ describe('validateFilters', () => {
   it('rejects a malformed date', () => {
     expect(validateFilters(make({ from: '01/02/2024' }))).toMatch(/YYYY-MM-DD/);
   });
+
+  it('rejects dated=unknown combined with a date bound', () => {
+    expect(validateFilters(make({ dated: 'unknown', from: '2024-01-01' }))).toMatch(/no event date/i);
+    expect(validateFilters(make({ dated: 'unknown', to: '2024-01-01' }))).toMatch(/no event date/i);
+  });
+
+  it('rejects combining legacy source and sources', () => {
+    expect(validateFilters(make({ source: 'chicago-crimes', sources: ['chicago-crimes'] }))).toMatch(
+      /combine/i,
+    );
+  });
 });
 
-describe('type selection', () => {
+describe('type, source and location selection', () => {
   it('treats null as everything selected', () => {
     expect(isTypeSelected(null, 'ANYNEW')).toBe(true);
     expect(isEmptyTypeSelection(null)).toBe(false);
+    expect(isSourceSelected(null, 'chicago-crimes')).toBe(true);
+    expect(isLocationSelected(null, 'unmapped')).toBe(true);
   });
 
   it('distinguishes empty selection from all', () => {
     expect(isEmptyTypeSelection([])).toBe(true);
     expect(isTypeSelected([], 'TOW')).toBe(false);
+    expect(isEmptySourceSelection(make({ sources: [] }))).toBe(true);
+    expect(isEmptyLocationSelection([])).toBe(true);
+    expect(isEmptySelection(make({ sources: [] }))).toBe(true);
+    expect(describeEmptySelection(make({ sources: [], types: [] }))).toBe(
+      'No sources or record types are selected.',
+    );
   });
 
   it('materialises the known codes when unchecking from "all"', () => {
     expect(toggleType(null, 'TOW', KNOWN)).toEqual(['PVTTOW', 'STLVEH', 'REPOSS']);
+    expect(toggleSource(null, 'chicago-crimes', KNOWN_SOURCES)).toEqual(['cpd-find-my-car']);
+    expect(toggleLocation(null, 'unmapped')).toEqual(['source', 'block-centroid']);
   });
 
   it('collapses back to null when everything known is checked again', () => {
     expect(toggleType(['PVTTOW', 'STLVEH', 'REPOSS'], 'TOW', KNOWN)).toBeNull();
+    expect(toggleSource(['cpd-find-my-car'], 'chicago-crimes', KNOWN_SOURCES)).toBeNull();
+    expect(toggleLocation(['source', 'block-centroid'], 'unmapped')).toBeNull();
   });
 
-  it('keeps unknown codes selectable', () => {
+  it('keeps unknown codes selectable and preserved across toggles', () => {
     expect(toggleType([], 'NEWCODE', KNOWN)).toEqual(['NEWCODE']);
+    expect(toggleType(['TOW', 'NEWCODE'], 'PVTTOW', KNOWN)).toEqual(['TOW', 'PVTTOW', 'NEWCODE']);
   });
 
   it('recognises presets regardless of order', () => {
@@ -106,15 +164,95 @@ describe('type selection', () => {
     expect(activePresetId(null)).toBe('all');
     expect(activePresetId(['TOW', 'REPOSS'])).toBeNull();
     expect(activePresetId([])).toBeNull();
+
+    expect(activeLocationPresetId(null)).toBe('all');
+    expect(activeLocationPresetId(['block-centroid', 'source'])).toBe('mapped');
+    expect(activeLocationPresetId(['unmapped'])).toBe('unmapped');
+    expect(activeLocationPresetId([])).toBe('none');
+    expect(activeLocationPresetId(['source'])).toBeNull();
+  });
+
+  it('applies Crime reports and Find My Car tows presets without altering other filter dimensions', () => {
+    const base = make({
+      from: '2023-01-01',
+      to: '2024-01-01',
+      dated: 'known',
+      locations: ['source', 'block-centroid'],
+      q: '001XX W MADISON',
+      view: 'records',
+    });
+
+    const crimes = applySourceTypePreset(base, 'crime-reports');
+    expect(crimes.sources).toEqual(['chicago-crimes']);
+    expect(crimes.types).toEqual(['STLVEH']);
+    expect(crimes.from).toBe('2023-01-01');
+    expect(crimes.to).toBe('2024-01-01');
+    expect(crimes.dated).toBe('known');
+    expect(crimes.locations).toEqual(['source', 'block-centroid']);
+    expect(crimes.q).toBe('001XX W MADISON');
+    expect(crimes.view).toBe('records');
+    expect(activeSourceTypePresetId(crimes)).toBe('crime-reports');
+
+    const tows = applySourceTypePreset(crimes, 'fmc-tows');
+    expect(tows.sources).toEqual(['cpd-find-my-car']);
+    expect(tows.types).toEqual(['TOW', 'PVTTOW']);
+    expect(tows.from).toBe('2023-01-01');
+    expect(tows.locations).toEqual(['source', 'block-centroid']);
+    expect(activeSourceTypePresetId(tows)).toBe('fmc-tows');
   });
 });
 
-describe('countActiveFilters', () => {
-  it('counts nothing for the default state', () => {
+describe('datedness and date bounds coordination', () => {
+  it('clears date bounds when selecting dated=unknown', () => {
+    const withBounds = make({ from: '2023-01-01', to: '2024-01-01', dated: 'known' });
+    const unknown = applyDatedFilter(withBounds, 'unknown');
+    expect(unknown.dated).toBe('unknown');
+    expect(unknown.from).toBeNull();
+    expect(unknown.to).toBeNull();
+  });
+
+  it('selects dated=known when entering any date bound', () => {
+    const fromUnknown = make({ dated: 'unknown' });
+    const bounded = applyDateBounds(fromUnknown, { from: '2024-01-01' });
+    expect(bounded.from).toBe('2024-01-01');
+    expect(bounded.dated).toBe('known');
+  });
+
+  it('resets dated to all when clearing bounds via All dates preset', () => {
+    const bounded = make({ from: '2024-01-01', dated: 'known' });
+    const cleared = applyDateBounds(bounded, { from: null, to: null }, true);
+    expect(cleared.from).toBeNull();
+    expect(cleared.to).toBeNull();
+    expect(cleared.dated).toBe('all');
+  });
+});
+
+describe('activeFilterChips and countActiveFilters', () => {
+  it('counts nothing and emits no chips for the default state', () => {
     expect(countActiveFilters(make())).toBe(0);
+    expect(activeFilterChips(make())).toEqual([]);
   });
 
   it('counts each departure from the default', () => {
     expect(countActiveFilters(make({ types: ['TOW'], from: '2024-01-01', view: 'records' }))).toBe(3);
+  });
+
+  it('emits removable chips that preserve unknown codes on other dimensions', () => {
+    const state = make({
+      sources: ['chicago-crimes'],
+      types: ['TOW', 'ZZSYNTH'],
+      locations: ['unmapped'],
+      dated: 'unknown',
+    });
+    const chips = activeFilterChips(state, {
+      sourceNames: { 'chicago-crimes': 'Synthetic Chicago crime reports' },
+    });
+    expect(chips.map((c) => c.id)).toEqual(['sources', 'types', 'locations', 'dates']);
+    const typesChip = chips.find((c) => c.id === 'types')!;
+    expect(typesChip.label).toContain('ZZSYNTH');
+
+    const afterRemovingSources = chips.find((c) => c.id === 'sources')!.nextFilters;
+    expect(afterRemovingSources.sources).toBeNull();
+    expect(afterRemovingSources.types).toEqual(['TOW', 'ZZSYNTH']);
   });
 });

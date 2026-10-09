@@ -83,3 +83,14 @@ The user requested improved website design and continued data-quality work. The 
 - Keep the API contract, shared schema, map sampling, read memo and collection behavior unchanged. No unsupported geocoding or archival-completeness/current-status claims.
 - Defer long external collection while the laptop is on low battery. The current copy has zero rows simply awaiting geocode; a rerun alone is not a mapping improvement. Revisit source refresh only on mains power with the lid open.
 - Independently review the actual diff, run all suites and live verification, update progress/source evidence, then commit/push the completed milestone on the non-default branch. Record the exact gateway routing and transcript IDs without claiming independently verified underlying providers.
+
+## Follow-on milestone: database exploration and analytical views (2026-10-09)
+
+The user requests additional ways to visualize/analyze the existing database, a more modern point-map effect, and richer source/data-kind filtering. Planning runs through the GPT 6.1 Sol-labelled gateway entry at xhigh, implementation through Gemini 3.8 Flash-labelled entry at xhigh, and independent review through GPT 6.1 Sol-labelled entry at low; verify routing metadata without claiming independently verified native providers.
+
+- Plan a bounded, coherent set of analysis views and additive public filters against the actual stored dimensions and their date/time precision. No new collection, fabricated default data, schema migration, paid map/geocoding dependency, risk score or unique-vehicle/current-status inference.
+- New selected-composition and analysis totals must apply the same filter/view/suppression semantics as summary, events and map. Do not confuse type facets (which intentionally ignore type selection) with selected composition, or source-wide raw metadata with filtered analytics counts.
+- Modernize the point representation while keeping legacy sampled points and full-data heatmap semantics compatible. If full-data aggregates/clusters are added, compute them from every matching mapped row, bound response size honestly, and label area centers as aggregates rather than new event geocodes.
+- Provide useful source/data-kind/date/geography controls and visible scope/reset state while preserving the native mobile filter dialog, keyboard/chart-table alternatives, source warnings and privacy allowlists.
+- Specify and record the additive API/type contract before parallel backend/frontend coding. Stage against an ignored consistent database copy and explicit preview ports; restart the real changed API by verified PID only after independent review and successful integration.
+- Run unit/Python/build/browser/privacy/count-consistency/palette/contrast/performance checks and GitHub CI, update progress and publish the completed milestone on the non-default branch. Actual databases, raw source material, tokens and screenshots remain out of Git.

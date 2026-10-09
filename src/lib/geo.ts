@@ -1,7 +1,10 @@
 import type { MapCell } from '../types/api';
+import { formatCount } from './format';
 
 export const CHICAGO_CENTER: [number, number] = [41.8781, -87.6298];
 export const DEFAULT_ZOOM = 11;
+export const MAX_CLUSTER_BUBBLE_RADIUS = 28;
+export const MIN_CLUSTER_HIT_RADIUS = 12;
 
 export type LatLngBoundsTuple = [[number, number], [number, number]];
 
@@ -9,10 +12,9 @@ export type LatLngBoundsTuple = [[number, number], [number, number]];
  * A grid cell's published latitude/longitude is its **centre**, not its south-west
  * anchor: `server/query.ts` emits `(gridIndex + 0.5) * cell` and docs/API.md § GET
  * /api/map states "coordinates denote the cell center … render bounds at
- * center ± cellSize/2". Treating the coordinate as the anchor drew every cell half a
- * cell north-east of its real footprint.
+ * center ± cellSize/2".
  */
-export function cellBounds(cell: MapCell, cellSize: number): LatLngBoundsTuple {
+export function cellBounds(cell: LatLngLike, cellSize: number): LatLngBoundsTuple {
   const size = Number.isFinite(cellSize) && cellSize > 0 ? cellSize : 0.005;
   const half = size / 2;
   return [
@@ -22,7 +24,7 @@ export function cellBounds(cell: MapCell, cellSize: number): LatLngBoundsTuple {
 }
 
 /** The published coordinate already is the centre, so it is returned unchanged. */
-export function cellCenter(cell: MapCell): [number, number] {
+export function cellCenter(cell: MapCell | LatLngLike): [number, number] {
   return [cell.latitude, cell.longitude];
 }
 
@@ -83,8 +85,6 @@ export function isMappable(latitude: number | null, longitude: number | null): b
 export const LOCATION_METHOD_LABELS: Record<string, string> = {
   source: 'Official block-level coordinates',
   'block-centroid': 'Approximate block centroid',
-  // Not "no usable location": some unmapped rows have a block that the next matching pass
-  // will place. Which case applies is not public per record, so the label states the fact.
   unmapped: 'Not mapped',
 };
 
@@ -93,10 +93,7 @@ export function locationMethodLabel(method: string): string {
 }
 
 /**
- * Why a record can be off the map. True of every unmapped record without saying which case
- * applies, because the API tells only the first apart (its `block` is null). The third case
- * includes records changed since the pass because a re-read whose block changes resets the
- * stored position.
+ * Why a record can be off the map.
  */
 export const UNMAPPED_REASONS =
   'A record stays off the map when it has no recognisable hundred-block, when no official crime report with coordinates shares its block, or when it was collected or changed after the last local matching pass.';
@@ -110,10 +107,6 @@ export interface PositionGroup<T extends LatLngLike> {
 
 /**
  * Items on exactly the same coordinate, one group per position in first-seen order.
- *
- * Find My Car rows all sit on a block centroid, so every record on one block shares one
- * stored coordinate. Drawn one marker per record they stack, and a click opens only the top
- * one. Matching is exact, so nearby records are never merged and no position moves.
  */
 export function groupByPosition<T extends LatLngLike>(items: readonly T[]): PositionGroup<T>[] {
   const groups = new Map<string, PositionGroup<T>>();
@@ -127,8 +120,128 @@ export function groupByPosition<T extends LatLngLike>(items: readonly T[]): Posi
   return Array.from(groups.values());
 }
 
-/** Marker radius in pixels: 5 for one record, growing with the log of the count, capped at 12. */
+/** Marker radius in pixels for legacy points mode: 5 for one record, growing with log2, capped at 12. */
 export function markerRadius(count: number): number {
   if (!Number.isFinite(count) || count <= 1) return 5;
   return Math.min(12, 5 + 1.5 * Math.log2(count));
+}
+
+/** Clamp a Leaflet zoom value to the integer 0–19 contract range. */
+export function clampMapZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return DEFAULT_ZOOM;
+  return Math.max(0, Math.min(19, Math.round(zoom)));
+}
+
+export interface ZoomReporter {
+  /** Clamp observed zoom and notify only when the integer zoom level changed. */
+  report: (observedZoom: number) => number;
+  /** Reset remembered zoom without notifying. */
+  reset: (initialZoom?: number) => void;
+  /** Last remembered integer zoom level. */
+  lastZoom: () => number;
+}
+
+/**
+ * Deduplicating zoom reporter for a Leaflet map instance.
+ * Clamps observed zoom to 0..19, compares against the last remembered value,
+ * updates the remembered value before invoking `onZoomChange`, and ignores duplicates.
+ */
+export function createZoomReporter(
+  onZoomChange: (zoom: number) => void,
+  initialZoom = DEFAULT_ZOOM,
+): ZoomReporter {
+  let remembered = clampMapZoom(initialZoom);
+  return {
+    report(observedZoom: number): number {
+      const clamped = clampMapZoom(observedZoom);
+      if (clamped === remembered) return remembered;
+      remembered = clamped;
+      onZoomChange(clamped);
+      return clamped;
+    },
+    reset(nextInitialZoom = DEFAULT_ZOOM): void {
+      remembered = clampMapZoom(nextInitialZoom);
+    },
+    lastZoom(): number {
+      return remembered;
+    },
+  };
+}
+
+/**
+ * Base grid cell size in degrees requested for a zoom integer (docs/API.md § clusters):
+ * zoom 0–8 = .05; 9–10 = .02; 11–12 = .01; 13–14 = .005; 15–19 = .002.
+ */
+export function zoomRequestedCellSize(zoom: number): number {
+  const z = clampMapZoom(zoom);
+  if (z <= 8) return 0.05;
+  if (z <= 10) return 0.02;
+  if (z <= 12) return 0.01;
+  if (z <= 14) return 0.005;
+  return 0.002;
+}
+
+/**
+ * Quantitative area-bubble radius: `28 * sqrt(count / maxCount)`.
+ * No floor is clamped onto the visible data circle so its area (`π r²`) is strictly
+ * proportional to `count`. Hit targets and halos are sized separately.
+ */
+export function clusterBubbleRadius(count: number, maxCount: number): number {
+  if (!Number.isFinite(count) || !Number.isFinite(maxCount) || count <= 0 || maxCount <= 0) {
+    return 0;
+  }
+  const ratio = Math.min(1, count / maxCount);
+  return MAX_CLUSTER_BUBBLE_RADIUS * Math.sqrt(ratio);
+}
+
+/**
+ * Separate interactive hit-target radius: guarantees at least a 24px diameter (`radius >= 12`)
+ * without distorting the visible bubble's quantitative area scale.
+ */
+export function clusterHitRadius(visibleRadius: number): number {
+  if (!Number.isFinite(visibleRadius) || visibleRadius <= 0) return MIN_CLUSTER_HIT_RADIUS;
+  return Math.max(MIN_CLUSTER_HIT_RADIUS, Math.ceil(visibleRadius + 3));
+}
+
+/** Quiet separate halo radius drawn behind an area bubble. */
+export function clusterHaloRadius(visibleRadius: number): number {
+  if (!Number.isFinite(visibleRadius) || visibleRadius <= 0) return 0;
+  return Math.max(5, visibleRadius + 3);
+}
+
+/**
+ * True only when the visible bubble has enough room to fit its exact count text inside
+ * without colliding with the bubble border.
+ */
+export function canFitClusterLabel(visibleRadius: number, labelText: string): boolean {
+  if (!Number.isFinite(visibleRadius) || visibleRadius < 13 || !labelText) return false;
+  const availableWidth = visibleRadius * 2 - 8;
+  const neededWidth = labelText.length * 6.5;
+  return availableWidth >= neededWidth;
+}
+
+export interface ClusterSizeStop {
+  count: number;
+  radius: number;
+  label: string;
+}
+
+/**
+ * Reference bubble sizes for the Areas size legend, using the exact `28 * sqrt(count / max)`
+ * scale.
+ */
+export function clusterSizeLegend(maxCount: number): ClusterSizeStop[] {
+  if (!Number.isFinite(maxCount) || maxCount < 1) return [];
+  const ceiling = Math.floor(maxCount);
+  const candidates = [
+    1,
+    Math.max(1, Math.round(ceiling * 0.25)),
+    ceiling,
+  ];
+  const unique = Array.from(new Set(candidates)).sort((a, b) => a - b);
+  return unique.map((count) => ({
+    count,
+    radius: clusterBubbleRadius(count, ceiling),
+    label: formatCount(count),
+  }));
 }
