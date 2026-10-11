@@ -80,22 +80,6 @@ export default function HeadlineStats({
         <div className="headline__primary">
           <span className="headline__label">Selected source records</span>
           <span className="hero-figure">{formatCount(total)}</span>
-          <span className="headline__meta">
-            <span className="headline__view">{viewLabel}</span>
-            <span className="headline__sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="headline__sub">
-              {emptySelection
-                ? (emptyReason ?? 'No record types are selected.')
-                : `Dated ${formatDateRange(dateRange.from, dateRange.to)}`}
-            </span>
-            {stale ? (
-              <span className="updating-pill" role="status">
-                Updating…
-              </span>
-            ) : null}
-          </span>
         </div>
 
         <details className="selection-details">
@@ -129,6 +113,23 @@ export default function HeadlineStats({
             </div>
           </dl>
         </details>
+
+        <div className="headline__meta">
+          <span className="headline__view">{viewLabel}</span>
+          <span className="headline__sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="headline__sub">
+            {emptySelection
+              ? (emptyReason ?? 'No record types are selected.')
+              : `Dated ${formatDateRange(dateRange.from, dateRange.to)}`}
+          </span>
+          {stale ? (
+            <span className="updating-pill" role="status">
+              Updating…
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {chips.length > 0 && onChangeFilters ? (
@@ -158,7 +159,7 @@ export default function HeadlineStats({
       ) : null}
 
       <p className="headline__caveat">
-        Counts are <strong>source records</strong>, not unique crimes or current locations.
+        <strong>Source records</strong>—not unique crimes or current locations.
       </p>
     </section>
   );

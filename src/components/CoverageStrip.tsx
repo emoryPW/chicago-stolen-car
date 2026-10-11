@@ -51,19 +51,23 @@ export default function CoverageStrip({
         <>
           <div className="coverage-strip__brief" aria-label="Loaded through dates by source">
             <Database size={13} aria-hidden="true" className="coverage-strip__icon" />
-            {sourceItems.map((item) => (
-              <span key={item.id} className="coverage-strip__brief-item">
-                <strong className="coverage-strip__brief-name">{item.shortName}</strong>:{' '}
-                <span className="coverage-strip__brief-date">{item.shortDate}</span>
-              </span>
-            ))}
-            <span className="coverage-strip__badge">Tow history incomplete</span>
+            <div className="coverage-strip__sources">
+              {sourceItems.map((item) => (
+                <span key={item.id} className="coverage-strip__brief-item">
+                  <strong className="coverage-strip__brief-name">{item.shortName}</strong>:{' '}
+                  <span className="coverage-strip__brief-date">{item.shortDate}</span>
+                </span>
+              ))}
+            </div>
           </div>
 
           <details className="coverage-strip__details">
             <summary className="coverage-strip__summary">
-              <ChevronRight size={13} aria-hidden="true" className="coverage-strip__chevron" />
-              <span>Source coverage details ({sourceItems.length})</span>
+              <span className="coverage-strip__summary-label">
+                <ChevronRight size={13} aria-hidden="true" className="coverage-strip__chevron" />
+                <span>Source details ({sourceItems.length})</span>
+              </span>
+              <span className="coverage-strip__badge">Tow history incomplete</span>
             </summary>
             <div className="coverage-strip__body">
               <p className="coverage-strip__text">

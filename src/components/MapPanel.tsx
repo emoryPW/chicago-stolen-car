@@ -706,13 +706,13 @@ export default function MapPanel({
   const shortMapState =
     mode === 'clusters'
       ? isInteractive && !nothingToDraw && data?.mode === 'clusters' && data.coarsened
-        ? `Coarser ${activeCellSize}° areas · all matching mapped records included.`
-        : `${activeCellSize}° areas · all matching mapped records included.`
+        ? `Coarser ${activeCellSize}° areas · all mapped matches.`
+        : `${activeCellSize}° areas · all mapped matches.`
       : mode === 'points'
         ? isInteractive && !nothingToDraw && data?.mode === 'points' && data.truncated
           ? `Points · ${formatCount(data.points.length)} of ${formatCount(data.total)} mapped records (sample).`
-          : 'Points · all matching mapped records included.'
-        : `${activeCellSize}° count grid · all matching mapped records included.`;
+          : 'Points · all mapped matches.'
+        : `${activeCellSize}° count grid · all mapped matches.`;
 
   return (
     <section
@@ -720,19 +720,16 @@ export default function MapPanel({
       aria-labelledby="map-title"
       aria-busy={loading || stale}
     >
-      <div className="panel__head">
-        <div>
-          <div className="analysis-panel__title-row">
-            <h2 className="panel__title" id="map-title">
-              Where the records are
-            </h2>
-            {stale ? (
-              <span className="updating-pill" role="status">
-                Updating for current filters…
-              </span>
-            ) : null}
-          </div>
-          <p className="panel__sub map-panel__short-state">{shortMapState}</p>
+      <div className="panel__head map-panel__head">
+        <div className="analysis-panel__title-row map-panel__title-row">
+          <h2 className="panel__title" id="map-title">
+            Map
+          </h2>
+          {stale ? (
+            <span className="updating-pill" role="status">
+              Updating for current filters…
+            </span>
+          ) : null}
         </div>
 
         <div className="map-panel__controls">
@@ -779,6 +776,8 @@ export default function MapPanel({
             </label>
           ) : null}
         </div>
+
+        <p className="panel__sub map-panel__short-state">{shortMapState}</p>
       </div>
 
       <div className={`map-shell${stale ? ' is-stale' : ''}`}>

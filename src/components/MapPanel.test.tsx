@@ -66,6 +66,8 @@ describe('MapPanel', () => {
     expect(html).toContain('Area bubble size scale');
     expect(html).toContain('12 aggregate areas covering all 1,110 mapped matching records');
     expect(html).toContain('Showing 1–10 of 12 areas');
+    expect(html).toContain('<h2 class="panel__title" id="map-title">Map</h2>');
+    expect(html).toContain('Coarser 0.05° areas · all mapped matches.');
     expect(html).not.toContain('Updating for current filters…');
     expect(html).toContain('aria-busy="false"');
     expect(html).toMatch(/<button[^>]*>[^<]*<svg[^>]*>[\s\S]*?<\/svg>\s*Fit to results<\/button>/);
