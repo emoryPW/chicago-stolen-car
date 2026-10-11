@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlencode
 
 from . import CRIME_SOURCE_ID
+from .budget import BudgetExceeded
 from .db import EventRecord, Run, commit_page, ensure_salt, finish_run, resume_or_start_run
 from .http_client import AccessDenied, HttpClient, RequestFailed
 from .normalize import (
@@ -28,11 +29,24 @@ from .normalize import (
 )
 
 ENDPOINT = "https://data.cityofchicago.org/resource/ijzp-q8t2.json"
+CRIME_METADATA_ENDPOINT = "https://data.cityofchicago.org/api/views/ijzp-q8t2.json"
 PRIMARY_TYPE = "MOTOR VEHICLE THEFT"
 SELECT_FIELDS = "id,case_number,date,block,description,latitude,longitude,updated_on"
 DEFAULT_PAGE_SIZE = 5000
 DEFAULT_YEARS = 5
 REQUIRED_FIELDS = ("id", "date")
+CRIME_REQUIRED_COLUMNS = (
+    "id",
+    "case_number",
+    "date",
+    "block",
+    "description",
+    "latitude",
+    "longitude",
+    "updated_on",
+    "primary_type",
+)
+
 
 
 MIN_YEAR = 1900
@@ -45,16 +59,19 @@ def chicago_today(now: Optional[datetime] = None) -> date:
 
     Event dates are Chicago local days, so a bound derived from the machine's own clock or
     from UTC could name a day that has not started (or has already ended) locally. When the
-    system carries no tz database the fixed CST offset is used; the bound is inclusive, so the
-    worst case near midnight is one extra empty day, never a silently dropped one.
+    system carries no tz database for America/Chicago, raise a visible failure rather than
+    silently falling back to a fixed offset.
     """
     now = now or datetime.now(timezone.utc)
     try:
         from zoneinfo import ZoneInfo
 
         return now.astimezone(ZoneInfo("America/Chicago")).date()
-    except Exception:  # pragma: no cover - depends on the host tz database
-        return (now - timedelta(hours=6)).date()
+    except Exception as error:
+        raise RuntimeError(
+            "timezone America/Chicago is unavailable; install tzdata or configure system timezone database"
+        ) from error
+
 
 
 def default_since(today: Optional[date] = None) -> str:
@@ -127,6 +144,46 @@ def parse_page(body: str) -> List[Dict[str, Any]]:
     return payload
 
 
+def preflight_crime_schema(client: HttpClient) -> Dict[str, Any]:
+    """Preflights official crime dataset schema metadata.
+
+    Verifies that required column definitions exist in upstream metadata without treating
+    null or omitted optional cells in individual rows as schema loss.
+    """
+    response = client.get(CRIME_METADATA_ENDPOINT)
+    try:
+        payload = json.loads(response.body)
+    except ValueError as error:
+        raise ParseError("crime schema metadata response was not valid JSON") from error
+    if not isinstance(payload, dict):
+        raise ParseError("unexpected crime schema metadata response shape")
+    columns = payload.get("columns")
+    if not isinstance(columns, list):
+        raise ParseError("crime schema metadata missing columns definition")
+
+    column_names = set()
+    for col in columns:
+        if isinstance(col, dict):
+            field_name = col.get("fieldName") or col.get("name")
+            if isinstance(field_name, str) and field_name.strip():
+                column_names.add(field_name.strip())
+        elif isinstance(col, str) and col.strip():
+            column_names.add(col.strip())
+
+    missing = [name for name in CRIME_REQUIRED_COLUMNS if name not in column_names]
+    if missing:
+        raise ParseError(
+            "crime schema metadata missing required columns: {}".format(", ".join(missing))
+        )
+    return {
+        "status": "ok",
+        "dataset_id": "ijzp-q8t2",
+        "columns_found": len(column_names),
+        "required_columns": list(CRIME_REQUIRED_COLUMNS),
+    }
+
+
+
 def to_record(row: Dict[str, Any]) -> EventRecord:
     """Maps one official crime report to a normalized, publishable event record."""
     occurred_at, occurred_date = parse_iso_datetime(row.get("date"))
@@ -175,12 +232,17 @@ def import_crimes(
     refresh: bool = False,
     should_stop: Optional[Callable[[], bool]] = None,
     log: Callable[[str], None] = print,
+    preflight: bool = False,
+    on_run_start: Optional[Callable[[Run], None]] = None,
 ) -> Dict[str, Any]:
     """Runs a bounded import and returns a sanitized summary.
 
     Status is honest: ``complete`` only when the traversal reached the end of the requested
     scope; a budget stop, interruption or failure stays ``partial``/``failed``.
     """
+    if preflight:
+        preflight_crime_schema(client)
+
     salt = ensure_salt(conn)
     signature = query_signature(since, until, page_size)
     run: Run = resume_or_start_run(
@@ -192,6 +254,8 @@ def import_crimes(
         page_budget=max_pages,
         refresh=refresh,
     )
+    if on_run_start is not None:
+        on_run_start(run)
     # Resume replays the last committed page: upserts are idempotent, so replaying cannot
     # double count, while starting after an uncommitted page cannot lose rows.
     last_id = int(run.cursor.get("prev_id", 0) or 0)
@@ -249,6 +313,8 @@ def import_crimes(
     except RequestFailed:
         finish_run(conn, run, "failed", "request_failed")
         raise
+    except BudgetExceeded as error:
+        status, reason = "partial", getattr(error, "reason", "budget_reached") or "budget_reached"
     except KeyboardInterrupt:
         finish_run(conn, run, "partial", "interrupted")
         raise

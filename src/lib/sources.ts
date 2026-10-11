@@ -167,9 +167,17 @@ export function mergeSourceCatalog(
   }));
 }
 
+export function shortSourceLabel(source: { id: string; name: string }): string {
+  if (source.id === 'chicago-crimes') return 'Crime reports';
+  if (source.id === 'cpd-find-my-car') return 'Find My Car';
+  return source.name;
+}
+
 export interface SourceCoverageItem {
   id: string;
   name: string;
+  shortName: string;
+  shortDate: string;
   status: SourceStatus;
   statusLabel: string;
   statusTone: StatusPresentation['tone'];
@@ -247,6 +255,8 @@ export function describeSourceCoverage(source: MetaSource): SourceCoverageItem {
   return {
     id: source.id,
     name: source.name,
+    shortName: shortSourceLabel(source),
+    shortDate,
     status: source.status,
     statusLabel: pres.label,
     statusTone: pres.tone,

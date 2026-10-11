@@ -60,7 +60,7 @@ export function isAbort(error: unknown): boolean {
 export function describeError(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 0) {
-      return 'Could not reach the Atlas API. Start it with `npm run dev` (API on port 3001) and try again.';
+      return 'Could not reach the Atlas API. Please check your connection and try again.';
     }
     return error.message;
   }

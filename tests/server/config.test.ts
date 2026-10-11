@@ -87,6 +87,32 @@ describe('loadConfig reads the environment it is given', () => {
       '/tmp/isolated-preview-dist',
     );
   });
+
+  it('parses REQUIRE_DATA strictly and defaults to false', () => {
+    expect(loadConfig({}).requireData).toBe(false);
+    expect(loadConfig({ REQUIRE_DATA: '   ' }).requireData).toBe(false);
+    expect(loadConfig({ REQUIRE_DATA: 'false' }).requireData).toBe(false);
+    expect(loadConfig({ REQUIRE_DATA: '0' }).requireData).toBe(false);
+    expect(loadConfig({ REQUIRE_DATA: 'true' }).requireData).toBe(true);
+    expect(loadConfig({ REQUIRE_DATA: 'TRUE' }).requireData).toBe(true);
+    expect(loadConfig({ REQUIRE_DATA: '1' }).requireData).toBe(true);
+    for (const invalid of ['yes', 'no', '2', 'maybe']) {
+      expect(() => loadConfig({ REQUIRE_DATA: invalid })).toThrow(/REQUIRE_DATA/);
+    }
+  });
+
+  it('parses API_RATE_LIMIT_MAX strictly, defaulting to 0 (disabled)', () => {
+    expect(loadConfig({}).rateLimitMax).toBe(0);
+    expect(loadConfig({ API_RATE_LIMIT_MAX: '   ' }).rateLimitMax).toBe(0);
+    expect(loadConfig({ API_RATE_LIMIT_MAX: '0' }).rateLimitMax).toBe(0);
+    expect(loadConfig({ API_RATE_LIMIT_MAX: ' 0 ' }).rateLimitMax).toBe(0);
+    expect(loadConfig({ API_RATE_LIMIT_MAX: '1200' }).rateLimitMax).toBe(1200);
+    expect(() => loadConfig({ API_RATE_LIMIT_MAX: '-1' })).toThrow(/API_RATE_LIMIT_MAX/);
+    expect(() => loadConfig({ API_RATE_LIMIT_MAX: '-1200' })).toThrow(/API_RATE_LIMIT_MAX/);
+    expect(() => loadConfig({ API_RATE_LIMIT_MAX: 'abc' })).toThrow(/API_RATE_LIMIT_MAX/);
+    expect(() => loadConfig({ API_RATE_LIMIT_MAX: '1e4' })).toThrow(/API_RATE_LIMIT_MAX/);
+    expect(() => loadConfig({ API_RATE_LIMIT_MAX: '1000001' })).toThrow(/API_RATE_LIMIT_MAX/);
+  });
 });
 
 describe('public run reason allowlist', () => {

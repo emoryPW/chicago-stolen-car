@@ -3,6 +3,13 @@ export interface FocusRequest {
   id: string;
   latitude: number;
   longitude: number;
+  /** Remembered public coordinate for resolving across same-scope resolution changes. */
+  anchorLat?: number;
+  anchorLng?: number;
+  /** Initial cell size at the time the area anchor was selected. */
+  anchorCellSize?: number;
+  /** Filter scope (`filterKey(filters)`) under which this focus was created. */
+  scopeKey?: string;
   label: string;
   /** Optional area cell size in degrees when focusing an aggregate area. */
   cellSize?: number;

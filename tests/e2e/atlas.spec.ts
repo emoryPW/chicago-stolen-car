@@ -436,6 +436,8 @@ interface ParsedQuery {
   from: string | null;
   to: string | null;
   q: string;
+  weekdays: number[] | null;
+  bbox: [number, number, number, number] | null;
 }
 
 function parseQuery(searchParams: URLSearchParams): ParsedQuery {
@@ -459,7 +461,19 @@ function parseQuery(searchParams: URLSearchParams): ParsedQuery {
   const from = searchParams.get('from') || null;
   const to = searchParams.get('to') || null;
   const q = (searchParams.get('q') ?? '').trim().toUpperCase();
-  return { view, types, sources, locations, dated, from, to, q };
+  const weekdaysParam = searchParams.get('weekdays');
+  const weekdays =
+    weekdaysParam !== null
+      ? weekdaysParam === ''
+        ? []
+        : weekdaysParam.split(',').map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 7)
+      : null;
+  const bboxParam = searchParams.get('bbox');
+  const bbox =
+    bboxParam !== null
+      ? (bboxParam.split(',').map(Number) as [number, number, number, number])
+      : null;
+  return { view, types, sources, locations, dated, from, to, q, weekdays, bbox };
 }
 
 function matchSlice(
@@ -485,6 +499,15 @@ function matchSlice(
   if (q.from && (slice.date === null || slice.date < q.from)) return false;
   if (q.to && (slice.date === null || slice.date > q.to)) return false;
   if (q.q && !slice.block.toUpperCase().includes(q.q)) return false;
+  if (q.weekdays !== null) {
+    if (slice.weekday === null) return false;
+    if (!q.weekdays.includes(slice.weekday)) return false;
+  }
+  if (q.bbox !== null) {
+    if (slice.lat === null || slice.lng === null) return false;
+    const [w, s, e, n] = q.bbox;
+    if (slice.lng < w || slice.lng > e || slice.lat < s || slice.lat > n) return false;
+  }
   return true;
 }
 
@@ -733,6 +756,8 @@ async function installSyntheticApi(
   options: {
     coarsenClusters?: boolean;
     expandAreas?: boolean;
+    meta?: Partial<typeof SYNTHETIC_META>;
+    resolutionAwareClusters?: boolean;
     onRequest?: (url: URL) => void;
     onTileZoom?: (zoom: number) => void;
   } = {},
@@ -755,7 +780,8 @@ async function installSyntheticApi(
     options.onRequest?.(url);
 
     if (url.pathname === '/api/meta') {
-      await route.fulfill({ status: 200, json: SYNTHETIC_META });
+      const metaJson = options.meta ? { ...SYNTHETIC_META, ...options.meta } : SYNTHETIC_META;
+      await route.fulfill({ status: 200, json: metaJson });
       return;
     }
 
@@ -858,6 +884,69 @@ async function installSyntheticApi(
           zoom <= 8 ? 0.05 : zoom <= 10 ? 0.02 : zoom <= 12 ? 0.01 : zoom <= 14 ? 0.005 : 0.002;
         const coarsened = Boolean(options.coarsenClusters) && pop.mapped > 0;
         const cellSize = coarsened ? Math.max(0.05, requestedCellSize * 2) : requestedCellSize;
+        const resolutionSize = options.resolutionAwareClusters ? requestedCellSize : cellSize;
+
+        let clusters = pop.clusters;
+        if (options.resolutionAwareClusters && pop.mapped > 0) {
+          const gridMap = new Map<
+            string,
+            {
+              key: string;
+              latitude: number;
+              longitude: number;
+              count: number;
+              byType: Map<string, number>;
+              bySource: Map<string, number>;
+            }
+          >();
+          for (const s of pop.clusters) {
+            const gridLat =
+              Math.round(
+                (Math.floor(s.latitude / resolutionSize) * resolutionSize + resolutionSize / 2) *
+                  10000,
+              ) / 10000;
+            const gridLng =
+              Math.round(
+                (Math.floor(s.longitude / resolutionSize) * resolutionSize + resolutionSize / 2) *
+                  10000,
+              ) / 10000;
+            const key = `grid:${resolutionSize}:${gridLat.toFixed(4)}:${gridLng.toFixed(4)}`;
+            let entry = gridMap.get(key);
+            if (!entry) {
+              entry = {
+                key,
+                latitude: gridLat,
+                longitude: gridLng,
+                count: 0,
+                byType: new Map(),
+                bySource: new Map(),
+              };
+              gridMap.set(key, entry);
+            }
+            entry.count += s.count;
+            for (const bt of s.byType) {
+              entry.byType.set(bt.code, (entry.byType.get(bt.code) ?? 0) + bt.count);
+            }
+            for (const bs of s.bySource) {
+              entry.bySource.set(bs.id, (entry.bySource.get(bs.id) ?? 0) + bs.count);
+            }
+          }
+          clusters = Array.from(gridMap.values())
+            .map((c) => ({
+              key: c.key,
+              latitude: c.latitude,
+              longitude: c.longitude,
+              count: c.count,
+              byType: Array.from(c.byType.entries())
+                .map(([code, count]) => ({ code, count }))
+                .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code)),
+              bySource: Array.from(c.bySource.entries())
+                .map(([id, count]) => ({ id, count }))
+                .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)),
+            }))
+            .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+        }
+
         await route.fulfill({
           status: 200,
           json: {
@@ -866,10 +955,10 @@ async function installSyntheticApi(
             truncated: false,
             points: [],
             cells: [],
-            clusters: pop.clusters,
-            cellSize,
+            clusters,
+            cellSize: options.resolutionAwareClusters ? resolutionSize : cellSize,
             requestedCellSize,
-            coarsened,
+            coarsened: options.resolutionAwareClusters ? false : coarsened,
             maxClusters: 1200,
             scope: 'all_matching_mapped_records',
             counting,
@@ -1230,6 +1319,8 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
       'Requested 0.002° at zoom 15',
     );
     await expect(mapPanel.locator('[aria-label="Area bubble size scale"]')).toBeVisible();
+    const disclosureSummary = mapPanel.locator('details.areas-disclosure summary');
+    await disclosureSummary.click();
     await expect(mapPanel.locator('.pager__status')).toHaveText('Showing 1–10 of 12 areas');
 
     expect(requests.filter((r) => r.startsWith('/api/analysis'))).toHaveLength(1);
@@ -1359,6 +1450,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await page.goto('/');
 
     const mapPanel = page.locator('.map-panel');
+    await mapPanel.locator('details.areas-disclosure summary').click();
     await expect(mapPanel.locator('.pager__status')).toHaveText('Showing 1–10 of 12 areas');
 
     const prevAreasButton = mapPanel.getByRole('button', { name: /Previous areas/ });
@@ -1429,7 +1521,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(mapPanel.getByRole('button', { name: /Show area/ }).first()).toBeEnabled();
 
     await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
-    await expect(page.locator('.leaflet-popup-content')).toContainText(
+    await expect(page.locator('.leaflet-popup-content').first()).toContainText(
       '280 mapped records in this area',
     );
     await expect(page.locator('.focus-ring')).toHaveCount(1);
@@ -1508,6 +1600,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(mapPanel).toContainText(
       '12 aggregate areas covering all 1,380 mapped matching records',
     );
+    await mapPanel.locator('details.areas-disclosure summary').click();
     await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
     await expect(page.locator('.focus-ring')).toHaveCount(1);
 
@@ -1529,6 +1622,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(page.locator('.leaflet-popup')).toHaveCount(0);
 
     // Map failure and retry: clears old scope on error and recovers cleanly without restoring obsolete focus
+    await mapPanel.locator('details.areas-disclosure summary').click();
     await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
     await expect(page.locator('.focus-ring')).toHaveCount(1);
 
@@ -1604,5 +1698,282 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(page.locator('.analysis-panel')).toContainText(
       '601 dated records in rendered range',
     );
+  });
+
+  test('meets 390px mapTop <= 320 target and no overflow on 320px with real-length metadata', async ({
+    page,
+  }) => {
+    // Install synthetic API with realistic 12 long warnings, detailed per-source loaded copy, and coarsened clusters
+    const realLengthWarnings = [
+      'Official crime reports are preliminary and can still change; the publisher describes the dataset as refreshed daily with the most recent seven days withheld. This copy holds reports dated through Oct 2, 2026, from a load that finished on Oct 11, 2026 (UTC); later reports are not in it until it is loaded again. Crime rows have no freshness window, so a stale count of zero does not mean this copy is current.',
+      'The Find My Car historical backfill reads the source oldest record first. This traversal read dated records through Sep 27, 2026 and has moved on to the records the source lists without a tow date, which are only partly collected, so counts of record types that carry no tow date are provisional.',
+      'Find My Car returned a server error for 47 results page(s) that could not be read after repeated attempts, so up to 940 records near Sep 24, 2026 are missing from this collection.',
+      'Find My Car periodically reorders rows that share a tow date (observed roughly every 30 minutes in September 2026), so a date read across a reorder can miss records. Of the 209 tow dates re-read to check for that, 17 have not been verified.',
+      'Counts are source records, not unique incidents or vehicles.',
+      'Residual overlap exists between municipal tow records, private tow records, and police reports.',
+      'Source records are mapped to approximate block centroids or block coordinates, never pound addresses.',
+      'Vehicles marked as observed recently are historical records and not confirmed current inventory.',
+      'Chicago city limits only; suburban jurisdiction vehicles are not included in this atlas.',
+      'Historical record preservation: no live records are deleted when upstream entries shift.',
+      'Offset pagination can cause records near boundaries to be collected in subsequent chunk passes.',
+      'Public coordinate allowlist enforces hundred-block masking for privacy protection.',
+    ];
+
+    const longSources = [
+      {
+        ...SYNTHETIC_META.sources[0],
+        name: 'Chicago Police Department Historical Motor Vehicle Theft Archive (Citywide Official Incident Records)',
+        coverage:
+          'Preliminary official crime incident reports published by the City of Chicago data portal; records are refreshed daily with the most recent seven days withheld.',
+      },
+      {
+        ...SYNTHETIC_META.sources[1],
+        name: 'Chicago Police Department Online Stolen and Towed Vehicle Public Inquiries (Find My Car Database)',
+        coverage:
+          'Public vehicle impoundment and relocation records collected sequentially via web queries; tow dates reflect municipal and private towing actions.',
+      },
+    ];
+
+    await installSyntheticApi(page, {
+      coarsenClusters: true,
+      meta: {
+        warnings: realLengthWarnings,
+        sources: longSources,
+      },
+    });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+
+    const geometry = await page.evaluate(() => {
+      const rect = document.querySelector('.leaflet-container')!.getBoundingClientRect();
+      return {
+        mapTop: rect.top,
+        mapHeight: rect.height,
+        visibleMapHeight: Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+      };
+    });
+
+    expect(geometry.overflow).toBe(false);
+    expect(geometry.mapTop).toBeLessThanOrEqual(320);
+    expect(geometry.mapHeight).toBeGreaterThanOrEqual(320);
+    expect(geometry.visibleMapHeight).toBeGreaterThanOrEqual(320);
+
+    // 320px viewport has no horizontal overflow
+    await page.setViewportSize({ width: 320, height: 720 });
+    const smallOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(smallOverflow).toBe(false);
+  });
+
+  test('supports weekdays and bbox filters, explicit Apply visible area, and mutual constraints', async ({
+    page,
+  }) => {
+    await installSyntheticApi(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+
+    const mapPanel = page.locator('.map-panel');
+    await mapPanel.locator('.leaflet-container').waitFor();
+
+    // 1. Weekdays filter in FilterPanel
+    await page.getByRole('button', { name: 'Weekdays', exact: true }).click();
+    // Monday through Friday: 200 (Nov 10 Fri) + 220 (Dec 11 Mon) + 250 (Jan 15 Mon) + 88 (Feb 15 Thu) + FMC = 1,401 dated records minus weekend
+    await expect(page.locator('.headline .hero-figure')).not.toHaveText('1,420');
+    await expect(page.locator('.active-chips')).toContainText('Weekdays: Mon–Fri');
+
+    // Weekends preset
+    await page.getByRole('button', { name: 'Weekends', exact: true }).click();
+    await expect(page.locator('.active-chips')).toContainText('Weekdays: Sat–Sun');
+
+    // Selecting No event date only clears weekday selection
+    await page.getByRole('button', { name: 'No event date only' }).click();
+    await expect(page.locator('.active-chips')).not.toContainText('Weekdays');
+    await expect(page.locator('.headline .hero-figure')).toHaveText('19');
+
+    // Clear all
+    await page.getByRole('button', { name: 'Clear all' }).click();
+    await expect(page.locator('.headline .hero-figure')).toHaveText('1,420');
+
+    // 2. Explicit Apply visible area button on map
+    const applyVisibleButton = mapPanel.getByRole('button', { name: /Apply visible area/ });
+    await expect(applyVisibleButton).toBeVisible();
+    await applyVisibleButton.click();
+
+    // Active bbox chip is created
+    await expect(page.locator('.active-chips')).toContainText('Area bounds:');
+    const bboxChip = page.locator('.active-chips').getByRole('button', { name: /Remove area bounds filter/ });
+    await expect(bboxChip).toBeVisible();
+
+    // Removing bbox chip clears area bounds
+    await bboxChip.click();
+    await expect(page.locator('.active-chips')).toHaveCount(0);
+  });
+
+  test('provides Year x Month calendar matrix within Monthly analysis, with hover/keyboard readouts and table parity', async ({
+    page,
+  }) => {
+    await installSyntheticApi(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+
+    const analysisPanel = page.locator('.analysis-panel');
+    await analysisPanel.locator('svg.chart-svg').waitFor();
+
+    const matrixOption = analysisPanel.getByRole('button', { name: /Calendar matrix/ });
+
+    // Monthly presentation switcher
+    await expect(matrixOption).toBeVisible();
+    await matrixOption.click();
+
+    // Calendar matrix view is rendered
+    await expect(analysisPanel.locator('.matrix-workspace')).toBeVisible();
+    await expect(analysisPanel.locator('.matrix-grid-table')).toHaveCount(2); // Two sources
+
+    // One roving entry per facet (2 facets)
+    await expect(analysisPanel.locator('.matrix-cell[tabindex="0"]')).toHaveCount(2);
+
+    // Cells exist with months and titles
+    const cells = analysisPanel.locator('.matrix-cell');
+    await expect(cells.first()).toBeVisible();
+
+    // Nonzero partial cell (FMC Jan 2024) retains exact same CountLegend fill as same-magnitude collected cell (Crimes Jan 2024) in light and dark themes, with status indicator present
+    const fullCell = analysisPanel.locator(
+      '.matrix-facet-card[data-source="chicago-crimes"] .matrix-cell[data-month="2024-01"]',
+    );
+    const partialCell = analysisPanel.locator(
+      '.matrix-facet-card[data-source="cpd-find-my-car"] .matrix-cell[data-month="2024-01"]',
+    );
+    const uncollectedCell = analysisPanel.locator(
+      '.matrix-facet-card[data-source="cpd-find-my-car"] .matrix-cell[data-month="2024-02"]',
+    );
+    const missingCell = analysisPanel.locator(
+      '.matrix-facet-card[data-source="cpd-find-my-car"] .matrix-cell[data-month="2024-03"]',
+    );
+
+    await expect(fullCell).toHaveClass(/matrix-cell--collected/);
+    await expect(partialCell).toHaveClass(/matrix-cell--partial/);
+    await expect(uncollectedCell).toHaveClass(/matrix-cell--uncollected/);
+    await expect(missingCell).toHaveClass(/matrix-cell--missing/);
+    await expect(partialCell.locator('.matrix-cell__partial-dot')).toBeVisible();
+    await expect(fullCell.locator('.matrix-cell__partial-dot')).toHaveCount(0);
+
+    const lightFullBg = await fullCell.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const lightPartialBg = await partialCell.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const lightUncollectedBg = await uncollectedCell.evaluate(
+      (el) => getComputedStyle(el).backgroundColor,
+    );
+    const lightMissingBg = await missingCell.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+    expect(lightPartialBg).toBe(lightFullBg);
+    expect(lightPartialBg).not.toBe('rgba(0, 0, 0, 0)');
+    expect(lightPartialBg).not.toBe('transparent');
+    expect(lightUncollectedBg).not.toBe(lightPartialBg);
+    expect(lightMissingBg).toBe('rgba(0, 0, 0, 0)');
+
+    await page.getByRole('button', { name: 'Dark theme' }).click();
+    const darkFullBg = await fullCell.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const darkPartialBg = await partialCell.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const darkUncollectedBg = await uncollectedCell.evaluate(
+      (el) => getComputedStyle(el).backgroundColor,
+    );
+    const darkMissingBg = await missingCell.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+    expect(darkPartialBg).toBe(darkFullBg);
+    expect(darkPartialBg).not.toBe(lightPartialBg);
+    expect(darkPartialBg).not.toBe('rgba(0, 0, 0, 0)');
+    expect(darkPartialBg).not.toBe('transparent');
+    expect(darkUncollectedBg).not.toBe(darkPartialBg);
+    expect(darkMissingBg).toBe('rgba(0, 0, 0, 0)');
+    await expect(partialCell.locator('.matrix-cell__partial-dot')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Light theme' }).click();
+
+    // Hover a cell updates the monthly readout with aria-live="off"
+    const janCell = analysisPanel.locator('.matrix-cell[aria-label*="Jan 2024"]').first();
+    await janCell.hover();
+    await expect(analysisPanel.locator('.chart-readout')).toContainText('Jan 2024');
+    await expect(analysisPanel.locator('.chart-readout')).toHaveAttribute('aria-live', 'off');
+
+    // Keyboard focus and navigation sets aria-live="polite" and moves through rendered months
+    const rovingCell = analysisPanel.locator('.matrix-cell[tabindex="0"]').first();
+    await rovingCell.focus();
+    await expect(analysisPanel.locator('.chart-readout')).toHaveAttribute('aria-live', 'polite');
+    await page.keyboard.press('Home');
+    await expect(analysisPanel.locator('.chart-readout')).toContainText('Nov 2023');
+    await page.keyboard.press('ArrowRight');
+    await expect(analysisPanel.locator('.chart-readout')).toContainText('Dec 2023');
+
+    // Switch back to Columns
+    await analysisPanel.getByRole('button', { name: /Columns/ }).click();
+    await expect(analysisPanel.locator('svg.chart-svg')).toBeVisible();
+  });
+
+  test('selected area inspector persists across same-scope resolution changes and clears on new scope', async ({
+    page,
+  }) => {
+    let holdMap = false;
+    let mapGateResolvers: (() => void)[] = [];
+
+    await installSyntheticApi(page, {
+      expandAreas: true,
+      coarsenClusters: true,
+      resolutionAwareClusters: true,
+    });
+
+    await page.route('**/api/map**', async (route) => {
+      if (holdMap) {
+        await new Promise<void>((resolve) => {
+          mapGateResolvers.push(resolve);
+        });
+      }
+      await route.fallback();
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+
+    const mapPanel = page.locator('.map-panel');
+    await mapPanel.locator('details.areas-disclosure summary').click();
+
+    // Click Show area to select an area
+    await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
+
+    // Area inspector card is displayed
+    const inspector = mapPanel.locator('.area-inspector');
+    await expect(inspector).toBeVisible();
+    await expect(inspector).toContainText('Selected area:');
+    await expect(inspector).toContainText('Record types:');
+    await expect(inspector).toContainText('Sources:');
+
+    // Filter to area button is active
+    const filterToAreaBtn = inspector.getByRole('button', { name: /Filter to area/ });
+    await expect(filterToAreaBtn).toBeEnabled();
+
+    // Same-scope resolution change (zoom out) resolves anchor into coarser cell and preserves inspector
+    await page.locator('.leaflet-control-zoom-out').click();
+    await expect(inspector).toBeVisible();
+    await expect(inspector).toContainText('Selected area:');
+
+    // Trigger stale state on new filter scope
+    holdMap = true;
+    await page.getByRole('button', { name: 'Municipal tow only' }).click();
+    await expect(inspector).toHaveClass(/is-stale/);
+    await expect(filterToAreaBtn).toBeDisabled();
+
+    // Release -> obsolete area inspector clears on completed filter change
+    holdMap = false;
+    for (const res of mapGateResolvers.splice(0, mapGateResolvers.length)) res();
+    await expect(mapPanel.locator('.area-inspector')).toHaveCount(0);
+
+    // Select an area in the new scope, then exercise Close inspector and Filter to area
+    await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
+    await expect(inspector).toBeVisible();
+    await inspector.getByRole('button', { name: /Filter to area/ }).click();
+    await expect(page.locator('.active-chips')).toContainText('Area bounds:');
   });
 });

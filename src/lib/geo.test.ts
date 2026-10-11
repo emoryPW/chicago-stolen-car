@@ -9,13 +9,19 @@ import {
   clusterBubbleRadius,
   clusterHaloRadius,
   clusterHitRadius,
+  clusterResponsiveRadiusCap,
   clusterSizeLegend,
+  computeClusterMaxRadius,
   createZoomReporter,
   describeCellSize,
   groupByPosition,
+  hasScreenCollision,
   isMappable,
   locationMethodLabel,
   markerRadius,
+  projectedAdjacentCellSpacingPx,
+  resolveClusterForAnchor,
+  responsiveClusterMaxRadius,
   UNMAPPED_REASONS,
   zoomRequestedCellSize,
 } from './geo';
@@ -237,5 +243,73 @@ describe('cluster zoom bands and quantitative bubble geometry', () => {
     expect(reporter.report(14)).toBe(14);
     expect(reporter.report(14)).toBe(14);
     expect(reported).toEqual([15, 0, 19, 14]);
+  });
+
+  it('provides responsive cluster max radius and screen-pixel collision checks', () => {
+    expect(responsiveClusterMaxRadius(390)).toBe(18);
+    expect(responsiveClusterMaxRadius(1280)).toBe(22);
+
+    const stops = clusterSizeLegend(400, 22);
+    expect(stops[2].radius).toBe(22);
+    expect(stops[1].radius).toBe(11);
+    expect(stops[0].radius).toBeCloseTo(1.1, 6);
+
+    const placed = [{ x: 100, y: 100 }];
+    expect(hasScreenCollision({ x: 110, y: 105 }, placed)).toBe(true);
+    expect(hasScreenCollision({ x: 150, y: 100 }, placed)).toBe(false);
+    expect(hasScreenCollision({ x: 100, y: 125 }, placed)).toBe(false);
+  });
+
+  it('computes responsive caps and projected adjacent-cell spacing without circle overlap', () => {
+    expect(clusterResponsiveRadiusCap(320)).toBe(18);
+    expect(clusterResponsiveRadiusCap(390)).toBe(18);
+    expect(clusterResponsiveRadiusCap(500)).toBe(22);
+    expect(clusterResponsiveRadiusCap(1280)).toBe(28);
+
+    // Projected spacing across latitude and negative longitude
+    const spacingZoom11 = projectedAdjacentCellSpacingPx(0.01, 11, 41.88);
+    const spacingZoom14 = projectedAdjacentCellSpacingPx(0.005, 14, 41.88);
+    expect(spacingZoom11).toBeGreaterThan(10);
+    expect(spacingZoom14).toBeGreaterThan(spacingZoom11);
+
+    // computeClusterMaxRadius stays within 40% spacing and responsive cap
+    const rMax11 = computeClusterMaxRadius({
+      cellSize: 0.01,
+      zoom: 11,
+      viewportWidth: 1280,
+    });
+    expect(rMax11).toBeLessThanOrEqual(spacingZoom11 * 0.41);
+    expect(rMax11).toBeLessThanOrEqual(28);
+
+    // Proportional squared-radius ratio agreement between bubble marks and size legend
+    const maxCount = 500;
+    const c1 = 125;
+    const c2 = 500;
+    const markR1 = clusterBubbleRadius(c1, maxCount, rMax11);
+    const markR2 = clusterBubbleRadius(c2, maxCount, rMax11);
+    expect((markR1 ** 2) / (markR2 ** 2)).toBeCloseTo(c1 / c2, 6);
+
+    const stops = clusterSizeLegend(maxCount, rMax11);
+    const legendMax = stops[stops.length - 1];
+    expect(legendMax.radius).toBeCloseTo(markR2, 6);
+  });
+
+  it('resolves remembered public anchor coordinates into matching clusters across resolutions', () => {
+    const clusters = [
+      { latitude: 41.88, longitude: -87.63, count: 100, key: 'c1' },
+      { latitude: 41.89, longitude: -87.64, count: 50, key: 'c2' },
+    ];
+
+    // Inside bounds of c1
+    const res1 = resolveClusterForAnchor(clusters, 41.882, -87.631, 0.01);
+    expect(res1?.key).toBe('c1');
+
+    // Inside bounds of c2
+    const res2 = resolveClusterForAnchor(clusters, 41.891, -87.639, 0.01);
+    expect(res2?.key).toBe('c2');
+
+    // Way outside
+    const resNone = resolveClusterForAnchor(clusters, 41.5, -87.1, 0.01);
+    expect(resNone).toBeNull();
   });
 });

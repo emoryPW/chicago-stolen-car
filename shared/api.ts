@@ -1,7 +1,7 @@
 /**
  * Canonical DTOs and filter contracts for the Chicago Vehicle Atlas API,
- * transcribed from docs/API.md (contract v1 + additive 2026-10-09 exploration contract)
- * and docs/VISUALIZATION.md.
+ * transcribed from docs/API.md (contract v1 + additive 2026-10-09 exploration contract
+ * + additive 2026-10-11 release contract) and docs/VISUALIZATION.md / docs/RELEASE.md.
  *
  * The contract is deliberately permissive where source vocabularies can grow:
  *  - record type codes are arbitrary safe short strings, not a closed union;
@@ -58,9 +58,23 @@ export const DATED_FILTERS: readonly DatedFilter[] = ['all', 'known', 'unknown']
 export const MAX_SOURCES_FILTER = 32;
 
 /**
+ * Bounding box tuple `[west, south, east, north]` representing an explicit,
+ * frozen geographic selection over public approximate record coordinates.
+ * Constraints: -180 <= west < east <= 180 and -90 <= south < north <= 90.
+ */
+export type BoundingBox = [west: number, south: number, east: number, north: number];
+export type BBox = BoundingBox;
+export type BoundingBoxTuple = BoundingBox;
+
+export const BBOX_WEST_MIN = -180;
+export const BBOX_EAST_MAX = 180;
+export const BBOX_SOUTH_MIN = -90;
+export const BBOX_NORTH_MAX = 90;
+
+/**
  * Filter model shared by `/api/summary`, `/api/events`, `/api/map` and `/api/analysis`.
  *
- * Additive fields (`sources`, `locations`, `dated`) are optional on `Filters` so legacy
+ * Additive fields (`sources`, `locations`, `dated`, `bbox`, `weekdays`) are optional on `Filters` so legacy
  * callers and fixtures that construct `{ types, from, to, q, source, view }` continue to
  * typecheck, while `NormalizedFilters` makes every normalized dimension explicit.
  */
@@ -85,9 +99,26 @@ export interface Filters {
   /** Event-date presence filter (`dated=all|known|unknown`), default `'all'`. */
   dated?: DatedFilter;
   view: ViewMode;
+  /**
+   * Explicit geographic selection bounds `[west, south, east, north]`.
+   * null or omitted = no geographic bounds.
+   */
+  bbox?: BoundingBox | readonly [west: number, south: number, east: number, north: number] | null;
+  /**
+   * Recorded calendar weekdays (1 = Monday through 7 = Sunday).
+   * null or omitted = all weekdays (including unknown dates).
+   * [] = explicitly none (no records).
+   */
+  weekdays?: readonly IsoWeekday[] | null;
 }
 
-/** Fully normalized filter state produced by query parsing. */
+/**
+ * Fully normalized filter state produced by query parsing.
+ *
+ * `bbox` and `weekdays` remain optional at the type boundary until `parseFilters` in
+ * `server/validate.ts` populates them unconditionally, keeping legacy fixtures and
+ * pre-normalization callers valid across parallel implementation lanes.
+ */
 export interface NormalizedFilters extends Filters {
   types: string[] | null;
   from: string | null;
@@ -98,6 +129,8 @@ export interface NormalizedFilters extends Filters {
   locations: KnownLocationMethod[] | null;
   dated: DatedFilter;
   view: ViewMode;
+  bbox?: BoundingBox | null;
+  weekdays?: IsoWeekday[] | null;
 }
 
 export type ApiFilters = NormalizedFilters;
@@ -147,6 +180,30 @@ export interface Totals {
 export interface HealthResponse {
   ok: boolean;
 }
+
+export type ReadyCheckName = 'database' | 'schema' | 'client' | 'data';
+export const READY_CHECK_NAMES: readonly ReadyCheckName[] = [
+  'database',
+  'schema',
+  'client',
+  'data',
+];
+
+export interface ReadyChecks {
+  database: boolean;
+  schema: boolean;
+  client: boolean;
+  data: boolean;
+}
+
+export type ReadinessChecks = ReadyChecks;
+
+export interface ReadyResponse {
+  ok: boolean;
+  checks: ReadyChecks;
+}
+
+export type ReadinessResponse = ReadyResponse;
 
 export interface ApiErrorResponse {
   error: string;
@@ -407,7 +464,11 @@ export const MAX_ANALYSIS_MONTHS = ANALYSIS_MONTHLY_CAP_MONTHS;
 
 export type IsoWeekday = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 export type WeekdayNumber = IsoWeekday;
+export type Weekday = IsoWeekday;
+export type WeekdayFilter = IsoWeekday;
 export const ISO_WEEKDAYS: readonly IsoWeekday[] = [1, 2, 3, 4, 5, 6, 7];
+export const WEEKDAY_MIN = 1;
+export const WEEKDAY_MAX = 7;
 
 export type AnalysisScope = 'selected_records';
 

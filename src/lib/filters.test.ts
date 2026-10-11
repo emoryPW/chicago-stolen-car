@@ -255,4 +255,66 @@ describe('activeFilterChips and countActiveFilters', () => {
     expect(afterRemovingSources.sources).toBeNull();
     expect(afterRemovingSources.types).toEqual(['TOW', 'ZZSYNTH']);
   });
+
+  it('emits removable chips for weekdays and bbox', () => {
+    const state = make({
+      weekdays: [1, 2, 3, 4, 5],
+      bbox: [-87.7, 41.8, -87.6, 41.9],
+    });
+    const chips = activeFilterChips(state);
+    expect(chips.map((c) => c.id)).toContain('weekdays');
+    expect(chips.map((c) => c.id)).toContain('bbox');
+
+    const weekdaysChip = chips.find((c) => c.id === 'weekdays')!;
+    expect(weekdaysChip.label).toContain('Mon–Fri');
+    expect(weekdaysChip.nextFilters.weekdays).toBeNull();
+
+    const bboxChip = chips.find((c) => c.id === 'bbox')!;
+    expect(bboxChip.label).toContain('-87.700');
+    expect(bboxChip.nextFilters.bbox).toBeNull();
+  });
+});
+
+describe('weekdays and bbox filters', () => {
+  it('serialises weekdays and bbox correctly in buildFilterParams', () => {
+    const params = buildFilterParams(
+      make({
+        weekdays: [5, 1, 2],
+        bbox: [-87.75, 41.82, -87.62, 41.91],
+      }),
+    );
+    expect(params.get('weekdays')).toBe('1,2,5');
+    expect(params.get('bbox')).toBe('-87.75,41.82,-87.62,41.91');
+  });
+
+  it('serialises empty weekdays as empty parameter', () => {
+    const params = buildFilterParams(make({ weekdays: [] }));
+    expect(params.get('weekdays')).toBe('');
+    expect(params.toString()).toContain('weekdays=');
+  });
+
+  it('switches dated to known when selecting specific weekdays, and clears weekdays when dated=unknown', () => {
+    const base = make({ dated: 'all' });
+    const withDays = applyDatedFilter(base, 'all');
+    // Selecting weekdays switches dated to known
+    const daysSelected = make({ ...withDays, weekdays: [1, 2, 3] });
+    const validated = validateFilters(daysSelected);
+    expect(validated).toBeNull();
+
+    // Selecting dated=unknown clears weekdays
+    const toUnknown = applyDatedFilter(daysSelected, 'unknown');
+    expect(toUnknown.dated).toBe('unknown');
+    expect(toUnknown.weekdays).toBeNull();
+  });
+
+  it('validates bbox and weekday bounds', () => {
+    expect(validateFilters(make({ weekdays: [8 as any] }))).toMatch(/between 1/);
+    expect(validateFilters(make({ dated: 'unknown', weekdays: [1] }))).toMatch(/no event date/);
+    expect(validateFilters(make({ dated: 'unknown', weekdays: [] }))).toBeNull();
+
+    // Malformed or inverted bbox
+    expect(validateFilters(make({ bbox: [-87.6, 41.9, -87.7, 41.8] }))).toMatch(/longitude/);
+    expect(validateFilters(make({ bbox: [-87.7, 41.9, -87.6, 41.8] }))).toMatch(/latitude/);
+    expect(validateFilters(make({ bbox: [-87.7, 41.8, -87.6, 41.9] }))).toBeNull();
+  });
 });

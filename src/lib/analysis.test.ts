@@ -204,6 +204,28 @@ describe('buildMonthlyView', () => {
     expect(model.denominatorSummary).toContain('1,399 dated records in rendered range');
     expect(model.denominatorSummary).toContain('19 without an event date');
     expect(model.denominatorSummary).toContain('2 outside the 600-month window');
+
+    // Matrix rows derived from monthly buckets
+    expect(model.facets[0].matrixRows).toHaveLength(2); // 2024 and 2023
+    expect(model.facets[0].matrixRows[0].year).toBe(2024);
+    expect(model.facets[0].matrixRows[1].year).toBe(2023);
+    expect(model.facets[0].matrixRows[0].cells).toHaveLength(12);
+
+    // 2024-01 is collected, 2024-03 is missing
+    const janCell = model.facets[0].matrixRows[0].cells[0];
+    expect(janCell.month).toBe('2024-01');
+    expect(janCell.status).toBe('collected');
+    expect(janCell.count).toBe(250);
+
+    const marCell = model.facets[0].matrixRows[0].cells[2];
+    expect(marCell.month).toBe('2024-03');
+    expect(marCell.status).toBe('missing');
+    expect(marCell.count).toBeNull();
+
+    // FMC facet has uncollected month for 2024-02
+    const febFmcCell = model.facets[1].matrixRows[0].cells[1];
+    expect(febFmcCell.month).toBe('2024-02');
+    expect(febFmcCell.status).toBe('uncollected');
   });
 });
 
@@ -230,5 +252,98 @@ describe('buildMappingView', () => {
     expect(model.facets[0].unmappedCount).toBe(12);
     expect(model.facets[1].mappedCount).toBe(592);
     expect(model.facets[1].unmappedCount).toBe(28);
+  });
+});
+
+describe('buildMatrixYearRows', () => {
+  it('constructs complete 12-month calendar grid per year with accurate cell statuses', () => {
+    const model = buildMonthlyView(
+      SAMPLE_ANALYSIS,
+      [CRIMES, FMC],
+      NAMES,
+      META_SOURCES,
+      { types: null },
+    );
+    const crimesFacet = model.facets[0];
+    expect(crimesFacet.matrixRows).toHaveLength(2); // 2024 and 2023
+    const row2024 = crimesFacet.matrixRows.find((r) => r.year === 2024)!;
+    expect(row2024.cells).toHaveLength(12);
+
+    const jan2024 = row2024.cells.find((c) => c.month === '2024-01')!;
+    expect(jan2024.status).toBe('collected');
+    expect(jan2024.count).toBe(250);
+
+    const mar2024 = row2024.cells.find((c) => c.month === '2024-03')!;
+    expect(mar2024.status).toBe('missing');
+    expect(mar2024.count).toBeNull();
+
+    const fmcFacet = model.facets[1];
+    const fmc2024 = fmcFacet.matrixRows.find((r) => r.year === 2024)!;
+    const fmcFeb = fmc2024.cells.find((c) => c.month === '2024-02')!;
+    // frontierDate is 2024-01-17 with stage=undated -> Feb 2024 is past dated with 0 rows -> uncollected
+    expect(fmcFeb.status).toBe('uncollected');
+  });
+
+  it('marks frontier month 2024-01 as partial even in a January-only selection with no later month, and honors coveredTypes/stage/scope', () => {
+    const janOnlyAnalysis: AnalysisResponse = {
+      ...SAMPLE_ANALYSIS,
+      dateRange: { from: '2024-01-01', to: '2024-01-31' },
+      monthly: {
+        from: '2024-01',
+        to: '2024-01',
+        capMonths: 600,
+        included: 541,
+        excludedUndated: 19,
+        excludedOutsideRange: 0,
+        buckets: [
+          {
+            month: '2024-01',
+            counts: [
+              { source: CRIMES, count: 250 },
+              { source: FMC, count: 291 },
+            ],
+          },
+        ],
+      },
+    };
+
+    const datedFrontSources: MetaSource[] = [
+      META_SOURCES[0],
+      {
+        ...META_SOURCES[1],
+        backfill: {
+          inProgress: true,
+          order: 'oldest_first',
+          frontierDate: '2024-01-17',
+          stage: 'dated',
+          coveredTypes: ['TOW'],
+        },
+      },
+    ];
+
+    // With types: null (includes uncovered PVTTOW), Jan 2024 is partial even with no Feb 2024 bucket
+    const modelAll = buildMonthlyView(
+      janOnlyAnalysis,
+      [CRIMES, FMC],
+      NAMES,
+      datedFrontSources,
+      { types: null },
+    );
+    expect(modelAll.facets[1].uncollected).toBeNull();
+    const janAllCell = modelAll.facets[1].matrixRows[0].cells.find((c) => c.month === '2024-01')!;
+    expect(janAllCell.status).toBe('partial');
+
+    // When filtering to covered type TOW only, Jan 2024 is collected (not partial)
+    const modelCoveredOnly = buildMonthlyView(
+      janOnlyAnalysis,
+      [CRIMES, FMC],
+      NAMES,
+      datedFrontSources,
+      { types: ['TOW'] },
+    );
+    const janCoveredCell = modelCoveredOnly.facets[1].matrixRows[0].cells.find(
+      (c) => c.month === '2024-01',
+    )!;
+    expect(janCoveredCell.status).toBe('collected');
   });
 });

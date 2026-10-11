@@ -21,7 +21,7 @@ import {
 } from './lib/filters';
 import type { Filters } from './lib/filters';
 import { mergeWarnings } from './lib/format';
-import { DEFAULT_ZOOM, clampMapZoom } from './lib/geo';
+import { DEFAULT_ZOOM, clampMapZoom, resolveClusterForAnchor } from './lib/geo';
 import { mergeSourceCatalog, sourceNameMap, sumUndated } from './lib/sources';
 import { mergeTypeCatalog } from './lib/typeCatalog';
 import type {
@@ -134,14 +134,60 @@ export default function App() {
   const focusNonceRef = useRef(0);
 
   useEffect(() => {
-    if (
-      rangeError ||
-      map.error ||
-      (map.data !== null && !map.loading && !map.stale && map.data.total === 0)
-    ) {
+    if (rangeError || map.error) {
       setFocus(null);
+      return;
     }
-  }, [rangeError, map.error, map.data, map.loading, map.stale]);
+
+    // Obsolete focus after scope changes
+    if (focus && focus.scopeKey && focus.scopeKey !== query) {
+      setFocus(null);
+      return;
+    }
+
+    if (map.data !== null && !map.loading && !map.stale) {
+      if (map.data.total === 0) {
+        setFocus(null);
+        return;
+      }
+
+      if (mapMode === 'clusters' && focus && focus.cellSize !== undefined) {
+        const clusters = map.data.clusters ?? [];
+        const anchorLat = focus.anchorLat ?? focus.latitude;
+        const anchorLng = focus.anchorLng ?? focus.longitude;
+        const resolved = resolveClusterForAnchor(
+          clusters,
+          anchorLat,
+          anchorLng,
+          map.data.cellSize ?? 0.01,
+          focus.anchorCellSize ?? focus.cellSize,
+        );
+
+        if (!resolved) {
+          setFocus(null);
+        } else if (
+          resolved.key !== focus.id ||
+          resolved.latitude !== focus.latitude ||
+          resolved.longitude !== focus.longitude ||
+          (map.data.cellSize ?? 0.01) !== focus.cellSize
+        ) {
+          // Same-scope resolution change: update selection in place without replaying viewport movement (same nonce)
+          setFocus((current) =>
+            current
+              ? {
+                  ...current,
+                  id: resolved.key,
+                  latitude: resolved.latitude,
+                  longitude: resolved.longitude,
+                  cellSize: map.data?.cellSize ?? 0.01,
+                  label: `${resolved.latitude.toFixed(4)}, ${resolved.longitude.toFixed(4)}`,
+                }
+              : null,
+          );
+        }
+      }
+    }
+  }, [rangeError, map.error, map.data, map.loading, map.stale, mapMode, query, focus]);
 
   const focusRecord = useCallback(
     (event: AtlasEvent) => {
@@ -153,11 +199,14 @@ export default function App() {
         id: event.id,
         latitude: event.latitude,
         longitude: event.longitude,
+        anchorLat: event.latitude,
+        anchorLng: event.longitude,
+        scopeKey: query,
         label: event.block ?? event.recordType,
         nonce: Date.now() * 1000 + (focusNonceRef.current % 1000),
       });
     },
-    [rangeError, events.data, events.loading, events.stale, events.error],
+    [rangeError, events.data, events.loading, events.stale, events.error, query],
   );
 
   const focusArea = useCallback(
@@ -177,12 +226,16 @@ export default function App() {
         id: cluster.key,
         latitude: cluster.latitude,
         longitude: cluster.longitude,
+        anchorLat: cluster.latitude,
+        anchorLng: cluster.longitude,
+        anchorCellSize: clusterCellSize,
+        scopeKey: query,
         label: `${cluster.latitude.toFixed(4)}, ${cluster.longitude.toFixed(4)}`,
         cellSize: clusterCellSize,
         nonce: Date.now() * 1000 + (focusNonceRef.current % 1000),
       });
     },
-    [rangeError, map.data, map.loading, map.stale, map.error, mapMode],
+    [rangeError, map.data, map.loading, map.stale, map.error, mapMode, query],
   );
 
   return (
@@ -264,6 +317,9 @@ export default function App() {
             sourceNames={sourceNames}
             focus={focus}
             onFocusArea={focusArea}
+            onClearFocus={() => setFocus(null)}
+            bbox={filters.bbox}
+            onApplyBbox={(nextBbox) => updateFilters({ ...filters, bbox: nextBbox })}
             unmapped={summary.data?.unmapped ?? 0}
             emptySelection={emptySelection}
             emptyReason={emptyReason}
@@ -280,6 +336,7 @@ export default function App() {
             sourceNames={sourceNames}
             catalog={catalog}
             filters={filters}
+            theme={theme}
           />
 
           <RecordsTable

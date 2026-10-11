@@ -7,7 +7,7 @@ import type {
 } from '../types/api';
 import { ISO_WEEKDAYS, LOCATION_METHODS } from '../types/api';
 import type { UncollectedMonths } from './backfill';
-import { uncollectedMonths } from './backfill';
+import { backfillFrontierMonth, uncollectedMonths } from './backfill';
 import type { Filters } from './filters';
 import { isEmptySourceSelection, isSourceSelected, isTypeSelected } from './filters';
 import { formatCount, formatMonthLabel } from './format';
@@ -54,6 +54,21 @@ export const ANALYSIS_TABS: readonly AnalysisTabMeta[] = [
     subtitle:
       'Public coordinate method for selected records. Mapping coverage reflects coordinate provenance, not historical completeness or location precision.',
   },
+];
+
+export const CALENDAR_MONTH_SHORTS: readonly string[] = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ];
 
 export const WEEKDAY_NAMES: Record<number, { short: string; long: string }> = {
@@ -223,12 +238,107 @@ export interface MonthlySourcePoint {
   count: number;
 }
 
+export type MatrixCellStatus =
+  | 'missing'
+  | 'uncollected'
+  | 'pending'
+  | 'partial'
+  | 'zero'
+  | 'collected';
+
+export interface MatrixCell {
+  month: string;
+  year: number;
+  monthNumber: number;
+  monthIndex: number | null;
+  count: number | null;
+  status: MatrixCellStatus;
+}
+
+export interface MatrixYearRow {
+  year: number;
+  yearTotal: number;
+  cells: MatrixCell[];
+}
+
 export interface MonthlySourceFacet {
   sourceId: string;
   sourceName: string;
   sourceTotal: number;
   points: MonthlySourcePoint[];
   uncollected: UncollectedMonths | null;
+  matrixRows: MatrixYearRow[];
+}
+
+export function buildMatrixYearRows(
+  points: readonly MonthlySourcePoint[],
+  months: readonly string[],
+  uncollected: UncollectedMonths | null,
+  frontierMonth: string | null = null,
+): MatrixYearRow[] {
+  if (months.length === 0) return [];
+  const pointMap = new Map<string, number>();
+  for (const pt of points) pointMap.set(pt.month, pt.count);
+  const monthIndexMap = new Map<string, number>();
+  for (let i = 0; i < months.length; i += 1) monthIndexMap.set(months[i], i);
+
+  const activeFrontier = frontierMonth ?? uncollected?.frontierMonth ?? null;
+
+  const yearsSet = new Set<number>();
+  for (const m of months) {
+    const y = Number(m.slice(0, 4));
+    if (Number.isFinite(y)) yearsSet.add(y);
+  }
+  const sortedYears = Array.from(yearsSet).sort((a, b) => b - a);
+
+  return sortedYears.map((year) => {
+    let yearTotal = 0;
+    const cells: MatrixCell[] = [];
+    for (let monthNum = 1; monthNum <= 12; monthNum += 1) {
+      const monthStr = `${year}-${String(monthNum).padStart(2, '0')}`;
+      const monthIdx = monthIndexMap.has(monthStr) ? monthIndexMap.get(monthStr)! : null;
+      if (monthIdx === null) {
+        cells.push({
+          month: monthStr,
+          year,
+          monthNumber: monthNum,
+          monthIndex: null,
+          count: null,
+          status: 'missing',
+        });
+        continue;
+      }
+
+      const count = pointMap.get(monthStr) ?? 0;
+      yearTotal += count;
+
+      let status: MatrixCellStatus = count > 0 ? 'collected' : 'zero';
+      if (uncollected !== null && monthIdx >= uncollected.fromIndex) {
+        if (uncollected.pastDated) {
+          status = count === 0 ? 'uncollected' : 'pending';
+        } else {
+          status = 'pending';
+        }
+      } else if (activeFrontier !== null && monthStr === activeFrontier) {
+        status = 'partial';
+      }
+
+      cells.push({
+        month: monthStr,
+        year,
+        monthNumber: monthNum,
+        monthIndex: monthIdx,
+        count,
+        status,
+      });
+    }
+
+    return {
+      year,
+      yearTotal,
+      cells,
+    };
+  });
 }
 
 export interface MonthlyViewModel {
@@ -269,6 +379,12 @@ export function buildMonthlyView(
       sources: [sourceId],
       types: filters.types,
     });
+    const frontierMonth = backfillFrontierMonth(metaSources, {
+      sources: [sourceId],
+      types: filters.types,
+    });
+
+    const matrixRows = buildMatrixYearRows(points, months, uncollected, frontierMonth);
 
     return {
       sourceId,
@@ -276,6 +392,7 @@ export function buildMonthlyView(
       sourceTotal,
       points,
       uncollected,
+      matrixRows,
     };
   });
 

@@ -1,0 +1,99 @@
+# Chicago Vehicle Atlas — Docker Compose deployment & maintenance configuration.
+#
+# Architecture constraints:
+# 1. Single API replica (`replicas: 1`): SQLite WAL/SHM sidecars, advisory source locks, and
+#    durable private refresh state reside together inside the mounted `/data` directory.
+#    Always mount a persistent local directory to `/data`, never a single `.sqlite` file.
+# 2. Loopback port publishing (`127.0.0.1:3001:3001`): public TLS and request rate limits belong
+#    at the reverse proxy (see `deploy/nginx/chicago-vehicle-atlas.conf`), never raw container ports.
+#    Set `API_RATE_LIMIT_MAX=0` on the backend so Nginx per-client limits aren't turned into a
+#    site-wide socket quota.
+# 3. Strict data guard (`REQUIRE_DATA=true`): the production container refuses to start against an
+#    uninitialized or empty database volume rather than silently serving an empty atlas.
+#
+# Host directory ownership & bootstrap:
+# When provisioning the host data directory (e.g. as root on a fresh server), explicitly align
+# host directory and files UID/GID with the container user (default 1000:1000, or override via
+# ATLAS_UID and ATLAS_GID) without relaxing privacy (0700 directory, 0600 files):
+#   mkdir -p "${ATLAS_DATA_DIR:-./data}"
+#   chmod 0700 "${ATLAS_DATA_DIR:-./data}"
+#   chown -R "${ATLAS_UID:-1000}:${ATLAS_GID:-1000}" "${ATLAS_DATA_DIR:-./data}"
+# (Existing local developer files, e.g. 501:staff on macOS, must not be chmod/chown'd).
+#
+# Explicit initial bootstrap (run once before `docker compose up -d` on a new host; no default data
+# is fabricated):
+#   docker compose --profile maintenance run --rm refresh \
+#     python3 -B -s -m ingestion crimes --db /data/vehicles.sqlite --since 2021-01-01 --max-pages 30 --refresh --geocode
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: chicago-vehicle-atlas:local
+    user: "${ATLAS_UID:-1000}:${ATLAS_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+    ports:
+      - "127.0.0.1:${PORT:-3001}:3001"
+    environment:
+      NODE_ENV: production
+      TZ: America/Chicago
+      HOST: 0.0.0.0
+      PORT: "3001"
+      DATABASE_PATH: /data/vehicles.sqlite
+      DIST_PATH: /app/dist
+      REQUIRE_DATA: "${REQUIRE_DATA:-true}"
+      API_RATE_LIMIT_MAX: "${API_RATE_LIMIT_MAX:-0}"
+      CPD_FRESHNESS_TTL_SECONDS: "${CPD_FRESHNESS_TTL_SECONDS:-}"
+      RUN_STALE_SECONDS: "${RUN_STALE_SECONDS:-900}"
+      SQLITE_BUSY_TIMEOUT_MS: "${SQLITE_BUSY_TIMEOUT_MS:-5000}"
+    volumes:
+      - "${ATLAS_DATA_DIR:-./data}:/data"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    stop_grace_period: 30s
+    command: ["node", "--import", "tsx", "server/index.ts"]
+
+  refresh:
+    profiles:
+      - maintenance
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: chicago-vehicle-atlas:local
+    user: "${ATLAS_UID:-1000}:${ATLAS_GID:-1000}"
+    init: true
+    restart: "no"
+    environment:
+      TZ: America/Chicago
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      DATABASE_PATH: /data/vehicles.sqlite
+      SOCRATA_APP_TOKEN: "${SOCRATA_APP_TOKEN:-}"
+    volumes:
+      - "${ATLAS_DATA_DIR:-./data}:/data"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    stop_grace_period: 120s
+    command:
+      - python3
+      - -B
+      - -s
+      - -m
+      - ingestion
+      - refresh
+      - --db
+      - /data/vehicles.sqlite
+      - --interval-days
+      - "${REFRESH_INTERVAL_DAYS:-1}"
+      - --sources
+      - "${REFRESH_SOURCES:-both}"
+      - --max-requests
+      - "${REFRESH_MAX_REQUESTS:-252}"
+      - --max-seconds
+      - "${REFRESH_MAX_SECONDS:-3780}"

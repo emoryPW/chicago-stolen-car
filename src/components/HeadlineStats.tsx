@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 import type { SummaryResponse } from '../types/api';
 import type { ActiveFilterChip, Filters } from '../lib/filters';
 import { DEFAULT_FILTERS } from '../lib/filters';
@@ -30,7 +30,7 @@ export default function HeadlineStats({
 }: HeadlineStatsProps) {
   if (error) {
     return (
-      <section className="panel headline" aria-labelledby="headline-title">
+      <section className="headline selection-header" aria-labelledby="headline-title">
         <h2 className="visually-hidden" id="headline-title">
           Selection summary
         </h2>
@@ -50,7 +50,7 @@ export default function HeadlineStats({
 
   if (!summary) {
     return (
-      <section className="panel headline" aria-labelledby="headline-title">
+      <section className="headline selection-header" aria-labelledby="headline-title">
         <h2 className="visually-hidden" id="headline-title">
           Selection summary
         </h2>
@@ -68,7 +68,7 @@ export default function HeadlineStats({
 
   return (
     <section
-      className={`panel headline${stale ? ' is-stale' : ''}`}
+      className={`headline selection-header${stale ? ' is-stale' : ''}`}
       aria-labelledby="headline-title"
       aria-busy={loading}
     >
@@ -98,31 +98,37 @@ export default function HeadlineStats({
           </span>
         </div>
 
-        <dl className="stat-grid">
-          <div className="stat" title="Block-level or block-centroid coordinates">
-            <dt>Mapped</dt>
-            <dd>{formatCount(mapped)}</dd>
-          </div>
-          <div className="stat" title="Kept in counts and the table, absent from the map">
-            <dt>Unmapped</dt>
-            <dd>{formatCount(unmapped)}</dd>
-          </div>
-          <div className="stat" title="Never given an import date as a substitute">
-            <dt>No event date</dt>
-            <dd>{formatCount(undated)}</dd>
-          </div>
-          <div
-            className="stat"
-            title={
-              counting.view === 'analytics'
-                ? 'Exact case-number matches with official theft reports'
-                : 'All source rows retained in this view'
-            }
-          >
-            <dt>Suppressed here</dt>
-            <dd>{formatCount(counting.suppressed)}</dd>
-          </div>
-        </dl>
+        <details className="selection-details">
+          <summary className="selection-details__summary">
+            <ChevronRight size={13} aria-hidden="true" className="selection-details__chevron" />
+            <span>Selection details</span>
+          </summary>
+          <dl className="stat-grid">
+            <div className="stat" title="Block-level or block-centroid coordinates">
+              <dt>Mapped</dt>
+              <dd>{formatCount(mapped)}</dd>
+            </div>
+            <div className="stat" title="Kept in counts and the table, absent from the map">
+              <dt>Unmapped</dt>
+              <dd>{formatCount(unmapped)}</dd>
+            </div>
+            <div className="stat" title="Never given an import date as a substitute">
+              <dt>No event date</dt>
+              <dd>{formatCount(undated)}</dd>
+            </div>
+            <div
+              className="stat"
+              title={
+                counting.view === 'analytics'
+                  ? 'Exact case-number matches with official theft reports'
+                  : 'All source rows retained in this view'
+              }
+            >
+              <dt>Suppressed here</dt>
+              <dd>{formatCount(counting.suppressed)}</dd>
+            </div>
+          </dl>
+        </details>
       </div>
 
       {chips.length > 0 && onChangeFilters ? (
@@ -152,8 +158,7 @@ export default function HeadlineStats({
       ) : null}
 
       <p className="headline__caveat">
-        Counts are <strong>source records</strong>, not unique crimes, vehicles, or current
-        locations.
+        Counts are <strong>source records</strong>, not unique crimes or current locations.
       </p>
     </section>
   );

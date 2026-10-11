@@ -1,10 +1,22 @@
 import type {
+  BoundingBox,
   DatedFilter,
+  IsoWeekday,
   KnownLocationMethod,
   SourceFilterSelection,
   ViewMode,
 } from '../types/api';
-import { LOCATION_METHODS, MAX_SOURCES_FILTER } from '../types/api';
+import {
+  BBOX_EAST_MAX,
+  BBOX_NORTH_MAX,
+  BBOX_SOUTH_MIN,
+  BBOX_WEST_MIN,
+  ISO_WEEKDAYS,
+  LOCATION_METHODS,
+  MAX_SOURCES_FILTER,
+  WEEKDAY_MAX,
+  WEEKDAY_MIN,
+} from '../types/api';
 import { formatDateRange } from './format';
 import { locationMethodLabel } from './geo';
 import { sourceName } from './sources';
@@ -17,7 +29,7 @@ import { OFFICIAL_TYPE_LABELS, typeLabel } from './typeCatalog';
  * `types === null`, `sources === null` and `locations === null` mean "every value in
  * that dimension, including codes this build has never seen". An empty array `[]` means
  * "explicitly none" and is sent to the API as an empty parameter (`types=`, `sources=`,
- * `locations=`) — per docs/API.md, omitted means all and empty means none, so the two
+ * `locations=`, `weekdays=`) — per docs/API.md, omitted means all and empty means none, so the two
  * states never collapse into one.
  *
  * `from`/`to` default to null and `dated` defaults to `'all'`: the Atlas shows ALL
@@ -34,6 +46,8 @@ export interface Filters {
   locations?: KnownLocationMethod[] | null;
   dated?: DatedFilter;
   view: ViewMode;
+  bbox?: BoundingBox | null;
+  weekdays?: IsoWeekday[] | null;
 }
 
 export const DEFAULT_FILTERS: Filters = {
@@ -46,6 +60,8 @@ export const DEFAULT_FILTERS: Filters = {
   locations: null,
   dated: 'all',
   view: 'analytics',
+  bbox: null,
+  weekdays: null,
 };
 
 export interface TypePreset {
@@ -173,9 +189,70 @@ export const DATED_OPTIONS: DatedOption[] = [
   {
     value: 'unknown',
     label: 'No event date only',
-    hint: 'Only records without an event date. Clears any start or end date bound.',
+    hint: 'Only records without an event date. Clears any start or end date bound and weekday selection.',
   },
 ];
+
+export interface WeekdayPreset {
+  id: 'all' | 'weekdays' | 'weekends' | 'none';
+  label: string;
+  weekdays: IsoWeekday[] | null;
+  description: string;
+}
+
+export const WEEKDAY_PRESETS: WeekdayPreset[] = [
+  {
+    id: 'all',
+    label: 'All',
+    weekdays: null,
+    description: 'Every calendar weekday, plus undated records when event-date presence allows.',
+  },
+  {
+    id: 'weekdays',
+    label: 'Weekdays',
+    weekdays: [1, 2, 3, 4, 5],
+    description: 'Monday through Friday only (switches to Known date only).',
+  },
+  {
+    id: 'weekends',
+    label: 'Weekends',
+    weekdays: [6, 7],
+    description: 'Saturday and Sunday only (switches to Known date only).',
+  },
+  {
+    id: 'none',
+    label: 'None',
+    weekdays: [],
+    description: 'Select no weekdays. The query stays valid and returns nothing.',
+  },
+];
+
+export const WEEKDAY_SHORT_NAMES: Record<IsoWeekday, string> = {
+  1: 'Mon',
+  2: 'Tue',
+  3: 'Wed',
+  4: 'Thu',
+  5: 'Fri',
+  6: 'Sat',
+  7: 'Sun',
+};
+
+export const WEEKDAY_LONG_NAMES: Record<IsoWeekday, string> = {
+  1: 'Monday',
+  2: 'Tuesday',
+  3: 'Wednesday',
+  4: 'Thursday',
+  5: 'Friday',
+  6: 'Saturday',
+  7: 'Sunday',
+};
+
+function sameNumberSet(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  const left = [...a].sort((x, y) => x - y);
+  const right = [...b].sort((x, y) => x - y);
+  return left.every((val, index) => val === right[index]);
+}
 
 function sameCodeSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
@@ -341,9 +418,75 @@ export function activeLocationPresetId(
   return null;
 }
 
+export function isWeekdaySelected(
+  weekdays: readonly IsoWeekday[] | null | undefined,
+  day: IsoWeekday,
+): boolean {
+  return weekdays === null || weekdays === undefined ? true : weekdays.includes(day);
+}
+
+export function isEmptyWeekdaySelection(
+  weekdays: readonly IsoWeekday[] | null | undefined,
+): boolean {
+  return Array.isArray(weekdays) && weekdays.length === 0;
+}
+
+export function toggleWeekday(
+  weekdays: readonly IsoWeekday[] | null | undefined,
+  day: IsoWeekday,
+): IsoWeekday[] | null {
+  const base =
+    weekdays === null || weekdays === undefined ? [...ISO_WEEKDAYS] : [...weekdays];
+  const next = base.includes(day) ? base.filter((item) => item !== day) : [...base, day];
+  if (sameNumberSet(next, ISO_WEEKDAYS)) return null;
+  return Array.from(new Set(next)).sort((a, b) => a - b) as IsoWeekday[];
+}
+
+export function activeWeekdayPresetId(
+  weekdays: readonly IsoWeekday[] | null | undefined,
+): WeekdayPreset['id'] | null {
+  if (weekdays === null || weekdays === undefined) return 'all';
+  if (weekdays.length === 0) return 'none';
+  if (sameNumberSet(weekdays, [1, 2, 3, 4, 5])) return 'weekdays';
+  if (sameNumberSet(weekdays, [6, 7])) return 'weekends';
+  return null;
+}
+
 /**
- * Selecting `dated = 'unknown'` clears any date bounds; otherwise sets `dated` while
- * preserving existing bounds.
+ * Selecting weekdays switches dated to 'known' when specific days are selected.
+ * Clearing weekday selection (null or empty) leaves dated intact.
+ */
+export function applyWeekdaysFilter(
+  filters: Filters,
+  weekdays: readonly IsoWeekday[] | null,
+): Filters {
+  let nextDated = filters.dated ?? 'all';
+  if (weekdays !== null && weekdays.length > 0) {
+    nextDated = 'known';
+  }
+  return {
+    ...filters,
+    weekdays: weekdays === null ? null : [...weekdays].sort((a, b) => a - b) as IsoWeekday[],
+    dated: nextDated,
+  };
+}
+
+/**
+ * Apply or clear an explicit geographic bounding box [west, south, east, north].
+ */
+export function applyBboxFilter(
+  filters: Filters,
+  bbox: BoundingBox | null,
+): Filters {
+  return {
+    ...filters,
+    bbox: bbox ? ([...bbox] as BoundingBox) : null,
+  };
+}
+
+/**
+ * Selecting `dated = 'unknown'` clears any date bounds and clears any weekday selection;
+ * otherwise sets `dated` while preserving existing bounds.
  */
 export function applyDatedFilter(filters: Filters, dated: DatedFilter): Filters {
   if (dated === 'unknown') {
@@ -352,6 +495,7 @@ export function applyDatedFilter(filters: Filters, dated: DatedFilter): Filters 
       dated: 'unknown',
       from: null,
       to: null,
+      weekdays: null,
     };
   }
   return {
@@ -385,12 +529,13 @@ export function applyDateBounds(
   };
 }
 
-/** True when any combinable dimension (`types`, `sources`, `locations`) is explicitly empty. */
+/** True when any combinable dimension (`types`, `sources`, `locations`, `weekdays`) is explicitly empty. */
 export function isEmptySelection(filters: Filters): boolean {
   return (
     isEmptyTypeSelection(filters.types) ||
     isEmptySourceSelection(filters) ||
-    isEmptyLocationSelection(filters.locations)
+    isEmptyLocationSelection(filters.locations) ||
+    isEmptyWeekdaySelection(filters.weekdays)
   );
 }
 
@@ -399,6 +544,7 @@ export function describeEmptySelection(filters: Filters): string | null {
   if (isEmptySourceSelection(filters)) emptyDimensions.push('sources');
   if (isEmptyTypeSelection(filters.types)) emptyDimensions.push('record types');
   if (isEmptyLocationSelection(filters.locations)) emptyDimensions.push('location methods');
+  if (isEmptyWeekdaySelection(filters.weekdays)) emptyDimensions.push('calendar weekdays');
   if (emptyDimensions.length === 0) return null;
   if (emptyDimensions.length === 1) {
     return `No ${emptyDimensions[0]} are selected.`;
@@ -477,6 +623,34 @@ export function activeFilterChips(
     });
   }
 
+  if (filters.weekdays !== undefined && filters.weekdays !== null) {
+    const preset = activeWeekdayPresetId(filters.weekdays);
+    const valueText =
+      filters.weekdays.length === 0
+        ? 'None'
+        : preset === 'weekdays'
+          ? 'Mon–Fri'
+          : preset === 'weekends'
+            ? 'Sat–Sun'
+            : filters.weekdays.map((day) => WEEKDAY_SHORT_NAMES[day]).join(', ');
+    chips.push({
+      id: 'weekdays',
+      label: `Weekdays: ${valueText}`,
+      removeLabel: 'Remove weekday filter',
+      nextFilters: { ...filters, weekdays: null },
+    });
+  }
+
+  if (filters.bbox !== undefined && filters.bbox !== null) {
+    const [west, south, east, north] = filters.bbox;
+    chips.push({
+      id: 'bbox',
+      label: `Area bounds: ${west.toFixed(3)}, ${south.toFixed(3)} to ${east.toFixed(3)}, ${north.toFixed(3)}`,
+      removeLabel: 'Remove area bounds filter',
+      nextFilters: { ...filters, bbox: null },
+    });
+  }
+
   const dated = filters.dated ?? 'all';
   if (filters.from || filters.to) {
     chips.push({
@@ -532,6 +706,40 @@ export function validateFilters(filters: Filters): string | null {
   if (filters.dated === 'unknown' && (from || to)) {
     return 'Records with no event date cannot be combined with a start or end date.';
   }
+  if (
+    filters.dated === 'unknown' &&
+    Array.isArray(filters.weekdays) &&
+    filters.weekdays.length > 0
+  ) {
+    return 'Records with no event date cannot be combined with a weekday selection.';
+  }
+  if (Array.isArray(filters.weekdays)) {
+    for (const day of filters.weekdays) {
+      if (!Number.isInteger(day) || day < WEEKDAY_MIN || day > WEEKDAY_MAX) {
+        return `Weekdays must be integers between ${WEEKDAY_MIN} (Monday) and ${WEEKDAY_MAX} (Sunday).`;
+      }
+    }
+  }
+  if (filters.bbox !== undefined && filters.bbox !== null) {
+    if (!Array.isArray(filters.bbox) || filters.bbox.length !== 4) {
+      return 'Geographic bounds must contain four coordinates.';
+    }
+    const [west, south, east, north] = filters.bbox;
+    if (
+      !Number.isFinite(west) ||
+      !Number.isFinite(south) ||
+      !Number.isFinite(east) ||
+      !Number.isFinite(north)
+    ) {
+      return 'Geographic bounds coordinates must be finite numbers.';
+    }
+    if (west < BBOX_WEST_MIN || east > BBOX_EAST_MAX || west >= east) {
+      return `Geographic longitude bounds must satisfy ${BBOX_WEST_MIN} <= west < east <= ${BBOX_EAST_MAX}.`;
+    }
+    if (south < BBOX_SOUTH_MIN || north > BBOX_NORTH_MAX || south >= north) {
+      return `Geographic latitude bounds must satisfy ${BBOX_SOUTH_MIN} <= south < north <= ${BBOX_NORTH_MAX}.`;
+    }
+  }
   if (filters.source && filters.sources !== undefined && filters.sources !== null) {
     return 'Cannot combine single-source and multi-source parameters.';
   }
@@ -560,6 +768,13 @@ export function buildFilterParams(filters: Filters): URLSearchParams {
   if (filters.dated && filters.dated !== 'all') {
     params.set('dated', filters.dated);
   }
+  if (filters.weekdays !== undefined && filters.weekdays !== null) {
+    const sorted = Array.from(new Set(filters.weekdays)).sort((a, b) => a - b);
+    params.set('weekdays', sorted.join(','));
+  }
+  if (filters.bbox !== undefined && filters.bbox !== null) {
+    params.set('bbox', filters.bbox.join(','));
+  }
   params.set('view', filters.view);
   return params;
 }
@@ -582,6 +797,12 @@ export function countActiveFilters(filters: Filters): number {
     active += 1;
   }
   if (filters.locations !== undefined && filters.locations !== null) {
+    active += 1;
+  }
+  if (filters.weekdays !== undefined && filters.weekdays !== null) {
+    active += 1;
+  }
+  if (filters.bbox !== undefined && filters.bbox !== null) {
     active += 1;
   }
   if (filters.view !== DEFAULT_FILTERS.view) active += 1;

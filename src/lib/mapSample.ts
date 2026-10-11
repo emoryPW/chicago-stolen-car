@@ -208,7 +208,7 @@ export function clusterPopupRows(
 /**
  * Footnote and resolution disclosure for the Areas (`mode=clusters`) map.
  */
-export function describeClusterMap(data: MapResponse | null): string {
+export function describeClusterMap(data: MapResponse | null, maxRadius = 28): string {
   if (!data || data.mode !== 'clusters') {
     return 'Showing all 0 mapped matching records across 0 aggregate areas.';
   }
@@ -232,7 +232,7 @@ export function describeClusterMap(data: MapResponse | null): string {
   }
 
   parts.push(
-    'Visible circle area encodes record count (radius = 28 × √(count / max)); hit targets and halos are sized separately. Panning the map never changes the active filter scope.',
+    `Visible circle area encodes record count (radius = ${maxRadius} × √(count / max)); hit targets and halos are sized separately. Panning the map never changes the active filter scope.`,
   );
 
   return parts.join(' ');

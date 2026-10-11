@@ -1,8 +1,8 @@
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { CalendarRange, MapPin, Search, X } from 'lucide-react';
+import { CalendarRange, Crosshair, MapPin, Search, X } from 'lucide-react';
 import type { MetaSource, ViewMode } from '../types/api';
-import { LOCATION_METHODS } from '../types/api';
+import { ISO_WEEKDAYS, LOCATION_METHODS } from '../types/api';
 import type { Filters } from '../lib/filters';
 import {
   DATED_OPTIONS,
@@ -10,22 +10,30 @@ import {
   LOCATION_PRESETS,
   SOURCE_TYPE_PRESETS,
   TYPE_PRESETS,
+  WEEKDAY_LONG_NAMES,
+  WEEKDAY_PRESETS,
+  WEEKDAY_SHORT_NAMES,
   activeLocationPresetId,
   activePresetId,
   activeSourceTypePresetId,
+  activeWeekdayPresetId,
   applyDateBounds,
   applyDatedFilter,
   applySourceTypePreset,
+  applyWeekdaysFilter,
   effectiveSources,
   isEmptyLocationSelection,
   isEmptySourceSelection,
   isEmptyTypeSelection,
+  isEmptyWeekdaySelection,
   isLocationSelected,
   isSourceSelected,
   isTypeSelected,
+  isWeekdaySelected,
   toggleLocation,
   toggleSource,
   toggleType,
+  toggleWeekday,
 } from '../lib/filters';
 import { DATE_PRESETS, activeDatePresetId, presetWindow } from '../lib/dates';
 import type { TypeCatalogEntry } from '../lib/typeCatalog';
@@ -103,11 +111,13 @@ export default function FilterPanel({
   const preset = activePresetId(filters.types);
   const sourceTypePreset = activeSourceTypePresetId(filters);
   const locationPreset = activeLocationPresetId(filters.locations);
+  const weekdayPreset = activeWeekdayPresetId(filters.weekdays);
   const datedMode = filters.dated ?? 'all';
   const datePreset = activeDatePresetId(filters.from, filters.to, today, datedMode);
   const emptyTypes = isEmptyTypeSelection(filters.types);
   const emptySources = isEmptySourceSelection(filters);
   const emptyLocations = isEmptyLocationSelection(filters.locations);
+  const emptyWeekdays = isEmptyWeekdaySelection(filters.weekdays);
   const allSourcesSelected = effectiveSources(filters) === null;
   const dateFilterActive = Boolean(filters.from || filters.to || datedMode === 'known');
   const tailTypes = new Set(
@@ -482,6 +492,77 @@ export default function FilterPanel({
           Describes public coordinate provenance (publisher block coordinates, local hundred-block
           centroid, or not mapped), not location accuracy or current vehicle status.
           {emptyLocations ? ' No location methods are selected, so no records match.' : ''}
+        </p>
+        {filters.bbox ? (
+          <div className="bbox-filter-box" role="region" aria-label="Active area bounds">
+            <span className="bbox-filter-box__label">
+              <Crosshair size={13} aria-hidden="true" /> Area bounds:{' '}
+              <code>
+                {filters.bbox[0].toFixed(3)}, {filters.bbox[1].toFixed(3)} to{' '}
+                {filters.bbox[2].toFixed(3)}, {filters.bbox[3].toFixed(3)}
+              </code>
+            </span>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={() => update({ bbox: null })}
+            >
+              Clear area bounds
+            </button>
+          </div>
+        ) : null}
+      </section>
+
+      <section className="field-group" aria-labelledby="filter-weekdays">
+        <h3 className="field-group__title" id="filter-weekdays">
+          <CalendarRange size={14} aria-hidden="true" /> Recorded weekdays
+        </h3>
+        <div className="preset-row" role="group" aria-label="Weekday presets">
+          {WEEKDAY_PRESETS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="chip"
+              aria-pressed={weekdayPreset === item.id}
+              title={item.description}
+              onClick={() =>
+                onChange(
+                  applyWeekdaysFilter(
+                    filters,
+                    item.weekdays === null ? null : [...item.weekdays],
+                  ),
+                )
+              }
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="preset-row weekday-row" role="group" aria-label="Calendar weekdays">
+          {ISO_WEEKDAYS.map((day) => {
+            const selected = isWeekdaySelected(filters.weekdays, day);
+            return (
+              <button
+                key={day}
+                type="button"
+                className="chip chip--day"
+                aria-pressed={selected}
+                aria-label={WEEKDAY_LONG_NAMES[day]}
+                title={WEEKDAY_LONG_NAMES[day]}
+                onClick={() =>
+                  onChange(applyWeekdaysFilter(filters, toggleWeekday(filters.weekdays, day)))
+                }
+              >
+                {WEEKDAY_SHORT_NAMES[day]}
+              </button>
+            );
+          })}
+        </div>
+        <p className="field-note">
+          Recorded calendar weekdays (Monday–Sunday). Selecting weekdays switches to Known date
+          only; selecting No event date only clears weekday selection.
+          {emptyWeekdays ? ' No calendar weekdays are selected, so no records match.' : ''}
         </p>
       </section>
 

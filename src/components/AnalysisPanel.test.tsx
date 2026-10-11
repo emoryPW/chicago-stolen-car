@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { AnalysisResponse, MetaSource } from '../types/api';
 import { DEFAULT_FILTERS } from '../lib/filters';
+import { heatBucketIndex, heatBuckets, heatRamp } from '../lib/palette';
 import { mergeTypeCatalog } from '../lib/typeCatalog';
 import AnalysisPanel from './AnalysisPanel';
 
@@ -185,5 +186,255 @@ describe('AnalysisPanel', () => {
     expect(html).toContain('Synthetic failure');
     expect(html).toContain('Try again');
     expect(html).not.toContain('1,399');
+  });
+
+  it('provides both Columns and Calendar matrix presentation controls within Monthly tab', () => {
+    const html = renderToStaticMarkup(
+      <AnalysisPanel
+        data={ANALYSIS}
+        loading={false}
+        stale={false}
+        error={null}
+        responseUrl="/api/analysis?view=analytics"
+        onRetry={() => {}}
+        sources={SOURCES}
+        sourceNames={NAMES}
+        catalog={catalog}
+        filters={DEFAULT_FILTERS}
+      />,
+    );
+
+    expect(html).toContain('Columns');
+    expect(html).toContain('Calendar matrix');
+    expect(html).toContain('Monthly presentation');
+  });
+
+  it('defaults to Calendar matrix for long ranges (> 24 months) with one roving tabindex per facet and status parity', () => {
+    const months26: string[] = [];
+    for (let y = 2022; y <= 2024; y += 1) {
+      const endM = y === 2024 ? 2 : 12;
+      for (let m = 1; m <= endM; m += 1) {
+        months26.push(`${y}-${String(m).padStart(2, '0')}`);
+      }
+    }
+
+    const longAnalysis: AnalysisResponse = {
+      ...ANALYSIS,
+      dateRange: { from: '2022-01-01', to: '2024-02-15' },
+      monthly: {
+        from: '2022-01',
+        to: '2024-02',
+        capMonths: 600,
+        included: 1399,
+        excludedUndated: 19,
+        excludedOutsideRange: 2,
+        buckets: months26.map((month, idx) => ({
+          month,
+          counts: [
+            { source: CRIMES, count: idx % 3 === 0 ? 0 : 50 },
+            { source: FMC, count: month === '2024-02' ? 0 : 25 },
+          ],
+        })),
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <AnalysisPanel
+        data={longAnalysis}
+        loading={false}
+        stale={false}
+        error={null}
+        responseUrl="/api/analysis?view=analytics"
+        onRetry={() => {}}
+        sources={SOURCES}
+        sourceNames={NAMES}
+        catalog={catalog}
+        filters={DEFAULT_FILTERS}
+        theme="dark"
+      />,
+    );
+
+    // Defaults to matrix when > 24 months
+    expect(html).toContain('matrix-workspace');
+    expect(html).toContain('Records per month');
+    // One roving tabindex="0" cell per facet (2 facets -> 2 roving cells)
+    const rovingCells = html.match(/class="matrix-cell[^"]*"[^>]*tabindex="0"/g) ?? [];
+    expect(rovingCells).toHaveLength(2);
+    // Preserves status distinctions
+    expect(html).toContain('matrix-cell--collected');
+    expect(html).toContain('matrix-cell--zero');
+    expect(html).toContain('matrix-cell--partial');
+    expect(html).toContain('matrix-cell--uncollected');
+    expect(html).toContain('matrix-cell--missing');
+  });
+
+  it('retains exact CountLegend quantitative fill on nonzero partial and pending months in light and dark themes while keeping status indicators and distinct zero/uncollected/missing meanings', () => {
+    const months26: string[] = [];
+    for (let y = 2024; y <= 2026; y += 1) {
+      const endM = y === 2026 ? 10 : 12;
+      const startM = y === 2024 ? 9 : 1;
+      for (let m = startM; m <= endM; m += 1) {
+        months26.push(`${y}-${String(m).padStart(2, '0')}`);
+      }
+    }
+
+    const candidateSources: MetaSource[] = [
+      {
+        ...SOURCES[0],
+        loadedDateRange: { from: '2024-09-01', to: '2026-10-02' },
+      },
+      {
+        ...SOURCES[1],
+        loadedDateRange: { from: '2024-09-01', to: '2026-09-28' },
+        backfill: {
+          inProgress: true,
+          order: 'oldest_first',
+          frontierDate: '2026-09-27',
+          stage: 'undated',
+          coveredTypes: ['TOW'],
+        },
+      },
+    ];
+
+    const matrixAnalysis: AnalysisResponse = {
+      ...ANALYSIS,
+      dateRange: { from: '2024-09-01', to: '2026-10-02' },
+      monthly: {
+        from: '2024-09',
+        to: '2026-10',
+        capMonths: 600,
+        included: 50000,
+        excludedUndated: 19,
+        excludedOutsideRange: 0,
+        buckets: months26.map((month) => {
+          if (month === '2026-08') {
+            return {
+              month,
+              counts: [
+                { source: CRIMES, count: 7305 },
+                { source: FMC, count: 8375 },
+              ],
+            };
+          }
+          if (month === '2026-09') {
+            return {
+              month,
+              counts: [
+                { source: CRIMES, count: 1485 },
+                { source: FMC, count: 7305 },
+              ],
+            };
+          }
+          if (month === '2026-10') {
+            return {
+              month,
+              counts: [
+                { source: CRIMES, count: 0 },
+                { source: FMC, count: 0 },
+              ],
+            };
+          }
+          return {
+            month,
+            counts: [
+              { source: CRIMES, count: 400 },
+              { source: FMC, count: 400 },
+            ],
+          };
+        }),
+      },
+    };
+
+    const buckets = heatBuckets(8375, 6);
+    const bucketIdx7305 = heatBucketIndex(7305, buckets);
+    const bucketIdx8375 = heatBucketIndex(8375, buckets);
+    expect(bucketIdx7305).toBe(bucketIdx8375);
+
+    for (const theme of ['light', 'dark'] as const) {
+      const ramp = heatRamp(buckets.length, theme);
+      const topFill = ramp[bucketIdx7305];
+
+      const html = renderToStaticMarkup(
+        <AnalysisPanel
+          data={matrixAnalysis}
+          loading={false}
+          stale={false}
+          error={null}
+          responseUrl="/api/analysis?view=analytics"
+          onRetry={() => {}}
+          sources={candidateSources}
+          sourceNames={NAMES}
+          catalog={catalog}
+          filters={DEFAULT_FILTERS}
+          theme={theme}
+        />,
+      );
+
+      // Full (collected) cell with count 7305 (Crimes Aug 2026) and count 8375 (FMC Aug 2026)
+      expect(html).toContain(
+        `data-month="2026-08" data-month-index="23" class="matrix-cell matrix-cell--collected" style="background-color:${topFill}" title="Aug 2026: 7,305 records"`,
+      );
+      expect(html).toContain(
+        `data-month="2026-08" data-month-index="23" class="matrix-cell matrix-cell--collected" style="background-color:${topFill}" title="Aug 2026: 8,375 records"`,
+      );
+
+      // Partial cell with same count 7305 / same top bucket (FMC Sep 2026) receives identical quantitative fill + partial dot marker
+      expect(html).toContain(
+        `data-month="2026-09" data-month-index="24" class="matrix-cell matrix-cell--partial" style="background-color:${topFill}" title="Sep 2026: 7,305 records (frontier month, partly collected)"`,
+      );
+      expect(html).toMatch(
+        /data-month="2026-09"[^>]*class="matrix-cell matrix-cell--partial"[^>]*style="background-color:[^"]+"[^>]*><span class="matrix-cell__partial-dot" aria-hidden="true"><\/span><\/td>/,
+      );
+
+      // Zero, uncollected (0 count), and missing cells never receive a quantitative ramp color
+      expect(html).toMatch(
+        /data-month="2026-10"[^>]*class="matrix-cell matrix-cell--zero"(?![^>]*background-color)[^>]*title="Oct 2026: 0 records"/,
+      );
+      expect(html).toMatch(
+        /data-month="2026-10"[^>]*class="matrix-cell matrix-cell--uncollected"(?![^>]*background-color)[^>]*title="Oct 2026: Not collected by backfill"/,
+      );
+      expect(html).toMatch(
+        /data-month="2026-11"[^>]*class="matrix-cell matrix-cell--missing"(?![^>]*background-color)[^>]*title="Nov 2026: outside range"/,
+      );
+    }
+
+    // Nonzero pending / uncollected-but-held month retains quantitative background-color under hatch
+    const pendingAnalysis: AnalysisResponse = {
+      ...matrixAnalysis,
+      monthly: {
+        ...matrixAnalysis.monthly,
+        buckets: matrixAnalysis.monthly.buckets.map((b) =>
+          b.month === '2026-10'
+            ? {
+                month: '2026-10',
+                counts: [
+                  { source: CRIMES, count: 7305 },
+                  { source: FMC, count: 7305 },
+                ],
+              }
+            : b,
+        ),
+      },
+    };
+
+    const pendingLightHtml = renderToStaticMarkup(
+      <AnalysisPanel
+        data={pendingAnalysis}
+        loading={false}
+        stale={false}
+        error={null}
+        responseUrl="/api/analysis?view=analytics"
+        onRetry={() => {}}
+        sources={candidateSources}
+        sourceNames={NAMES}
+        catalog={catalog}
+        filters={DEFAULT_FILTERS}
+        theme="light"
+      />,
+    );
+    const lightTopFill = heatRamp(buckets.length, 'light')[bucketIdx7305];
+    expect(pendingLightHtml).toContain(
+      `data-month="2026-10" data-month-index="25" class="matrix-cell matrix-cell--pending" style="background-color:${lightTopFill}" title="Oct 2026: 7,305 records (not yet fully collected)"`,
+    );
   });
 });

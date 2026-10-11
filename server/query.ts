@@ -32,6 +32,34 @@ export const MAPPED_SQL =
 
 export const PUBLIC_LOCATION_METHOD_SQL = `CASE WHEN ${MAPPED_SQL} THEN e.location_method ELSE 'unmapped' END`;
 
+/**
+ * Calendar weekday 1=Monday..7=Sunday derived via proleptic Gregorian integer arithmetic.
+ * Never calls volatile date/time functions so pure SELECT queries remain memoizable in ReadCache.
+ */
+export const ISO_WEEKDAY_SQL = `CASE WHEN ((
+  (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END)
+  + (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END) / 4
+  - (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END) / 100
+  + (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END) / 400
+  + CASE CAST(substr(e.occurred_date, 6, 2) AS INTEGER)
+      WHEN 1 THEN 0 WHEN 2 THEN 3 WHEN 3 THEN 2 WHEN 4 THEN 5
+      WHEN 5 THEN 0 WHEN 6 THEN 3 WHEN 7 THEN 5 WHEN 8 THEN 1
+      WHEN 9 THEN 4 WHEN 10 THEN 6 WHEN 11 THEN 2 WHEN 12 THEN 4
+    END
+  + CAST(substr(e.occurred_date, 9, 2) AS INTEGER)
+) % 7) = 0 THEN 7 ELSE ((
+  (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END)
+  + (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END) / 4
+  - (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END) / 100
+  + (CAST(substr(e.occurred_date, 1, 4) AS INTEGER) - CASE WHEN CAST(substr(e.occurred_date, 6, 2) AS INTEGER) < 3 THEN 1 ELSE 0 END) / 400
+  + CASE CAST(substr(e.occurred_date, 6, 2) AS INTEGER)
+      WHEN 1 THEN 0 WHEN 2 THEN 3 WHEN 3 THEN 2 WHEN 4 THEN 5
+      WHEN 5 THEN 0 WHEN 6 THEN 3 WHEN 7 THEN 5 WHEN 8 THEN 1
+      WHEN 9 THEN 4 WHEN 10 THEN 6 WHEN 11 THEN 2 WHEN 12 THEN 4
+    END
+  + CAST(substr(e.occurred_date, 9, 2) AS INTEGER)
+) % 7) END`;
+
 export interface WhereClause {
   sql: string;
   params: unknown[];
@@ -105,6 +133,28 @@ export function buildWhere(filters: Filters, view: View): WhereClause {
         `(${PUBLIC_LOCATION_METHOD_SQL}) IN (${filters.locations.map(() => '?').join(', ')})`,
       );
       params.push(...filters.locations);
+    }
+  }
+
+  if (filters.bbox) {
+    const [west, south, east, north] = filters.bbox;
+    parts.push(
+      `(${MAPPED_SQL}) AND e.latitude >= ? AND e.latitude <= ? AND e.longitude >= ? AND e.longitude <= ?`,
+    );
+    params.push(south, north, west, east);
+  }
+
+  if (filters.weekdays !== undefined && filters.weekdays !== null) {
+    if (filters.weekdays.length === 0) {
+      parts.push('1 = 0');
+    } else if (filters.weekdays.length === 1) {
+      parts.push(`e.occurred_date IS NOT NULL AND (${ISO_WEEKDAY_SQL}) = ?`);
+      params.push(filters.weekdays[0]);
+    } else {
+      parts.push(
+        `e.occurred_date IS NOT NULL AND (${ISO_WEEKDAY_SQL}) IN (${filters.weekdays.map(() => '?').join(', ')})`,
+      );
+      params.push(...filters.weekdays);
     }
   }
 

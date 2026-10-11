@@ -188,6 +188,60 @@ class ParserTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     cli.main(["quality", "--max-seconds", bad_budget])
 
+    def test_refresh_defaults_and_argument_validation(self):
+        args = cli.build_parser().parse_args(["refresh"])
+        self.assertIs(args.func, cli.cmd_refresh)
+        self.assertEqual(args.interval_days, 1)
+        self.assertEqual(args.sources, "both")
+        self.assertFalse(args.dry_run)
+        self.assertFalse(args.force)
+        text = subcommand_help("refresh")
+        self.assertIn("--interval-days", text)
+        self.assertIn("--max-dates", text)
+        self.assertIn("--max-requests", text)
+        self.assertIn("--max-seconds", text)
+        for bad_args in (
+            ["refresh", "--interval-days", "2"],
+            ["refresh", "--sources", "invalid"],
+            ["refresh", "--max-requests", "253"],
+            ["refresh", "--max-seconds", "3781"],
+            ["refresh", "--delay", "1.0"],
+        ):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    cli.main(bad_args)
+
+    def test_compare_defaults_and_argument_validation(self):
+        args = cli.build_parser().parse_args(["compare"])
+        self.assertIs(args.func, cli.cmd_compare)
+        self.assertEqual(args.since, "2001-01-01")
+        self.assertEqual(args.sample_size, 60)
+        self.assertEqual(args.max_requests, 16)
+        self.assertEqual(args.max_seconds, 360.0)
+        self.assertFalse(args.dry_run)
+        text = subcommand_help("compare")
+        self.assertIn("--sample-size", text)
+        self.assertIn("--max-requests", text)
+        self.assertIn("--max-seconds", text)
+        for bad_args in (
+            ["compare", "--sample-size", "61"],
+            ["compare", "--max-requests", "17"],
+            ["compare", "--max-seconds", "361"],
+            ["compare", "--delay", "1.5"],
+        ):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    cli.main(bad_args)
+
+    def test_chicago_today_fails_visibly_when_timezone_unavailable(self):
+        import zoneinfo
+
+        with mock.patch.object(zoneinfo, "ZoneInfo", side_effect=KeyError("America/Chicago")):
+            with self.assertRaises(RuntimeError) as ctx:
+                chicago_today()
+            self.assertIn("America/Chicago", str(ctx.exception))
+
+
 
 class TraverseStopTests(unittest.TestCase):
     """The driver has to honour the same stop request as a collector chunk.

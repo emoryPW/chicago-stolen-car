@@ -17,6 +17,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm ci
+      - run: npm audit --audit-level=low
       - name: Install collector dependencies if present
         run: |
           if [ -f ingestion/requirements.txt ]; then
@@ -24,5 +25,97 @@ jobs:
           fi
       - run: npm test
       - run: npm run build
-      - name: Collector unit tests
-        run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Collector and operations unit tests
+        run: |
+          python -B -s -m unittest discover -s tests -p 'test_*.py' -v
+          python -B -s -m unittest discover -s tests/ops -p 'test_*.py' -v
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Browser E2E and release smoke against isolated built app
+        run: |
+          TMP_CI_DIR="$(mktemp -d)"
+          trap 'if [ -n "${SERVER_PID:-}" ]; then kill -TERM "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi; rm -rf "$TMP_CI_DIR"' EXIT
+          HOST=127.0.0.1 PORT=3001 DATABASE_PATH="$TMP_CI_DIR/ci.sqlite" DIST_PATH=dist REQUIRE_DATA=false node --import tsx server/index.ts &
+          SERVER_PID=$!
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3001/api/ready >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:3001/api/ready
+          PLAYWRIGHT_BASE_URL=http://127.0.0.1:3001 npx playwright test --workers 1
+          kill -TERM "$SERVER_PID"
+          wait "$SERVER_PID"
+          unset SERVER_PID
+          node scripts/smoke-release.mjs --dist-path dist
+      - name: Docker image build and runtime guard verification
+        run: |
+          docker build -t cva-ci:test .
+          # 1. Verify non-root user, timezone data, and absence of private files inside image
+          docker run --rm --entrypoint sh cva-ci:test -c '
+            test "$(id -u)" != "0" &&
+            python3 -B -s -c "from zoneinfo import ZoneInfo; assert ZoneInfo(\"America/Chicago\") is not None" &&
+            test ! -e /app/.env &&
+            test -z "$(find /app -name \"*.sqlite*\" -o -name \"*.db\" -o -name \"*cookies*\")"
+          '
+          # 2. Missing/empty volume with REQUIRE_DATA=true must fail closed
+          if docker run --rm cva-ci:test >/dev/null 2>&1; then
+            echo "Expected container with empty /data and REQUIRE_DATA=true to fail startup" >&2
+            exit 1
+          fi
+          # 3. Empty volume with REQUIRE_DATA=false must pass readiness, then shut down cleanly
+          docker run -d --name cva-dev-empty -p 127.0.0.1:3101:3001 -e REQUIRE_DATA=false cva-ci:test
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3101/api/ready >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:3101/api/ready | grep -q '"ok":true'
+          docker stop --time 10 cva-dev-empty
+          docker rm -f cva-dev-empty 2>/dev/null || true
+          # 4. Seeded synthetic volume with REQUIRE_DATA=true must pass full smoke checks
+          SYNTH_DIR="$(mktemp -d)"
+          chmod 0777 "$SYNTH_DIR"
+          docker run --rm --user node -v "$SYNTH_DIR:/data" --entrypoint python3 cva-ci:test -B -s -c '
+          from ingestion.db import connect, ensure_salt, upsert_event, EventRecord
+          from ingestion.normalize import block_key
+          conn = connect("/data/vehicles.sqlite")
+          ensure_salt(conn)
+          conn.execute("BEGIN IMMEDIATE")
+          upsert_event(
+              conn,
+              EventRecord(
+                  source_id="chicago-crimes",
+                  source_row_key="CI-SYNTH-1",
+                  record_type="STLVEH",
+                  occurred_at="2026-09-15T12:00:00",
+                  occurred_date="2026-09-15",
+                  block="001XX N STATE ST",
+                  block_key=block_key("001XX N STATE ST"),
+                  latitude=41.884,
+                  longitude=-87.6278,
+                  location_method="source",
+                  description="MOTOR VEHICLE THEFT",
+              ),
+              "ci-synth-public-id-0001",
+              authoritative_location=True,
+              seen_at="2026-09-20T00:00:00Z",
+          )
+          conn.execute("COMMIT")
+          conn.close()
+          '
+          docker run -d --name cva-prod-synth -p 127.0.0.1:3102:3001 -v "$SYNTH_DIR:/data" -e REQUIRE_DATA=true cva-ci:test
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3102/api/ready >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          node scripts/smoke-release.mjs --base-url http://127.0.0.1:3102
+          docker stop --time 10 cva-prod-synth
+          EXIT_CODE="$(docker inspect cva-prod-synth --format='{{.State.ExitCode}}')"
+          docker rm -f cva-prod-synth
+          rm -rf "$SYNTH_DIR"
+          test "$EXIT_CODE" = "0"

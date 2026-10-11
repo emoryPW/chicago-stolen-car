@@ -182,16 +182,131 @@ export function zoomRequestedCellSize(zoom: number): number {
 }
 
 /**
- * Quantitative area-bubble radius: `28 * sqrt(count / maxCount)`.
+ * Responsive maximum circle radius for area clusters: 18px on compact/phone viewports,
+ * 22px on desktop, avoiding excessive bubble overlap while keeping a shared scale.
+ */
+export function responsiveClusterMaxRadius(width?: number): number {
+  if (typeof width === 'number' && Number.isFinite(width) && width > 0) {
+    return width < 720 ? 18 : 22;
+  }
+  return 22;
+}
+
+/**
+ * Responsive upper cap on area-bubble radius (in CSS pixels) so bubbles never overwhelm
+ * narrow phone viewports.
+ */
+export function clusterResponsiveRadiusCap(viewportWidth = 1280): number {
+  if (!Number.isFinite(viewportWidth)) return MAX_CLUSTER_BUBBLE_RADIUS;
+  if (viewportWidth < 400) return 18;
+  if (viewportWidth < 720) return 22;
+  return MAX_CLUSTER_BUBBLE_RADIUS;
+}
+
+/**
+ * Minimum projected screen-pixel spacing between adjacent grid-cell centres of `cellSize`
+ * degrees at `zoom` and `latitude` (Web Mercator).
+ */
+export function projectedAdjacentCellSpacingPx(
+  cellSize: number,
+  zoom: number,
+  latitude = CHICAGO_CENTER[0],
+): number {
+  const z = clampMapZoom(zoom);
+  const size = Number.isFinite(cellSize) && cellSize > 0 ? cellSize : 0.01;
+  const worldPx = 256 * Math.pow(2, z);
+  const dx = size * (worldPx / 360);
+  const cosLat = Math.max(0.1, Math.cos((latitude * Math.PI) / 180));
+  const dy = dx / cosLat;
+  return Math.min(dx, dy);
+}
+
+export interface ClusterRadiusOptions {
+  cellSize: number;
+  zoom: number;
+  viewportWidth?: number;
+  latitude?: number;
+}
+
+/**
+ * Compute one maximum radius `Rmax` for the entire response: the smaller of a responsive
+ * viewport cap and 40% of minimum projected adjacent-cell spacing.
+ * Every mark and size-legend stop then uses `r = Rmax * sqrt(count / maxCount)`.
+ */
+export function computeClusterMaxRadius({
+  cellSize,
+  zoom,
+  viewportWidth = 1280,
+  latitude = CHICAGO_CENTER[0],
+}: ClusterRadiusOptions): number {
+  const cap = clusterResponsiveRadiusCap(viewportWidth);
+  const spacing = projectedAdjacentCellSpacingPx(cellSize, zoom, latitude);
+  const spacingBound = Math.max(3, Math.round(spacing * 0.4 * 100) / 100);
+  return Math.min(cap, spacingBound);
+}
+
+/**
+ * Resolve a remembered public coordinate `(anchorLat, anchorLng)` into the current
+ * returned cell for the same filter scope across resolution changes.
+ */
+export function resolveClusterForAnchor<T extends LatLngLike>(
+  clusters: readonly T[],
+  anchorLat: number,
+  anchorLng: number,
+  cellSize: number,
+  anchorCellSize?: number,
+): T | null {
+  if (!clusters.length || !Number.isFinite(anchorLat) || !Number.isFinite(anchorLng)) {
+    return null;
+  }
+  const size = Number.isFinite(cellSize) && cellSize > 0 ? cellSize : 0.01;
+  const prevSize =
+    anchorCellSize !== undefined && Number.isFinite(anchorCellSize) && anchorCellSize > 0
+      ? anchorCellSize
+      : size;
+  const eps = 1e-6;
+  const fineHalf = size / 2 + eps;
+  const coarseHalf = Math.max(size, prevSize) / 2 + eps;
+
+  let bestFine: T | null = null;
+  let bestFineDistSq = Number.POSITIVE_INFINITY;
+  let bestCoarse: T | null = null;
+  let bestCoarseDistSq = Number.POSITIVE_INFINITY;
+
+  for (const cluster of clusters) {
+    if (!Number.isFinite(cluster.latitude) || !Number.isFinite(cluster.longitude)) continue;
+    const dLat = Math.abs(cluster.latitude - anchorLat);
+    const dLng = Math.abs(cluster.longitude - anchorLng);
+    const distSq = dLat * dLat + dLng * dLng;
+
+    if (dLat <= fineHalf && dLng <= fineHalf && distSq < bestFineDistSq) {
+      bestFineDistSq = distSq;
+      bestFine = cluster;
+    }
+    if (dLat <= coarseHalf && dLng <= coarseHalf && distSq < bestCoarseDistSq) {
+      bestCoarseDistSq = distSq;
+      bestCoarse = cluster;
+    }
+  }
+
+  return bestFine ?? bestCoarse;
+}
+
+/**
+ * Quantitative area-bubble radius: `maxRadius * sqrt(count / maxCount)`.
  * No floor is clamped onto the visible data circle so its area (`π r²`) is strictly
  * proportional to `count`. Hit targets and halos are sized separately.
  */
-export function clusterBubbleRadius(count: number, maxCount: number): number {
+export function clusterBubbleRadius(
+  count: number,
+  maxCount: number,
+  maxRadius: number = MAX_CLUSTER_BUBBLE_RADIUS,
+): number {
   if (!Number.isFinite(count) || !Number.isFinite(maxCount) || count <= 0 || maxCount <= 0) {
     return 0;
   }
   const ratio = Math.min(1, count / maxCount);
-  return MAX_CLUSTER_BUBBLE_RADIUS * Math.sqrt(ratio);
+  return maxRadius * Math.sqrt(ratio);
 }
 
 /**
@@ -206,7 +321,7 @@ export function clusterHitRadius(visibleRadius: number): number {
 /** Quiet separate halo radius drawn behind an area bubble. */
 export function clusterHaloRadius(visibleRadius: number): number {
   if (!Number.isFinite(visibleRadius) || visibleRadius <= 0) return 0;
-  return Math.max(5, visibleRadius + 3);
+  return visibleRadius + 2;
 }
 
 /**
@@ -220,6 +335,32 @@ export function canFitClusterLabel(visibleRadius: number, labelText: string): bo
   return availableWidth >= neededWidth;
 }
 
+export interface ScreenPoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Checks whether placing a label at screen pixel coordinate `point`
+ * collides with any already-placed label in screen pixel coordinates.
+ */
+export function hasScreenCollision(
+  point: ScreenPoint,
+  placed: readonly ScreenPoint[],
+  minSeparationX = 36,
+  minSeparationY = 16,
+): boolean {
+  for (const other of placed) {
+    if (
+      Math.abs(point.x - other.x) < minSeparationX &&
+      Math.abs(point.y - other.y) < minSeparationY
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface ClusterSizeStop {
   count: number;
   radius: number;
@@ -227,10 +368,13 @@ export interface ClusterSizeStop {
 }
 
 /**
- * Reference bubble sizes for the Areas size legend, using the exact `28 * sqrt(count / max)`
- * scale.
+ * Reference bubble sizes for the Areas size legend, using the exact `maxRadius * sqrt(count / max)`
+ * scale, identical to the marks.
  */
-export function clusterSizeLegend(maxCount: number): ClusterSizeStop[] {
+export function clusterSizeLegend(
+  maxCount: number,
+  maxRadius: number = MAX_CLUSTER_BUBBLE_RADIUS,
+): ClusterSizeStop[] {
   if (!Number.isFinite(maxCount) || maxCount < 1) return [];
   const ceiling = Math.floor(maxCount);
   const candidates = [
@@ -241,7 +385,7 @@ export function clusterSizeLegend(maxCount: number): ClusterSizeStop[] {
   const unique = Array.from(new Set(candidates)).sort((a, b) => a - b);
   return unique.map((count) => ({
     count,
-    radius: clusterBubbleRadius(count, ceiling),
+    radius: clusterBubbleRadius(count, ceiling, maxRadius),
     label: formatCount(count),
   }));
 }

@@ -181,4 +181,146 @@ describe('MapPanel', () => {
     expect(emptyHtml).not.toContain('Show area');
     expect(emptyHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Fit to results<\/button>/);
   });
+
+  it('renders selected-area inspector with composition and Filter to area, and marks it stale when updating', () => {
+    const activeHtml = renderToStaticMarkup(
+      <MapPanel
+        data={CLUSTER_RESPONSE}
+        loading={false}
+        stale={false}
+        error={null}
+        onRetry={() => {}}
+        mode="clusters"
+        onModeChange={() => {}}
+        zoom={11}
+        onZoomChange={() => {}}
+        cellSize={0.005}
+        onCellSizeChange={() => {}}
+        theme="light"
+        catalog={CATALOG}
+        sourceNames={NAMES}
+        focus={{
+          id: 'grid:0.05:0',
+          latitude: 41.88,
+          longitude: -87.63,
+          label: '41.8800, -87.6300',
+          cellSize: 0.05,
+          nonce: 1,
+        }}
+        onFocusArea={() => {}}
+        onClearFocus={() => {}}
+        onApplyBbox={() => {}}
+        unmapped={40}
+      />,
+    );
+
+    expect(activeHtml).toContain('Selected area:');
+    expect(activeHtml).toContain('41.8800, -87.6300');
+    expect(activeHtml).toContain('120');
+    expect(activeHtml).toContain('Filter to area');
+    expect(activeHtml).toContain('Close inspector');
+    expect(activeHtml).toContain('Browse all 12 areas');
+
+    const staleHtml = renderToStaticMarkup(
+      <MapPanel
+        data={CLUSTER_RESPONSE}
+        loading={true}
+        stale={true}
+        error={null}
+        onRetry={() => {}}
+        mode="clusters"
+        onModeChange={() => {}}
+        zoom={11}
+        onZoomChange={() => {}}
+        cellSize={0.005}
+        onCellSizeChange={() => {}}
+        theme="light"
+        catalog={CATALOG}
+        sourceNames={NAMES}
+        focus={{
+          id: 'grid:0.05:0',
+          latitude: 41.88,
+          longitude: -87.63,
+          label: '41.8800, -87.6300',
+          cellSize: 0.05,
+          nonce: 1,
+        }}
+        onFocusArea={() => {}}
+        onClearFocus={() => {}}
+        onApplyBbox={() => {}}
+        unmapped={40}
+      />,
+    );
+
+    expect(staleHtml).toContain('area-inspector is-stale');
+    expect(staleHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Filter to area<\/button>/);
+    expect(staleHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Close inspector<\/button>/);
+  });
+
+  it('renders Map method disclosed evidence and disables actions during loading even when not stale', () => {
+    const readyHtml = renderToStaticMarkup(
+      <MapPanel
+        data={CLUSTER_RESPONSE}
+        loading={false}
+        stale={false}
+        error={null}
+        onRetry={() => {}}
+        mode="clusters"
+        onModeChange={() => {}}
+        zoom={11}
+        onZoomChange={() => {}}
+        cellSize={0.005}
+        onCellSizeChange={() => {}}
+        theme="light"
+        catalog={CATALOG}
+        sourceNames={NAMES}
+        focus={null}
+        onFocusArea={() => {}}
+        onApplyBbox={() => {}}
+        unmapped={40}
+      />,
+    );
+
+    expect(readyHtml).toContain('Map method');
+    expect(readyHtml).toContain('Coarsened area resolution:');
+    expect(readyHtml).toContain('Visible circle area encodes record count');
+    expect(readyHtml).toContain('The Atlas never maps pound or storage addresses.');
+    expect(readyHtml).toContain('Records per area');
+    expect(readyHtml).toContain('map-actions-row');
+
+    const loadingHtml = renderToStaticMarkup(
+      <MapPanel
+        data={CLUSTER_RESPONSE}
+        loading={true}
+        stale={false}
+        error={null}
+        onRetry={() => {}}
+        mode="clusters"
+        onModeChange={() => {}}
+        zoom={11}
+        onZoomChange={() => {}}
+        cellSize={0.005}
+        onCellSizeChange={() => {}}
+        theme="light"
+        catalog={CATALOG}
+        sourceNames={NAMES}
+        focus={{
+          id: 'grid:0.05:0',
+          latitude: 41.88,
+          longitude: -87.63,
+          label: '41.8800, -87.6300',
+          cellSize: 0.05,
+          nonce: 1,
+        }}
+        onFocusArea={() => {}}
+        onClearFocus={() => {}}
+        onApplyBbox={() => {}}
+        unmapped={40}
+      />,
+    );
+
+    // Actions disabled during loading even when stale is false
+    expect(loadingHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Fit to results<\/button>/);
+    expect(loadingHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Apply visible area<\/button>/);
+  });
 });

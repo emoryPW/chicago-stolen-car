@@ -39,8 +39,15 @@ from typing import Any, Dict, List, Optional
 
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from . import audit as source_audit
+from . import compare as source_compare
 from . import quality as local_quality
 from . import recheck as cpd_recheck
+from . import refresh as data_refresh
+from .budget import (
+    MAX_COMBINED_ATTEMPTS,
+    MAX_COMBINED_SECONDS,
+    MIN_DELAY as BUDGET_MIN_DELAY,
+)
 from .cpd import DEFAULT_MAX_PAGES as CPD_DEFAULT_MAX_PAGES
 from .cpd import (
     DEFAULT_SORTDIR,
@@ -61,7 +68,7 @@ from .crimes import (
 from .db import DEFAULT_DB_PATH, ResumeMismatch, SchemaMismatch, connect, delete_source_rows, recover_abandoned_runs
 from .geocode import geocode
 from .http_client import DEFAULT_DELAY, DEFAULT_TIMEOUT, AccessDenied, HttpClient, RequestFailed
-from .locks import LockUnavailable, source_lock
+from .locks import LockUnavailable, source_lock, workflow_lock
 from .normalize import ParseError, valid_date
 from .traverse import MAX_CONSECUTIVE_FAILURES, Options as TraverseOptions
 from .traverse import DEFAULT_RETRIES as TRAVERSE_RETRIES
@@ -207,72 +214,75 @@ def cmd_crimes(args: argparse.Namespace) -> int:
         raise SystemExit("--until must not be earlier than --since")
 
     # The lock is taken before recovery so a running collector cannot be relabelled crashed.
-    with source_lock(args.db, CRIME_SOURCE_ID):
-        conn = connect(args.db)
-        try:
-            recover_abandoned_runs(conn, CRIME_SOURCE_ID)
-            if args.reset:
-                removed = delete_source_rows(conn, CRIME_SOURCE_ID)
-                print(
-                    "[crimes] reset removed {} previously imported rows; every unfinished "
-                    "run of this source starts again from the beginning".format(removed)
+    with workflow_lock(args.db):
+        with source_lock(args.db, CRIME_SOURCE_ID):
+            conn = connect(args.db)
+            try:
+                recover_abandoned_runs(conn, CRIME_SOURCE_ID)
+                if args.reset:
+                    removed = delete_source_rows(conn, CRIME_SOURCE_ID)
+                    print(
+                        "[crimes] reset removed {} previously imported rows; every unfinished "
+                        "run of this source starts again from the beginning".format(removed)
+                    )
+                headers = {}
+                token = os.environ.get("SOCRATA_APP_TOKEN", "").strip()
+                if token:
+                    headers["X-App-Token"] = token
+                summary = import_crimes(
+                    conn,
+                    _client(args, headers),
+                    since=since,
+                    until=until,
+                    page_size=args.page_size,
+                    max_pages=max_pages,
+                    refresh=args.refresh or args.reset,
+                    should_stop=_should_stop,
                 )
-            headers = {}
-            token = os.environ.get("SOCRATA_APP_TOKEN", "").strip()
-            if token:
-                headers["X-App-Token"] = token
-            summary = import_crimes(
-                conn,
-                _client(args, headers),
-                since=since,
-                until=until,
-                page_size=args.page_size,
-                max_pages=max_pages,
-                refresh=args.refresh or args.reset,
-                should_stop=_should_stop,
-            )
-            _print_summary(summary)
-            if args.geocode:
-                _run_geocode(args.db, conn)
-            return 0 if summary["status"] in ("complete", "partial") else 1
-        finally:
-            conn.close()
+                _print_summary(summary)
+                if args.geocode:
+                    _run_geocode(args.db, conn)
+                return 0 if summary["status"] in ("complete", "partial") else 1
+            finally:
+                conn.close()
 
 
 def cmd_cpd(args: argparse.Namespace) -> int:
     _validate_http(args)
     max_pages = _page_budget(args)
-    with source_lock(args.db, CPD_SOURCE_ID):
-        conn = connect(args.db)
-        try:
-            recover_abandoned_runs(conn, CPD_SOURCE_ID)
-            if args.reset:
-                removed = delete_source_rows(conn, CPD_SOURCE_ID)
-                print(
-                    "[cpd] reset removed {} previously imported rows; every unfinished run "
-                    "of this source, in any record-type scope, starts again from page "
-                    "1".format(removed)
+    with workflow_lock(args.db):
+        with source_lock(args.db, CPD_SOURCE_ID):
+            conn = connect(args.db)
+            try:
+                recover_abandoned_runs(conn, CPD_SOURCE_ID)
+                if args.reset:
+                    removed = delete_source_rows(conn, CPD_SOURCE_ID)
+                    print(
+                        "[cpd] reset removed {} previously imported rows; every unfinished run "
+                        "of this source, in any record-type scope, starts again from page "
+                        "1".format(removed)
+                    )
+                if args.all_pages:
+                    print(
+                        "[cpd] --all-pages: traversing every offset page sequentially. This source has "
+                        "hundreds of thousands of rows at 20 rows per page; expect many hours."
+                    )
+                summary = import_cpd(
+                    conn,
+                    _client(args),
+                    max_pages=max_pages,
+                    record_type=args.type,
+                    refresh=args.refresh or args.reset,
+                    should_stop=_should_stop,
+                    sortdir=args.sortdir,
                 )
-            if args.all_pages:
-                print(
-                    "[cpd] --all-pages: traversing every offset page sequentially. This source has "
-                    "hundreds of thousands of rows at 20 rows per page; expect many hours."
-                )
-            summary = import_cpd(
-                conn,
-                _client(args),
-                max_pages=max_pages,
-                record_type=args.type,
-                refresh=args.refresh or args.reset,
-                should_stop=_should_stop,
-                sortdir=args.sortdir,
-            )
-            _print_summary(summary)
-            if args.geocode:
-                _run_geocode(args.db, conn)
-            return 0 if summary["status"] in ("complete", "partial") else 1
-        finally:
-            conn.close()
+                _print_summary(summary)
+                if args.geocode:
+                    _run_geocode(args.db, conn)
+                return 0 if summary["status"] in ("complete", "partial") else 1
+            finally:
+                conn.close()
+
 
 
 def cmd_traverse(args: argparse.Namespace) -> int:
@@ -416,44 +426,55 @@ def cmd_recheck(args: argparse.Namespace) -> int:
             conn.close()
 
     try:
-        lock = source_lock(args.db, CPD_SOURCE_ID).acquire()
+        w_lock = workflow_lock(args.db).acquire()
     except LockUnavailable:
         print(
-            "[recheck] another Find My Car collector is running on this database. A recheck "
-            "re-reads dates the traversal has already passed, so it must not run beside it: "
-            "stop the traverse driver and then its collector, and run this again.",
+            "[recheck] another collector or refresh workflow is running on this database.",
             file=sys.stderr,
         )
         return 6
     try:
-        conn = connect(args.db)
         try:
-            recover_abandoned_runs(conn, CPD_SOURCE_ID)
-            summary = cpd_recheck.recheck(
-                conn,
-                lambda: _client(args),
-                dates=dates,
-                run_id=args.run,
-                limit=limit,
-                max_attempts=args.max_attempts,
-                should_stop=_should_stop,
-                recent=args.recent,
-                lookback=lookback,
+            lock = source_lock(args.db, CPD_SOURCE_ID).acquire()
+        except LockUnavailable:
+            print(
+                "[recheck] another Find My Car collector is running on this database. A recheck "
+                "re-reads dates the traversal has already passed, so it must not run beside it: "
+                "stop the traverse driver and then its collector, and run this again.",
+                file=sys.stderr,
             )
-            _print_summary(summary)
-            if args.geocode:
-                # A recheck's rows carry no position until block centroids are assigned, and
-                # only the traverse driver assigns them on its own.
-                _run_geocode(args.db, conn)
-            # Exit 1 is "not every requested date was shown to be complete", whether the run
-            # was stopped part way (interrupted) or read them all and could not verify some
-            # (dates_unverified). The rows are stored either way, and a supervisor must not
-            # read a partial verification as a clean pass; the summary says which it was.
-            return 0 if summary["status"] == "complete" else 1
+            return 6
+        try:
+            conn = connect(args.db)
+            try:
+                recover_abandoned_runs(conn, CPD_SOURCE_ID)
+                summary = cpd_recheck.recheck(
+                    conn,
+                    lambda: _client(args),
+                    dates=dates,
+                    run_id=args.run,
+                    limit=limit,
+                    max_attempts=args.max_attempts,
+                    should_stop=_should_stop,
+                    recent=args.recent,
+                    lookback=lookback,
+                )
+                _print_summary(summary)
+                if args.geocode:
+                    # A recheck's rows carry no position until block centroids are assigned, and
+                    # only the traverse driver assigns them on its own.
+                    _run_geocode(args.db, conn)
+                # Exit 1 is "not every requested date was shown to be complete", whether the run
+                # was stopped part way (interrupted) or read them all and could not verify some
+                # (dates_unverified). The rows are stored either way, and a supervisor must not
+                # read a partial verification as a clean pass; the summary says which it was.
+                return 0 if summary["status"] == "complete" else 1
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            lock.release()
     finally:
-        lock.release()
+        w_lock.release()
 
 
 def cmd_repair_future_dates(args: argparse.Namespace) -> int:
@@ -463,30 +484,32 @@ def cmd_repair_future_dates(args: argparse.Namespace) -> int:
     printed: the affected rows are never identified.
     """
     as_of = chicago_today()
-    with source_lock(args.db, CPD_SOURCE_ID):
-        conn = connect(args.db)
-        try:
-            repaired = repair_future_dates(conn, as_of)
-            _print_summary(
-                {
-                    "source": CPD_SOURCE_ID,
-                    "as_of": as_of.isoformat(),
-                    "records_repaired": repaired,
-                }
-            )
-            return 0
-        finally:
-            conn.close()
+    with workflow_lock(args.db):
+        with source_lock(args.db, CPD_SOURCE_ID):
+            conn = connect(args.db)
+            try:
+                repaired = repair_future_dates(conn, as_of)
+                _print_summary(
+                    {
+                        "source": CPD_SOURCE_ID,
+                        "as_of": as_of.isoformat(),
+                        "records_repaired": repaired,
+                    }
+                )
+                return 0
+            finally:
+                conn.close()
 
 
 def cmd_geocode(args: argparse.Namespace) -> int:
     # Run this once after the imports you want have finished.
-    conn = connect(args.db)
-    try:
-        _run_geocode(args.db, conn)
-        return 0
-    finally:
-        conn.close()
+    with workflow_lock(args.db):
+        conn = connect(args.db)
+        try:
+            _run_geocode(args.db, conn)
+            return 0
+        finally:
+            conn.close()
 
 
 def cmd_source_audit(args: argparse.Namespace) -> int:
@@ -532,6 +555,102 @@ def cmd_quality(args: argparse.Namespace) -> int:
     )
     _print_summary(report)
     return local_quality.exit_code(report)
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    """Bounded daily or 72-hour refresh with private state, fair CPD queue, backup, and quality."""
+    if args.interval_days not in data_refresh.VALID_INTERVAL_DAYS:
+        raise SystemExit("--interval-days must be 1 or 3")
+    if args.sources not in data_refresh.VALID_SOURCES:
+        raise SystemExit("--sources must be crimes, cpd, or both")
+    max_dates = _bounded_int(
+        args.max_dates,
+        "max-dates",
+        1,
+        data_refresh.MAX_MAX_DATES,
+    )
+    max_requests = None
+    if args.max_requests is not None:
+        max_requests = _bounded_int(
+            args.max_requests,
+            "max-requests",
+            1,
+            MAX_COMBINED_ATTEMPTS,
+        )
+    max_seconds = None
+    if args.max_seconds is not None:
+        max_seconds = _bounded_float(
+            args.max_seconds,
+            "max-seconds",
+            0.1,
+            MAX_COMBINED_SECONDS,
+        )
+    delay = _bounded_float(args.delay, "delay", BUDGET_MIN_DELAY, MAX_DELAY)
+    timeout = _bounded_float(args.timeout, "timeout", MIN_TIMEOUT, MAX_TIMEOUT)
+
+    report = data_refresh.run_refresh(
+        db_path=args.db,
+        interval_days=args.interval_days,
+        dry_run=args.dry_run,
+        force=args.force,
+        sources=args.sources,
+        max_dates=max_dates,
+        max_requests=max_requests,
+        max_seconds=max_seconds,
+        delay=delay,
+        timeout=timeout,
+        should_stop=_should_stop,
+    )
+    _print_summary(report)
+    if args.dry_run or report.get("status") in ("complete", "skipped", "planned"):
+        return 0
+    if report.get("reason") == "interrupted" or _should_stop():
+        return 130
+    return 1
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    """Economical read-only source comparison against guarded local snapshot."""
+    since = _parse_date_arg(args.since, "since") if args.since else source_compare.DEFAULT_SINCE
+    until = _parse_date_arg(args.until, "until") if args.until else default_until()
+    if until < since:
+        raise SystemExit("--until must not be earlier than --since")
+    sample_size = _bounded_int(
+        args.sample_size,
+        "sample-size",
+        1,
+        source_compare.MAX_SAMPLE_SIZE,
+    )
+    max_requests = _bounded_int(
+        args.max_requests,
+        "max-requests",
+        1,
+        source_compare.MAX_ALLOWED_ATTEMPTS,
+    )
+    max_seconds = _bounded_float(
+        args.max_seconds,
+        "max-seconds",
+        0.1,
+        source_compare.MAX_ALLOWED_SECONDS,
+    )
+    delay = _bounded_float(args.delay, "delay", BUDGET_MIN_DELAY, MAX_DELAY)
+    timeout = _bounded_float(args.timeout, "timeout", MIN_TIMEOUT, MAX_TIMEOUT)
+
+    report = source_compare.run_compare(
+        db_path=args.db,
+        since=since,
+        until=until,
+        sample_size=sample_size,
+        max_requests=max_requests,
+        max_seconds=max_seconds,
+        delay=delay,
+        timeout=timeout,
+        dry_run=args.dry_run,
+        should_stop=_should_stop,
+    )
+    _print_summary(report)
+    return 0
+
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -917,6 +1036,149 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit.set_defaults(func=cmd_source_audit, stop_message=AUDIT_STOP_MESSAGE)
 
+    refresh_parser = sub.add_parser(
+        "refresh",
+        help="bounded daily or 72-hour refresh with private state, fair CPD queue, backup, and quality",
+        description="Runs a bounded, lock-serialized refresh for crimes, Find My Car, or both. "
+        "Maintains versioned, atomic private state beside the database, checks 1-day or 72-hour "
+        "cadence unless --force, resumes unfinished crime scopes before opening a 35-day overlap, "
+        "rotates CPD recent and repair dates fairly, backs up before writes, and runs geocode "
+        "plus guarded local quality after committed writes.",
+    )
+    _add_common(refresh_parser)
+    refresh_parser.add_argument(
+        "--interval-days",
+        type=int,
+        default=data_refresh.DEFAULT_INTERVAL_DAYS,
+        help="refresh cadence in days, 1 (24h) or 3 (true 72h) (default {})".format(
+            data_refresh.DEFAULT_INTERVAL_DAYS
+        ),
+    )
+    refresh_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="plan refresh scope and cadence read-only without contacting sources, taking locks, "
+        "or writing state",
+    )
+    refresh_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="run refresh even if the configured interval has not elapsed since last success",
+    )
+    refresh_parser.add_argument(
+        "--sources",
+        default="both",
+        help="sources to refresh: crimes, cpd, or both (default both)",
+    )
+    refresh_parser.add_argument(
+        "--max-dates",
+        type=int,
+        default=data_refresh.DEFAULT_MAX_DATES,
+        help="maximum CPD dates to attempt in this refresh, 1-{} (default {})".format(
+            data_refresh.MAX_MAX_DATES, data_refresh.DEFAULT_MAX_DATES
+        ),
+    )
+    refresh_parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=None,
+        help="combined HTTP attempt ceiling across sources, retries, and fresh clients, 1-{} "
+        "(default {})".format(MAX_COMBINED_ATTEMPTS, MAX_COMBINED_ATTEMPTS),
+    )
+    refresh_parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=None,
+        help="combined wall-clock deadline in seconds across sources and waits, 0.1-{:.0f} "
+        "(default {:.0f})".format(MAX_COMBINED_SECONDS, MAX_COMBINED_SECONDS),
+    )
+    refresh_parser.add_argument(
+        "--delay",
+        type=float,
+        default=BUDGET_MIN_DELAY,
+        help="polite delay in seconds between requests, {:.1f}-{:.0f} (default {:.1f})".format(
+            BUDGET_MIN_DELAY, MAX_DELAY, BUDGET_MIN_DELAY
+        ),
+    )
+    refresh_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help="per-request timeout in seconds, {:.1f}-{:.0f} (default {:.0f})".format(
+            MIN_TIMEOUT, MAX_TIMEOUT, DEFAULT_TIMEOUT
+        ),
+    )
+    refresh_parser.set_defaults(func=cmd_refresh)
+
+    compare_parser = sub.add_parser(
+        "compare",
+        help="economical read-only comparison of local database against original sources",
+        description="Compares a guarded read-only local database snapshot against original "
+        "sources using at most 8 logical requests (16 HTTP attempts within 360 seconds): "
+        "crime column metadata, yearly/recent-month crime aggregates, up to three stratified "
+        "batches of 20 crime IDs queried without category filtering to detect reclassifications, "
+        "and two Find My Car first pages (TOW, PVTTOW). Outputs aggregate outcomes only.",
+    )
+    _add_common(compare_parser)
+    compare_parser.add_argument(
+        "--since",
+        default=source_compare.DEFAULT_SINCE,
+        help="inclusive start date YYYY-MM-DD, {}-{} (default {})".format(
+            MIN_YEAR, MAX_YEAR, source_compare.DEFAULT_SINCE
+        ),
+    )
+    compare_parser.add_argument(
+        "--until",
+        default=None,
+        help="inclusive end date YYYY-MM-DD (default: today's Chicago date)",
+    )
+    compare_parser.add_argument(
+        "--sample-size",
+        type=int,
+        default=source_compare.DEFAULT_SAMPLE_SIZE,
+        help="stratified crime ID sample size, 1-{} (default {})".format(
+            source_compare.MAX_SAMPLE_SIZE, source_compare.DEFAULT_SAMPLE_SIZE
+        ),
+    )
+    compare_parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=source_compare.DEFAULT_MAX_ATTEMPTS,
+        help="maximum HTTP attempts, 1-{} (default {})".format(
+            source_compare.MAX_ALLOWED_ATTEMPTS, source_compare.DEFAULT_MAX_ATTEMPTS
+        ),
+    )
+    compare_parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=source_compare.DEFAULT_MAX_SECONDS,
+        help="maximum wall-clock seconds, 0.1-{:.0f} (default {:.0f})".format(
+            source_compare.MAX_ALLOWED_SECONDS, source_compare.DEFAULT_MAX_SECONDS
+        ),
+    )
+    compare_parser.add_argument(
+        "--delay",
+        type=float,
+        default=BUDGET_MIN_DELAY,
+        help="polite delay in seconds between requests, {:.1f}-{:.0f} (default {:.1f})".format(
+            BUDGET_MIN_DELAY, MAX_DELAY, BUDGET_MIN_DELAY
+        ),
+    )
+    compare_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help="per-request timeout in seconds, {:.1f}-{:.0f} (default {:.0f})".format(
+            MIN_TIMEOUT, MAX_TIMEOUT, DEFAULT_TIMEOUT
+        ),
+    )
+    compare_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="inspect local snapshot and plan comparison batches without network requests",
+    )
+    compare_parser.set_defaults(func=cmd_compare, stop_message=AUDIT_STOP_MESSAGE)
+
     return parser
 
 
@@ -936,6 +1198,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # was asked for, and both need an operator decision rather than another attempt.
         print("[recheck] no coverage run to work from: {}".format(error), file=sys.stderr)
         return 2
+    except (data_refresh.RefreshError, source_compare.CompareError) as error:
+        print("[ingest] {}".format(error), file=sys.stderr)
+        return int(getattr(error, "exit_code", 2))
     except SchemaMismatch as error:
         print("[ingest] schema problem: {}".format(error), file=sys.stderr)
         return 2

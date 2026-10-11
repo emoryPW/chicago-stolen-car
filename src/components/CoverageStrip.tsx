@@ -47,36 +47,60 @@ export default function CoverageStrip({
 
   return (
     <section className="coverage-strip" aria-label="Whole-database source coverage">
-      <div className="coverage-strip__main">
-        <Database size={13} aria-hidden="true" className="coverage-strip__icon" />
-        <p className="coverage-strip__text">
-          <strong className="coverage-strip__label">Whole-database coverage:</strong> {summaryText}{' '}
-          This database does not contain a complete historical tow archive.{' '}
-          <a href="#methodology-title" onClick={handleLinkClick}>
-            Coverage details
-          </a>
-        </p>
-      </div>
-
       {sourceItems.length > 0 ? (
-        <details className="coverage-strip__details">
-          <summary className="coverage-strip__summary">
-            <ChevronRight size={12} aria-hidden="true" className="coverage-strip__chevron" />
-            <span>Per-source coverage, unmapped &amp; expiry ({sourceItems.length})</span>
-          </summary>
-          <div className="coverage-strip__body">
-            {detailText ? <p className="coverage-strip__narrative">{detailText}</p> : null}
-            <ul className="coverage-strip__list">
-              {sourceItems.map((item) => (
-                <li key={item.id} className="coverage-strip__item">
-                  <strong>{item.name}</strong> — {item.loadedThrough} · {item.completion} ·{' '}
-                  {item.unmapped} · {item.observationExpiry}.
-                </li>
-              ))}
-            </ul>
+        <>
+          <div className="coverage-strip__brief" aria-label="Loaded through dates by source">
+            <Database size={13} aria-hidden="true" className="coverage-strip__icon" />
+            {sourceItems.map((item) => (
+              <span key={item.id} className="coverage-strip__brief-item">
+                <strong className="coverage-strip__brief-name">{item.shortName}</strong>:{' '}
+                <span className="coverage-strip__brief-date">{item.shortDate}</span>
+              </span>
+            ))}
+            <span className="coverage-strip__badge">Tow history incomplete</span>
           </div>
-        </details>
-      ) : null}
+
+          <details className="coverage-strip__details">
+            <summary className="coverage-strip__summary">
+              <ChevronRight size={13} aria-hidden="true" className="coverage-strip__chevron" />
+              <span>Source coverage details ({sourceItems.length})</span>
+            </summary>
+            <div className="coverage-strip__body">
+              <p className="coverage-strip__text">
+                <strong className="coverage-strip__label">Whole-database coverage:</strong>{' '}
+                {summaryText} This database does not contain a complete historical tow archive.{' '}
+                <a
+                  href="#methodology-title"
+                  className="coverage-strip__link"
+                  onClick={handleLinkClick}
+                >
+                  Coverage details
+                </a>
+              </p>
+              {detailText ? <p className="coverage-strip__narrative">{detailText}</p> : null}
+              <ul className="coverage-strip__list">
+                {sourceItems.map((item) => (
+                  <li key={item.id} className="coverage-strip__item">
+                    <strong>{item.name}</strong> — {item.loadedThrough} · {item.completion} ·{' '}
+                    {item.unmapped} · {item.observationExpiry}.
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </details>
+        </>
+      ) : (
+        <div className="coverage-strip__main">
+          <Database size={13} aria-hidden="true" className="coverage-strip__icon" />
+          <p className="coverage-strip__text">
+            <strong className="coverage-strip__label">Whole-database coverage:</strong>{' '}
+            {summaryText} This database does not contain a complete historical tow archive.{' '}
+            <a href="#methodology-title" onClick={handleLinkClick}>
+              Coverage details
+            </a>
+          </p>
+        </div>
+      )}
     </section>
   );
 }

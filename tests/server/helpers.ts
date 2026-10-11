@@ -42,6 +42,7 @@ export function testConfig(databasePath: string, overrides: Partial<Config> = {}
     cpdFreshnessTtlSeconds: 3600,
     runStaleSeconds: 900,
     busyTimeoutMs: 2000,
+    rateLimitMax: 0,
     ...overrides,
   };
 }
@@ -182,8 +183,9 @@ export async function startServer(
 export async function getJson(
   server: RunningServer,
   pathAndQuery: string,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; body: any; text: string }> {
-  const response = await fetch(`${server.url}${pathAndQuery}`);
+  const response = await fetch(`${server.url}${pathAndQuery}`, { headers });
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null, text };
 }

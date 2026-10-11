@@ -88,14 +88,19 @@ const ENDPOINTS = [
   '/api/meta',
   '/api/summary',
   '/api/summary?view=records',
+  '/api/summary?bbox=-87.9,41.8,-87.5,42.0&weekdays=1,6',
   '/api/analysis',
   '/api/analysis?view=records',
+  '/api/analysis?bbox=-87.9,41.8,-87.5,42.0&weekdays=1,6',
   '/api/events?view=records&limit=100',
+  '/api/events?view=records&bbox=-87.9,41.8,-87.5,42.0&weekdays=1,6',
   '/api/map',
   '/api/map?mode=heatmap',
   '/api/map?mode=clusters',
   '/api/map?mode=clusters&view=records',
+  '/api/map?mode=clusters&bbox=-87.9,41.8,-87.5,42.0&weekdays=1,6',
   '/api/health',
+  '/api/ready',
 ];
 
 const PUBLIC_CLUSTER_KEYS = [

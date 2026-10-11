@@ -5,6 +5,10 @@
  */
 
 import {
+  BBOX_EAST_MAX,
+  BBOX_NORTH_MAX,
+  BBOX_SOUTH_MIN,
+  BBOX_WEST_MIN,
   DATED_FILTERS,
   LOCATION_METHODS,
   MAP_CELL_MAX,
@@ -15,8 +19,12 @@ import {
   MAP_ZOOM_MAX,
   MAP_ZOOM_MIN,
   MAX_SOURCES_FILTER,
+  WEEKDAY_MAX,
+  WEEKDAY_MIN,
+  type BoundingBox,
   type DatedFilter,
   type Filters,
+  type IsoWeekday,
   type KnownLocationMethod,
   type MapMode,
   type MapParams,
@@ -27,6 +35,10 @@ import {
 } from '../shared/api';
 
 export {
+  BBOX_EAST_MAX,
+  BBOX_NORTH_MAX,
+  BBOX_SOUTH_MIN,
+  BBOX_WEST_MIN,
   DATED_FILTERS,
   LOCATION_METHODS,
   MAP_CELL_MAX,
@@ -37,8 +49,12 @@ export {
   MAP_ZOOM_MAX,
   MAP_ZOOM_MIN,
   MAX_SOURCES_FILTER,
+  WEEKDAY_MAX,
+  WEEKDAY_MIN,
+  type BoundingBox,
   type DatedFilter,
   type Filters,
+  type IsoWeekday,
   type KnownLocationMethod,
   type MapMode,
   type MapParams,
@@ -57,10 +73,15 @@ export class HttpError extends Error {
   }
 }
 
-const MAX_Q_LENGTH = 120;
+export const MAX_Q_LENGTH = 120;
+export const MAX_TYPES_FILTER = 32;
+export const MAX_LOCATIONS_FILTER = 16;
+export const MAX_WEEKDAYS_FILTER = 7;
+const MAX_PARAM_LENGTH = 1024;
 const TYPE_PATTERN = /^[A-Z0-9_-]{1,16}$/;
 const SOURCE_PATTERN = /^[a-z0-9-]{1,40}$/;
 const Q_PATTERN = /^[A-Za-z0-9 .,'/#&-]*$/;
+const DECIMAL_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 
 export type QueryValue = undefined | string | string[] | Record<string, unknown>;
 export type QueryLike = Record<string, QueryValue>;
@@ -74,7 +95,12 @@ export function asQuery(query: unknown): QueryLike {
 function single(query: Record<string, QueryValue>, name: string): string | undefined {
   const value = query[name];
   if (value === undefined) return undefined;
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') {
+    if (value.length > MAX_PARAM_LENGTH) {
+      throw new HttpError(400, `Invalid ${name}: parameter value exceeds maximum length`);
+    }
+    return value;
+  }
   throw new HttpError(400, `Invalid ${name}: provide the parameter at most once`);
 }
 
@@ -112,6 +138,9 @@ export function parseFilters(
       types = [];
     } else {
       const codes = trimmed.split(',').map((part) => part.trim().toUpperCase());
+      if (codes.length > MAX_TYPES_FILTER) {
+        throw new HttpError(400, `Invalid types: maximum ${MAX_TYPES_FILTER} record types`);
+      }
       for (const code of codes) {
         if (!TYPE_PATTERN.test(code)) {
           throw new HttpError(400, 'Invalid types: use comma-separated short record type codes');
@@ -208,6 +237,9 @@ export function parseFilters(
       locations = [];
     } else {
       const parts = trimmed.split(',').map((part) => part.trim());
+      if (parts.length > MAX_LOCATIONS_FILTER) {
+        throw new HttpError(400, `Invalid locations: maximum ${MAX_LOCATIONS_FILTER} location methods`);
+      }
       for (const part of parts) {
         if (!(LOCATION_METHODS as readonly string[]).includes(part)) {
           throw new HttpError(
@@ -221,6 +253,77 @@ export function parseFilters(
     }
   }
 
+  const rawBbox = single(query, 'bbox');
+  let bbox: BoundingBox | null = null;
+  if (rawBbox !== undefined) {
+    const trimmed = rawBbox.trim();
+    if (trimmed === '') {
+      throw new HttpError(
+        400,
+        'Invalid bbox: expected west,south,east,north with -180 <= west < east <= 180 and -90 <= south < north <= 90',
+      );
+    }
+    const parts = trimmed.split(',').map((part) => part.trim());
+    if (parts.length !== 4 || parts.some((part) => part === '' || !DECIMAL_NUMBER_PATTERN.test(part))) {
+      throw new HttpError(
+        400,
+        'Invalid bbox: expected west,south,east,north with -180 <= west < east <= 180 and -90 <= south < north <= 90',
+      );
+    }
+    const [west, south, east, north] = parts.map(Number);
+    if (
+      !Number.isFinite(west) ||
+      !Number.isFinite(south) ||
+      !Number.isFinite(east) ||
+      !Number.isFinite(north) ||
+      west < BBOX_WEST_MIN ||
+      east > BBOX_EAST_MAX ||
+      south < BBOX_SOUTH_MIN ||
+      north > BBOX_NORTH_MAX ||
+      west >= east ||
+      south >= north
+    ) {
+      throw new HttpError(
+        400,
+        'Invalid bbox: expected west,south,east,north with -180 <= west < east <= 180 and -90 <= south < north <= 90',
+      );
+    }
+    bbox = [west, south, east, north];
+  }
+
+  const rawWeekdays = single(query, 'weekdays');
+  let weekdays: IsoWeekday[] | null = null;
+  if (rawWeekdays !== undefined) {
+    const trimmed = rawWeekdays.trim();
+    if (trimmed === '') {
+      // Explicit "no weekdays selected": a valid, empty selection.
+      weekdays = [];
+    } else {
+      const parts = trimmed.split(',').map((part) => part.trim());
+      if (parts.length > MAX_WEEKDAYS_FILTER) {
+        throw new HttpError(400, `Invalid weekdays: maximum ${MAX_WEEKDAYS_FILTER} weekdays`);
+      }
+      for (const part of parts) {
+        if (!/^[1-7]$/.test(part)) {
+          throw new HttpError(
+            400,
+            'Invalid weekdays: expected comma-separated integers from 1 (Monday) to 7 (Sunday)',
+          );
+        }
+      }
+      const unique = Array.from(new Set(parts.map((part) => Number(part) as IsoWeekday))).sort(
+        (a, b) => a - b,
+      );
+      weekdays = unique;
+    }
+  }
+  if (weekdays !== null && weekdays.length > 0 && dated === 'unknown') {
+    throw new HttpError(
+      400,
+      'Invalid weekdays: nonempty weekdays cannot be combined with dated=unknown',
+    );
+  }
+
   const rawView = single(query, 'view');
   let view: View = 'analytics';
   if (rawView !== undefined && rawView.trim() !== '') {
@@ -231,7 +334,7 @@ export function parseFilters(
     view = value;
   }
 
-  return { types, from, to, q, source, sources, locations, dated, view };
+  return { types, from, to, q, source, sources, locations, dated, view, bbox, weekdays };
 }
 
 /** Resolves the effective list of selected source IDs in registered-source order. */
@@ -263,6 +366,9 @@ function parseNonNegativeInt(
     throw new HttpError(400, `Invalid ${name}: expected a nonnegative integer`);
   }
   const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new HttpError(400, `Invalid ${name}: expected a safe integer`);
+  }
   if (max !== null && parsed > max) {
     throw new HttpError(400, `Invalid ${name}: maximum ${max}`);
   }

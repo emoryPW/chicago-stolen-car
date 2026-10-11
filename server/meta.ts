@@ -770,6 +770,8 @@ export function buildMeta(db: DatabaseSync, config: Config, now: Date = new Date
     locations: null,
     dated: 'all',
     view: 'analytics',
+    bbox: null,
+    weekdays: null,
   };
   const where = buildWhere(unfiltered, 'analytics');
   const overall = totals(db, where);

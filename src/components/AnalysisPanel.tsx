@@ -1,10 +1,12 @@
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import { BarChart3, Table2 } from 'lucide-react';
+import { BarChart3, Grid3X3, Table2 } from 'lucide-react';
 import type { AnalysisResponse, AnalysisTab, MetaSource } from '../types/api';
+import type { ResolvedTheme } from '../hooks/useTheme';
 import { useElementWidth } from '../hooks/useElementWidth';
 import {
   ANALYSIS_TABS,
+  CALENDAR_MONTH_SHORTS,
   analysisSourceIds,
   buildCompositionView,
   buildMappingView,
@@ -24,9 +26,10 @@ import {
 import type { Filters } from '../lib/filters';
 import { describeEmptySelection } from '../lib/filters';
 import { formatCompact, formatCount, formatMonthLabel } from '../lib/format';
-import { typeStyle } from '../lib/palette';
+import { heatBucketIndex, heatBuckets, heatRamp, typeStyle } from '../lib/palette';
 import type { TypeCatalogEntry } from '../lib/typeCatalog';
 import { UNDATED_TAIL_MARKER } from '../lib/undated';
+import CountLegend from './CountLegend';
 import { UncollectedNote, describeMonthBucket, pendingCount } from './MonthlyTrend';
 import StateBlock from './StateBlock';
 
@@ -41,6 +44,7 @@ interface AnalysisPanelProps {
   sourceNames: Record<string, string>;
   catalog: TypeCatalogEntry[];
   filters: Filters;
+  theme?: ResolvedTheme;
 }
 
 const FACET_HEADER_HEIGHT = 28;
@@ -62,9 +66,13 @@ export default function AnalysisPanel({
   sourceNames,
   catalog,
   filters,
+  theme = 'light',
 }: AnalysisPanelProps) {
   const [tab, setTab] = useState<AnalysisTab>('monthly');
   const [asTable, setAsTable] = useState(false);
+  const [monthlyPresentationChoice, setMonthlyPresentationChoice] = useState<
+    'columns' | 'matrix' | null
+  >(null);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [inputMode, setInputMode] = useState<'keyboard' | 'pointer' | null>(null);
   const [plotFocused, setPlotFocused] = useState(false);
@@ -81,6 +89,9 @@ export default function AnalysisPanel({
     () => (data ? buildMonthlyView(data, sourceIds, sourceNames, sources, filters) : null),
     [data, sourceIds, sourceNames, sources, filters],
   );
+
+  const monthlyPresentation: 'columns' | 'matrix' =
+    monthlyPresentationChoice ?? ((monthlyView?.months.length ?? 0) > 24 ? 'matrix' : 'columns');
 
   const compositionView = useMemo(
     () =>
@@ -145,6 +156,22 @@ export default function AnalysisPanel({
 
   const handlePlotKeyDown = (event: ReactKeyboardEvent<HTMLElement | SVGSVGElement>) => {
     if (stale || itemCount <= 0) return;
+    if (tab === 'monthly' && !asTable && monthlyPresentation === 'matrix') {
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setInputMode('keyboard');
+        const base = clampedIndex ?? Math.max(0, itemCount - 1);
+        setActiveIndex(Math.min(itemCount - 1, base + 12));
+        return;
+      }
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setInputMode('keyboard');
+        const base = clampedIndex ?? Math.max(0, itemCount - 1);
+        setActiveIndex(Math.max(0, base - 12));
+        return;
+      }
+    }
     const normalizedKey =
       event.key === 'ArrowUp'
         ? 'ArrowLeft'
@@ -211,6 +238,33 @@ export default function AnalysisPanel({
               </button>
             ))}
           </div>
+
+          {tab === 'monthly' && !asTable ? (
+            <div className="segmented" role="group" aria-label="Monthly presentation">
+              <button
+                type="button"
+                className="segmented__option"
+                aria-pressed={monthlyPresentation === 'columns'}
+                onClick={() => {
+                  setMonthlyPresentationChoice('columns');
+                  setInputMode(null);
+                }}
+              >
+                <BarChart3 size={14} aria-hidden="true" /> Columns
+              </button>
+              <button
+                type="button"
+                className="segmented__option"
+                aria-pressed={monthlyPresentation === 'matrix'}
+                onClick={() => {
+                  setMonthlyPresentationChoice('matrix');
+                  setInputMode(null);
+                }}
+              >
+                <Grid3X3 size={14} aria-hidden="true" /> Calendar matrix
+              </button>
+            </div>
+          ) : null}
 
           <div className="segmented" role="group" aria-label="Trend display">
             <button
@@ -288,6 +342,51 @@ export default function AnalysisPanel({
           />
         ) : asTable ? (
           <MonthlyTable view={monthlyView} />
+        ) : monthlyPresentation === 'matrix' ? (
+          <div className={`chart-wrap${stale ? ' is-stale' : ''}`} ref={wrapRef}>
+            <MonthlyMatrixView
+              view={monthlyView}
+              clampedIndex={clampedIndex}
+              stale={stale}
+              theme={theme}
+              onHoverIndex={(idx) => {
+                if (stale) return;
+                setInputMode('pointer');
+                setActiveIndex(idx);
+              }}
+              onFocusIndex={(idx) => {
+                if (stale) return;
+                setPlotFocused(true);
+                setInputMode('keyboard');
+                setActiveIndex(idx);
+              }}
+              onKeyStep={(idx) => {
+                if (stale) return;
+                setInputMode('keyboard');
+                setActiveIndex(idx);
+              }}
+              onBlur={() => {
+                setPlotFocused(false);
+                if (inputMode === 'keyboard') {
+                  setActiveIndex(null);
+                  setInputMode(null);
+                }
+              }}
+            />
+
+            <MonthlyReadout
+              view={monthlyView}
+              clampedIndex={clampedIndex}
+              inputMode={inputMode}
+              stale={stale}
+            />
+
+            {monthlyView.facets.map((facet) =>
+              facet.uncollected ? (
+                <UncollectedNote key={facet.sourceId} uncollected={facet.uncollected} />
+              ) : null,
+            )}
+          </div>
         ) : (
           <div className={`chart-wrap${stale ? ' is-stale' : ''}`} ref={wrapRef}>
             {!measured ? (
@@ -649,7 +748,7 @@ function MonthlyFacetedSvg({
                 const layout = columnLayout(index, view.months.length, innerWidth);
                 const rawHeight =
                   scaleMax === 0 ? 0 : (point.count / scaleMax) * FACET_PLOT_HEIGHT;
-                const height = point.count > 0 ? Math.max(2, rawHeight) : 0;
+                const height = point.count > 0 ? rawHeight : 0;
                 const y = FACET_PLOT_HEIGHT - height;
                 const isActive = clampedIndex === index;
                 return (
@@ -709,6 +808,189 @@ function MonthlyFacetedSvg({
         );
       })}
     </svg>
+  );
+}
+
+function MonthlyMatrixView({
+  view,
+  clampedIndex,
+  stale,
+  theme,
+  onHoverIndex,
+  onFocusIndex,
+  onKeyStep,
+  onBlur,
+}: {
+  view: NonNullable<ReturnType<typeof buildMonthlyView>>;
+  clampedIndex: number | null;
+  stale: boolean;
+  theme: ResolvedTheme;
+  onHoverIndex: (index: number) => void;
+  onFocusIndex: (index: number) => void;
+  onKeyStep: (index: number) => void;
+  onBlur: () => void;
+}) {
+  const buckets = heatBuckets(view.maxCount, 6);
+  const colors = heatRamp(buckets.length, theme);
+  const rovingIndex = clampedIndex ?? Math.max(0, view.months.length - 1);
+
+  const handleCellKeyDown = (
+    event: ReactKeyboardEvent<HTMLTableCellElement>,
+    currentMonthIndex: number,
+  ) => {
+    if (stale || view.months.length === 0) return;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowLeft') {
+      nextIndex = Math.max(0, currentMonthIndex - 1);
+    } else if (event.key === 'ArrowRight') {
+      nextIndex = Math.min(view.months.length - 1, currentMonthIndex + 1);
+    } else if (event.key === 'ArrowUp') {
+      // Rendered rows are newest-year first, so visual Up moves to a newer year (+12 months)
+      nextIndex = Math.min(view.months.length - 1, currentMonthIndex + 12);
+    } else if (event.key === 'ArrowDown') {
+      // Visual Down moves to an older year (-12 months)
+      nextIndex = Math.max(0, currentMonthIndex - 12);
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = view.months.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    onKeyStep(nextIndex);
+    const table = event.currentTarget.closest('table');
+    const targetCell = table?.querySelector<HTMLElement>(
+      `[data-month-index="${nextIndex}"]`,
+    );
+    targetCell?.focus();
+  };
+
+  return (
+    <div className="matrix-workspace">
+      <CountLegend
+        maxCount={view.maxCount}
+        theme={theme}
+        steps={6}
+        caption="Records per month"
+        ariaLabel="Monthly matrix magnitude scale"
+        showZero
+        showUncollected
+        className="legend--matrix"
+      />
+
+      <div className="matrix-facets-list">
+        {view.facets.map((facet) => (
+          <div key={facet.sourceId} className="matrix-facet-card" data-source={facet.sourceId}>
+            <div className="facet-card__head">
+              <h3 className="facet-card__title">{facet.sourceName}</h3>
+              <span className="facet-card__meta">
+                {formatCount(facet.sourceTotal)} dated in range
+              </span>
+            </div>
+
+            <div
+              className="table-scroll matrix-scroll"
+              role="region"
+              aria-label={`${facet.sourceName} calendar matrix, years by month`}
+            >
+              <table className="matrix-grid-table">
+                <caption className="visually-hidden">
+                  {facet.sourceName} monthly records calendar matrix, {facet.matrixRows.length} years by 12 months.
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col" className="matrix-th-year">
+                      Year
+                    </th>
+                    {CALENDAR_MONTH_SHORTS.map((short) => (
+                      <th scope="col" key={short} className="matrix-th-month">
+                        {short}
+                      </th>
+                    ))}
+                    <th scope="col" className="matrix-th-total">
+                      Total
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {facet.matrixRows.map((row) => (
+                    <tr key={row.year}>
+                      <th scope="row" className="matrix-td-year">
+                        {row.year}
+                      </th>
+                      {row.cells.map((cell) => {
+                        const isInteractive = cell.monthIndex !== null && !stale;
+                        const isActive = cell.monthIndex !== null && clampedIndex === cell.monthIndex;
+                        const isRoving = isInteractive && cell.monthIndex === rovingIndex;
+                        let cellStyle: Record<string, string> = {};
+                        const mShort = CALENDAR_MONTH_SHORTS[cell.monthNumber - 1];
+                        let cellTitle = `${mShort} ${cell.year}: outside range`;
+
+                        if (cell.count !== null && cell.count > 0) {
+                          const bucketIdx = heatBucketIndex(cell.count, buckets);
+                          const bg = colors[bucketIdx] ?? colors[colors.length - 1];
+                          cellStyle = { backgroundColor: bg };
+                        } else if (cell.status === 'partial' && cell.count === 0) {
+                          cellStyle = { backgroundColor: 'var(--surface-sunken)' };
+                        }
+
+                        if (cell.status === 'collected' && cell.count !== null) {
+                          cellTitle = `${mShort} ${cell.year}: ${formatCount(cell.count)} records`;
+                        } else if (cell.status === 'zero') {
+                          cellTitle = `${mShort} ${cell.year}: 0 records`;
+                        } else if (cell.status === 'uncollected') {
+                          cellTitle = `${mShort} ${cell.year}: Not collected by backfill`;
+                        } else if (cell.status === 'pending') {
+                          cellTitle = `${mShort} ${cell.year}: ${formatCount(cell.count ?? 0)} records (not yet fully collected)`;
+                        } else if (cell.status === 'partial') {
+                          cellTitle = `${mShort} ${cell.year}: ${formatCount(cell.count ?? 0)} records (frontier month, partly collected)`;
+                        }
+
+                        return (
+                          <td
+                            key={cell.month}
+                            data-month={cell.month}
+                            data-month-index={cell.monthIndex !== null ? cell.monthIndex : undefined}
+                            className={`matrix-cell matrix-cell--${cell.status}${isActive ? ' is-active' : ''}`}
+                            style={cellStyle}
+                            title={cellTitle}
+                            tabIndex={isRoving ? 0 : -1}
+                            role="gridcell"
+                            aria-label={cellTitle}
+                            onMouseEnter={() => {
+                              if (cell.monthIndex !== null) onHoverIndex(cell.monthIndex);
+                            }}
+                            onFocus={() => {
+                              if (cell.monthIndex !== null) onFocusIndex(cell.monthIndex);
+                            }}
+                            onBlur={(event) => {
+                              const nextTarget = event.relatedTarget as Node | null;
+                              if (!event.currentTarget.closest('table')?.contains(nextTarget)) {
+                                onBlur();
+                              }
+                            }}
+                            onKeyDown={(event) => {
+                              if (cell.monthIndex !== null) handleCellKeyDown(event, cell.monthIndex);
+                            }}
+                          >
+                            {cell.status === 'partial' ? (
+                              <span className="matrix-cell__partial-dot" aria-hidden="true" />
+                            ) : null}
+                          </td>
+                        );
+                      })}
+                      <td className="matrix-td-total">
+                        {formatCount(row.yearTotal)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -925,7 +1207,7 @@ function CompositionChart({
                 const isActive = clampedIndex === idx;
                 const style = typeStyle(row.code);
                 const pctWidth =
-                  row.count === 0 ? 0 : Math.max(1.5, (row.count / scaleMax) * 100);
+                  row.count === 0 ? 0 : (row.count / scaleMax) * 100;
                 return (
                   <li
                     key={`${facet.sourceId}-${row.code}`}
@@ -1157,7 +1439,7 @@ function WeekdayFacetedSvg({
                 const layout = columnLayout(index, 7, innerWidth, 36, 6);
                 const rawHeight =
                   scaleMax === 0 ? 0 : (point.count / scaleMax) * FACET_PLOT_HEIGHT;
-                const height = point.count > 0 ? Math.max(2, rawHeight) : 0;
+                const height = point.count > 0 ? rawHeight : 0;
                 const y = FACET_PLOT_HEIGHT - height;
                 const isActive = clampedIndex === index;
                 return (
@@ -1373,7 +1655,7 @@ function MappingChart({
                 runningIndex += 1;
                 const isActive = clampedIndex === idx;
                 const pctWidth =
-                  row.count === 0 ? 0 : Math.max(1.5, (row.count / scaleMax) * 100);
+                  row.count === 0 ? 0 : (row.count / scaleMax) * 100;
                 return (
                   <li
                     key={`${facet.sourceId}-${row.method}`}

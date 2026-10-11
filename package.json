@@ -10,10 +10,11 @@
   "scripts": {
     "dev": "concurrently -n api,web -c blue,magenta \"tsx watch server/index.ts\" \"vite\"",
     "build": "tsc --noEmit && vite build",
-    "start": "tsx server/index.ts",
+    "start": "node --import tsx server/index.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "smoke:release": "node scripts/smoke-release.mjs"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
@@ -21,7 +22,8 @@
     "leaflet": "^1.9.4",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "tsx": "^4.19.2"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.1",
@@ -32,7 +34,6 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.0",
-    "tsx": "^4.19.2",
     "typescript": "^5.6.3",
     "vite": "^6.0.7",
     "vitest": "^4.1.11"

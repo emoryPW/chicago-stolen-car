@@ -98,5 +98,13 @@ class SourceLock:
         return False
 
 
+WORKFLOW_LOCK_NAME = "workflow"
+
+
 def source_lock(db_path: str, name: str) -> SourceLock:
     return SourceLock(db_path, name)
+
+
+def workflow_lock(db_path: str) -> SourceLock:
+    """Global workflow gate lock beside the database."""
+    return SourceLock(db_path, WORKFLOW_LOCK_NAME)

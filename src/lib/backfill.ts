@@ -192,6 +192,40 @@ export function uncollectedMonths(
 }
 
 /**
+ * Partly-collected frontier month (`YYYY-MM`) for the given source/type selection,
+ * derived from source backfill metadata independently of whether the rendered month
+ * range extends past the frontier. Honors `stage`, `coveredTypes`, and selected scope.
+ */
+export function backfillFrontierMonth(
+  sources: readonly MetaSource[],
+  filters: TypeSelection,
+): string | null {
+  if (filters.types !== null && filters.types.length === 0) return null;
+
+  for (const front of activeBackfills(sources)) {
+    if (!isSourceSelected(filters, front.source.id)) continue;
+
+    if (front.pastDated) {
+      if (front.collectedThrough === null) continue;
+      const selectedTypes = filters.types;
+      const types = DATED_TOW_TYPES.filter(
+        (code) => selectedTypes === null || selectedTypes.includes(code),
+      );
+      if (types.length === 0) continue;
+      return front.collectedThrough.slice(0, 7);
+    }
+
+    if (front.frontierMonth === null || front.frontierDate === null) continue;
+    const selected = filters.types;
+    const types = front.pendingTypes.filter((code) => selected === null || selected.includes(code));
+    if (types.length === 0) continue;
+    return front.frontierMonth;
+  }
+
+  return null;
+}
+
+/**
  * The coverage-strip clause, emitted whenever a backfill is in flight — including
  * when its latest chunk ended failed or its heartbeat went stale.
  */

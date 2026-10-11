@@ -33,7 +33,6 @@ export default function WarningList({
         <ChevronRight size={14} aria-hidden="true" className="warnings__chevron" />
         <AlertTriangle size={14} aria-hidden="true" className="warnings__icon" />
         <span className="warnings__count">{heading}</span>
-        <span className="warnings__hint">about how these records were counted and collected</span>
       </summary>
       <ul className="warnings__list">
         {warnings.map((warning) => (

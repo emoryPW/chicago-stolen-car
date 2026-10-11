@@ -39,7 +39,7 @@ python3 -m ingestion geocode
 python3 -m ingestion status
 
 # Read-only local database quality check (never modifies data or creates missing files).
-python3 -B -s -m ingestion quality --db data/vehicles.sqlite --as-of 2026-10-08T18:08:47Z
+python3 -B -s -m ingestion quality --db data/vehicles.sqlite
 ```
 
 Change the date bounds for a newer snapshot. Resume is by source and record-type scope: repeating a command **without `--refresh`** continues the latest unfinished run of that scope, replaying its last committed page idempotently, so use a budget of at least two pages to make progress after the replay. `--refresh` starts a new run of that scope at page 1, and the old run of that scope is no longer resumed; it upserts and retains prior rows rather than deleting them. `--reset` is destructive and is **not** needed for ordinary refreshes. Rows the source stops serving are kept, never expired by a partial or complete run.
@@ -72,6 +72,62 @@ Always do the dry run first (it opens the database read-only and writes nothing;
 
 The Node server reads `.env`; Python collectors use exported environment variables or `--db`. If you change `DATABASE_PATH`, pass/export the same path to both runtimes. Optional `SOCRATA_APP_TOKEN` is read only from the collector's environment and never sent to the browser. See `.env.example` and [backend operations](docs/BACKEND-STEPS.md).
 
+### Bounded recurring refresh and source comparison
+
+```sh
+# Bounded recurring refresh (daily or true 72-hour cadence).
+# Checks durable private state before making network requests; resumes unfinished crime scopes
+# before newer overlap windows. Defaults: max 252 requests, max 3780 seconds wall ceiling.
+python3 -B -s -m ingestion refresh --db data/vehicles.sqlite --interval-days 1 --sources both
+
+# True 72-hour cadence check (successful or partial attempts respect a per-source cooldown):
+python3 -B -s -m ingestion refresh --db data/vehicles.sqlite --interval-days 3 --sources both
+
+# Economical original-source comparison (read-only guarded local snapshot vs upstream aggregates
+# and bounded stratified sample of up to 60 crime IDs; max 16 HTTP attempts, max 360 seconds):
+python3 -B -s -m ingestion compare --db data/vehicles.sqlite --since 2001-01-01 --sample-size 60 --max-requests 16 --max-seconds 360
+```
+
+The refresh command makes a verified online backup before due writes, uses whole-job/source locks and private durable state, and runs geocode plus complete local quality checks before advancing success. Exit `1` means partial (for example an unreadable date or exhausted budget), not a complete archive; access/schema faults require explicit operator review. Run a `--dry-run` first and use mains power/open lid for long laptop runs. The network budget does not waive mandatory post-write maintenance; the latest tighter 1,800-second network run took 1,810.5 seconds including cleanup/quality. No scheduler is installed here.
+
+```sh
+python3 -B -s -m ingestion refresh --db data/vehicles.sqlite --interval-days 1 --sources both --dry-run
+```
+
+### Online backup and safe restoration
+
+```sh
+# Bounded online backup of the active database (WAL safe while API and collectors are running).
+# Enforces 0700 directory permissions and 0600 file permissions; fails closed if destination exists.
+# Converts backup into standalone offline rollback journal mode (01 01) with no sidecars,
+# verifies quick_check, foreign keys, schema, and verifies public_id_salt and import_runs preservation.
+python3 -B -s scripts/backup.py --db data/vehicles.sqlite --output data/backups/cva-backup-20261011T120000Z.sqlite
+
+# Auto-generate a timestamped unique backup path and retain only the newest 5 verified CVA backups:
+python3 -B -s scripts/backup.py --db data/vehicles.sqlite --output-dir data/backups --keep 5
+
+# Standalone verification of an existing backup file:
+python3 -B -s scripts/backup.py --verify data/backups/cva-backup-20261011T120000Z.sqlite
+```
+
+**Restoration policy:** Restoring a database involves copying the verified offline backup file to your target `DATABASE_PATH` (with `0600` permissions inside a `0700` directory). Because `scripts/backup.py` verifies and preserves `public_id_salt` in `schema_meta` and the full `import_runs` ledger, public event IDs (`public_id`) remain stable across restore. Note that operational refresh state (such as the private `.refresh-state.json` file beside the database) lives outside SQLite and is not bundled into the database file; when restoring an older database snapshot, review or reset the companion refresh state so scheduling checks reflect the restored snapshot's coverage rather than a newer superseded state. Never perform automatic live restoration while services are writing.
+
+### Deployment (Docker, Compose, Systemd, Nginx)
+
+Templates and container configurations are provided under `deploy/`, `Dockerfile`, and `compose.yaml`. Production requires an existing verified database and built client; `REQUIRE_DATA=true` fails closed on missing/empty data, while ordinary development can remain honestly empty. `/api/ready` tests database/schema/client/data, not external source freshness or completeness. An explicit local strict launch (only after checking no existing listener) is:
+
+```sh
+HOST=127.0.0.1 PORT=3001 DATABASE_PATH="$PWD/data/vehicles.sqlite" DIST_PATH="$PWD/dist" REQUIRE_DATA=true API_RATE_LIMIT_MAX=0 node --import tsx server/index.ts
+```
+
+The local release has been tested with a Node24 production image and disposable Nginx1.28 TLS fixtures. Native systemd service execution was not available on the macOS host; its deadline/cadence checks are static/synthetic, not an installed service. Host/domain/certificates, license and public repository visibility remain owner decisions.
+
+- **Container runtime (`Dockerfile`):** Multi-stage non-root build (`node:24-bookworm-slim` + Python 3 + `tzdata`). Uses `node --import tsx server/index.ts` as `CMD` for direct signal delivery (`SIGTERM` / `SIGINT`). Runtime context excludes `.env`, databases, backups, raw files, and devDependencies.
+- **Docker Compose (`compose.yaml`):** Runs a single API replica (`replicas: 1`) binding to loopback port `127.0.0.1:3001` with strict startup data validation (`REQUIRE_DATA=true`). Includes a `maintenance` profile service for one-shot bounded refresh jobs. Mounts persistent local directory `./data` to container `/data` (ensuring SQLite WAL, SHM, locks, and refresh state remain together).
+  * **Host directory ownership recipe:** When root provisions `ATLAS_DATA_DIR` (or `./data`) on a server host, explicitly align directory and file UID/GID with the container user (`chown -R 1000:1000 ./data` or `${ATLAS_UID}:${ATLAS_GID}`) with private permissions (`chmod 0700 ./data`) so the non-root container process can initialize SQLite files without `EACCES`. Default local developer files (such as `501:staff` owned 0700 on macOS) are preserved and must not be chmod/chown'd.
+- **Scheduled service (`deploy/systemd/`):** 15-minute eligibility timer (`chicago-vehicle-atlas-refresh.timer`, `OnCalendar=*:0/15:00`, `Persistent=true`, bounded 2m jitter) paired with `chicago-vehicle-atlas-refresh.service` (oneshot, `TimeoutStartSec=4080`, `TimeoutStopSec=120`, `Restart=no`). The 15-minute timer checks durable state and skips network requests and backups when not due, ensuring actual source refresh jobs run at daily (24h) or 72h cadences rather than slipping to 2-day or 4-day intervals. For systemd deployments, the dedicated service user (`cva`) and host directory `ATLAS_DATA_DIR` (`/var/lib/chicago-vehicle-atlas`) must share identical ownership (`chown -R cva:cva /var/lib/chicago-vehicle-atlas` and `chmod 0700`). **No timer or daemon is silently installed on the local developer machine.**
+- **Nginx reverse proxy (`deploy/nginx/chicago-vehicle-atlas.conf`):** Terminates TLS, proxies to backend loopback `127.0.0.1:3001`, enforces private access logging (`$uri` only, omitting query strings to keep search filters private), applies API request/connection/query caps, sets `Referrer-Policy: strict-origin-when-cross-origin` for OSM tiles, and prohibits permissive cross-origin access. Configure the backend with `API_RATE_LIMIT_MAX=0` when deployed behind Nginx so genuine Nginx per-client limits (`$binary_remote_addr`) govern requests rather than turning the backend's in-memory limiter into a site-wide loopback socket quota.
+
 ### Check the sources without importing
 
 ```sh
@@ -88,10 +144,15 @@ Compare the report with **stored** coverage at `/api/meta`. Upstream counts, ret
 
 ## Features
 
-- OpenStreetMap occurrence map with point and **all-matching-record density-grid** modes.
+- OpenStreetMap occurrence map with point sampling, full-population **area clusters** with responsive proportional marks, selected-area inspection, and **all-matching-record density-grid** modes.
 - Arbitrary record-type combinations; tow-only, all-tows, and tow-plus-stolen presets.
-- Custom dates, three-/five-year presets, source filter, and normalized block search.
-- Analytics versus all-source-record views, paginated table, monthly chart/table, and map focus.
+- Additive combinable filters: recorded calendar **weekdays**, explicit geographic **bounding box (bbox)**, source subsets, location provenance, datedness, custom dates, three-/five-year presets, and normalized block search.
+- Dedicated **analysis workspace** with four source-faceted views:
+  * **Year-by-Month calendar matrix** with complete monthly denominators, table alternatives, and coverage hatching.
+  * **Record Type Composition** comparing theft and tow distribution across sources.
+  * **Day of Week** distribution by recorded calendar dates (Monday=1 through Sunday=7).
+  * **Mapping Breakdown** by public coordinate provenance (`source`, `block-centroid`, `unmapped`).
+- Analytics versus all-source-record views, paginated table, and map focus.
 - Light/dark themes, responsive mobile filters, keyboard paths, and explicit coverage notes.
 - Resumable ingestion, idempotent upserts, source overlap handling, and privacy-safe API projections.
 
@@ -99,7 +160,7 @@ Compare the report with **stored** coverage at `/api/meta`. Upstream counts, ret
 
 | Source | What it provides | Important limitation |
 | --- | --- | --- |
-| [Chicago crime reports](https://data.cityofchicago.org/Public-Safety/Crimes-2001-to-Present/ijzp-q8t2) | Dated motor vehicle theft reports since 2001, including block-level coordinates where available | Preliminary reports; includes attempts; the publisher says it withholds the latest seven days, and this copy's loaded dates ended at 2026-09-21 when measured on 2026-10-01 (see the snapshot below); not a current vehicle-status feed |
+| [Chicago crime reports](https://data.cityofchicago.org/Public-Safety/Crimes-2001-to-Present/ijzp-q8t2) | Dated motor vehicle theft reports since 2001, including block-level coordinates where available | Preliminary reports; includes attempts; the publisher says it withholds the latest seven days. This copy reaches 2026-10-03 as measured on 2026-10-11 (see the snapshot below); not a current vehicle-status feed |
 | [CPD Find My Car](https://publicsearch2.chicagopolice.org/FindMyCar/Vehicle/Search) | Tows, private tows, stolen vehicles, plate reports, repossessions, other codes; occurrence location where present | Operational search with unknown retention; tows carry event dates (measured 2026-10-01, one row of any other type did). Measured the same day, this copy is continuous by day only from 2022-11-12 (private tows) and 2024-07-19 (municipal tows), its traversal read dated rows through 2026-09-27 (later dates arrive only by whole-date refresh reads, and the newest day is always partial), and it has not collected the undated types |
 | [Municipal Towed Vehicles feed](https://data.cityofchicago.org/Transportation/Towed-Vehicles/ygr5-vcbg) | City impound records within its documented 90-day window | Destination/pound addresses are not tow origins; deliberately not substituted onto the occurrence map |
 
@@ -133,15 +194,18 @@ All unknown codes are preserved rather than silently relabeled or discarded. Sto
 - Default analytics suppresses CPD `STLVEH` rows with an exact normalized case match in the official theft data. An explicit records view retains all source rows. Multiple vehicles may share a case, and unmatched overlap may remain: **neither view guarantees unique incidents or vehicles**.
 - Observation freshness is distinct from event date. A recent or stale CPD observation does not establish that a vehicle is still missing/held.
 
-## Privacy and repository contents
+## Privacy, governance, and publication decisions
 
-Application code and documentation belong in Git. The database, raw responses, cookies, secrets, local logs and generated screenshots stay under ignored `data/` or other ignored paths. `.env.example` contains placeholders only. The public API uses explicit safe-field projections and opaque IDs, not VINs, license plates, case numbers or precise occurrence addresses.
+Application code, configuration templates, and documentation belong in Git. The database, raw responses, cookies, secrets, local logs and generated screenshots stay under ignored `data/` or other ignored paths. `.env.example` contains placeholders only. The public API uses explicit safe-field projections and opaque IDs, not VINs, license plates, case numbers or precise occurrence addresses.
 
 Git ignore rules are not encryption, database backups or production access control. Protect the machine/database and review deployment configuration before exposing the server publicly. The default host is loopback. No paid hosting or public deployment has been provisioned.
+
+**Publication governance:** Public GitHub visibility, open-source project code license, domain provisioning, and production hosting are deliberate choices reserved for the project owner. Setting `"private": true` in `package.json` prevents accidental npm package publication; it is not public repository or website publication. Static hosting like GitHub Pages alone cannot host this Express/Node, SQLite, and Python application. All deployment templates (`Dockerfile`, `compose.yaml`, `deploy/`) prepare the application for production without provisioning paid infrastructure or exposing private data.
 
 ## Project continuity
 
 - [Implementation plan](docs/PLAN.md)
+- [Publication readiness gate](docs/RELEASE.md)
 - [GPT-6 planning review and acceptance gates](docs/PLANNING-REVIEW.md)
 - [Progress and exact next steps](docs/PROGRESS.md)
 - [Verified source investigation](docs/SOURCES.md)
@@ -151,15 +215,15 @@ The initial release is assembled on `build/initial-platform`. Completed mileston
 
 ## Local snapshot and tests
 
-**Measured 2026-10-01** with read-only aggregate queries on an immutable copy of the database taken after that day's crimes re-import and geocode pass. This is a dated snapshot, not updated automatically, and every figure below is a measurement from that date. The app derives its counts from the database at request time, so `/api/meta` gives the current figure.
+**Measured 2026-10-11 at 19:30Z**, after a backed-up bounded refresh. Every figure is a dated observation, not a hard-coded UI default; `/api/meta` reports the current database state. Earlier measurements and release evidence remain in [progress](docs/PROGRESS.md) and [source research](docs/SOURCES.md).
 
-- **690,212** source records: **448,174** official theft reports and **242,038** Find My Car records. The default analytics view counts **690,151**, after suppressing **61** Find My Car stolen-vehicle rows with an exact case-number match to an official report.
-- Official theft reports are dated **2001-01-01 to 2026-09-21**. They were re-imported in full on 2026-10-01 (90 pages, 448,171 rows seen); 3 previously held rows were not served that time and are kept, because a run never expires rows. **444,523** use the publisher's coordinates, **3,391** a derived block centroid, and **260** are unmapped.
-- Find My Car holds **241,476** dated and **562** undated records, dated **1991-08-29 to 2026-09-27**. Daily coverage is continuous from **2022-11-12** for private tows (PVTTOW) and from **2024-07-19** for municipal tows (TOW) through 2026-09-27; earlier days are sparse (1,326 rows on 1,021 of 11,398 days before 2022-11-12). A day with rows is not a day with all of its rows: the 2026-10-01 dry run still offered 17 rebuild-affected dates for re-reading, and 47 pages the traversal skipped had not been re-read ([source investigation](docs/SOURCES.md)).
-- By type: PVTTOW **183,647**, TOW **57,833**, REPOSS 325, STLPLT 101, STLVEH 76, SIRVEH 20, LSTPLT 20, CTYTAG 16, and no FLNYVEH or FRGNREC. The last six types sit in the source's undated tail, which has not been collected: 558 rows, all undated but one CTYTAG row, against about 313,688 advertised for the eight undated types on 2026-09-21.
-- Measured on that date, nothing dated after 2026-09-27 had been collected. The traversal stopped at its dated boundary on 2026-09-27; rows dated later are read by `recheck --recent`, which this snapshot predates.
-- **237,758** Find My Car records are mapped to a block centroid and **4,280** are unmapped: 3,792 have a block with no centroid and 488 no usable block, and none was waiting only on a `geocode` pass. The pass of 2026-10-01 assigned 706 Find My Car rows whose block already had a centroid.
-- Five future-dated tow records (3 TOW, 2 PVTTOW) are retained with their reported date in a warning description, not used as invented historical dates.
+- **691,133 raw source records**: **448,690** official theft reports and **242,443** Find My Car rows. Analytics retains **691,072**, after suppressing **61** exact-case overlaps; **686,526 mapped + 4,546 unmapped**, with **501 undated** analytics rows.
+- Official crime dates: **2001-01-01 through 2026-10-03**. The latest bounded scope was September 6–October 11, not a full-history reconciliation: one page / 1,338 upserts / net 52 retained rows. **445,040** use publisher coordinates, **3,390** a derived block centroid and **260** are unmapped. Preliminary reports and older revisions remain limitations.
+- Find My Car: **241,881 dated + 562 undated**, loaded dates **1991-08-29 through 2026-09-30**. The historical traversal frontier is still **September 27**, and the undated tail is uncollected. A maximum date reflects retained observations, not verification of every intervening date.
+- The combined refresh intentionally ended **partial / budget_reached** after 52 HTTP attempts and 1,810.5 seconds including mandatory maintenance (upstream ceiling 1,800 seconds). Of five requested CPD dates, September 27 verified, May 10, 2025 was unreadable, and the remaining three have no completed verdict. CPD processed 44 pages / 880 upserts, net 405 rows; no overall/CPD success timestamp advanced. The newest October 11 was not verified or collected in full.
+- **238,157** CPD rows map to supported block centroids; **4,286** remain unmapped (3,798 without supported centroids, 488 without usable blocks). Across both sources there are **zero** records merely awaiting geocode. Five repaired future-date notes remain descriptions, not invented event dates.
+- **241,826 CPD observations are stale** under the 48-hour TTL; 617 were recently observed. Neither category establishes current vehicle status. Current warnings disclose **63 unreadable pages** and **17 unverified re-read dates**, plus incomplete undated coverage. Earlier measured day-by-day tow continuity starts in November 2022/July 2024, not at the single 1991 row; see source research.
+- Post-write quality passes **all nine local invariants** with honest unsupported-location, incomplete-coverage and staleness warnings. Read-only source comparison matched **60/60 stratified crimes and 5/5 shared CPD samples**; 35/40 newest CPD sampled rows were not held. Source/local crimes counts differ by 12 and 24/26 yearly counts match. Samples/counts do not certify completeness or authorize deletion.
 
 `python3 -B -s -m ingestion quality --db <path> [--as-of <UTC Z instant>] [--max-seconds <bounded value>]` runs a bounded read-only local database quality check (default 30-second budget) in one SQLite read snapshot (`mode=ro`, `PRAGMA query_only = ON`) without creating missing files, taking locks, using `immutable=1`, recovering runs, rebuilding centroids, or making network requests. Before calling `sqlite3.connect`, it validates the 100-byte SQLite header and journal-version bytes, accepting only standalone rollback-journal files (`01 01` with no `-wal`/`-shm`/`-journal` companions) or WAL-format files (`02 02`) that have both regular, readable `-wal` and `-shm` companions on disk; missing databases (`database_missing`), WAL files missing either regular readable companion (`wal_sidecar_missing`), and unreadable, truncated, or inconsistent header/companion layouts (`open_failed`) are refused with an `incomplete` JSON report (exit `2`) before opening SQLite. It emits a versioned aggregate-only JSON report covering raw/analytics/suppressed totals, per-source date/mapping/freshness counts, exclusive unmapped reasons (`unusable_block`, `no_supported_centroid`, `awaiting_centroid_assignment`), and invariant checks (paired in-bounds coordinates, coordinate/method consistency, official-crime-only `source` coordinates, derived centroid support, event date/timestamp validity, Chicago future-date policy, referential/case-key integrity, and `import_runs` validity). `import_runs` counters (`pages_committed`, `rows_seen`, `rows_written`) must be nonnegative SQLite `INTEGER` values or `import_runs_valid` fails (exit `1`); `sources.freshness_ttl_seconds` must be `NULL` or a nonnegative SQLite `INTEGER` with a representable four-digit-year UTC cutoff, otherwise the audit aborts as `incomplete` / `invalid_stored_value` (exit `2`) rather than fabricating freshness counts. Header and file-identity checks run before opening and around read-snapshot establishment—supporting ordinary concurrent WAL commits and `-shm` reader coordination—but user-space preflight cannot atomically prevent mid-audit file replacement, companion removal, or journal-mode switches with standard-library SQLite. Exit codes: `0` when all invariant checks pass (coverage or mapping warnings allowed), `1` on invariant failure, `2` when checks cannot complete (`database_missing`, `wal_sidecar_missing`, `open_failed`, `schema_mismatch`, `invalid_stored_value`, or `budget_exceeded`), and `130` when interrupted.
 
@@ -167,9 +231,11 @@ The initial release is assembled on `build/initial-platform`. Completed mileston
 npm test
 npm run build
 python3 -m unittest discover -s tests -p 'test_*.py' -q
+python3 -B -s -m unittest discover -s tests/ops -p 'test_*.py' -v
+node scripts/smoke-release.mjs
 npm audit
 ```
 
 Each milestone's suite results are recorded in [docs/PROGRESS.md](docs/PROGRESS.md) with the commit they ran on. Real-browser checks at the first release covered desktop/mobile layouts, map/heatmap switching, empty/type/date filters, chart/table remount, mobile filter controls, and dark theme; those results and the first-release source limitations are in [docs/VALIDATION.md](docs/VALIDATION.md).
 
-Planning review ran on the exact `gpt-6-astra` model; application generation and repairs ran on exact `claude-opus-5` with high effort. The generic Opus alias was abandoned after a routing mismatch, not silently accepted. No public hosting has been provisioned.
+Initial-release routing and its abandoned Opus alias mismatch are recorded in the milestone ledger. For the October 11 milestone, requested planning/checking used the GPT-labelled gateway entry at xhigh and coding used the Gemini-labelled entry at xhigh; assistant metadata reports `gpt-6.1-sol` and `gemini-3.8-flash-exp-a`/`gemini-3.8-flash-n`. Gateway labels do not independently verify native providers. The coordinator identifies as Fable 5; no global model setting or public hosting was changed.

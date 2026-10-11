@@ -47,6 +47,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import CPD_SOURCE_ID, cpd, crimes
+from .budget import BudgetExceeded
 from .crimes import chicago_today
 from .db import (
     RECHECK_MODE,
@@ -150,6 +151,21 @@ NON_VERIFIED_STATUSES = (
 )
 # The statuses that are a verdict on the date itself; a failed run is not one.
 DATE_VERDICT_STATUSES = (STATUS_UNVERIFIED, STATUS_UNLOCATED, STATUS_TOO_LARGE, STATUS_UNREADABLE)
+
+
+def _is_completed_verdict(date_str: Any, record: Any) -> bool:
+    """Whether a stored date record is a non-interrupted completed verdict for a valid calendar date."""
+    if not isinstance(date_str, str) or not isinstance(record, dict):
+        return False
+    if record.get("interrupted"):
+        return False
+    try:
+        day_number(date_str)
+    except ValueError:
+        return False
+    status = record.get("status")
+    return status == STATUS_VERIFIED or status in DATE_VERDICT_STATUSES
+
 
 # Run reasons. The first three are the shared vocabulary the API publishes; the last is
 # private to this tool and, like any unlisted code, would publish as null - and a recheck run
@@ -519,7 +535,7 @@ def verified_dates(conn) -> Set[str]:
             continue
         cursor = _json_object(row["cursor"]) or {}
         for date, record in parse_date_results(cursor.get("dates")).items():
-            if record.get("status") == STATUS_VERIFIED:
+            if _is_completed_verdict(date, record) and record.get("status") == STATUS_VERIFIED:
                 done.add(date)
     return done
 
@@ -577,7 +593,7 @@ def settled_dates(conn, lookback: int) -> Set[str]:
         if read_on is None:
             continue
         for date, record in records.items():
-            if record.get("status") != STATUS_VERIFIED:
+            if not _is_completed_verdict(date, record) or record.get("status") != STATUS_VERIFIED:
                 continue
             try:
                 if read_on - day_number(date) >= lookback:
@@ -602,6 +618,8 @@ def unverified_attempts(conn) -> Dict[str, int]:
     counts: Dict[str, int] = {}
     for _, records in _recheck_records(conn):
         for date, record in records.items():
+            if not _is_completed_verdict(date, record):
+                continue
             status = record.get("status")
             if status == STATUS_VERIFIED:
                 counts[date] = 0
@@ -701,7 +719,11 @@ def held_between(conn, low: str, high: str) -> int:
 
 
 def plan(
-    conn, dates: Sequence[str], floor: int = 0, retired: Optional[int] = None
+    conn,
+    dates: Sequence[str],
+    floor: int = 0,
+    retired: Optional[int] = None,
+    floor_dates: Optional[Sequence[str] | Set[str]] = None,
 ) -> Dict[str, Any]:
     """What reading these dates is expected to cost, from held counts alone.
 
@@ -709,13 +731,15 @@ def plan(
     against a read-only connection. ``floor`` sizes a date this database holds fewer rows of
     than that, as a refresh past the frontier sizes its reads; at 0 the plan is exactly what it
     was. ``retired`` is that refresh's count of dates it no longer offers, None for any other.
+    ``floor_dates`` restricts the floor sizing to only those dates when specified.
     """
     entries = []
     pages = 0
     requests = 0
+    floor_set = set(floor_dates) if floor_dates is not None else None
     for date in dates:
         held = held_on(conn, date)
-        sized = max(held, floor)
+        sized = max(held, floor) if (floor > 0 and (floor_set is None or date in floor_set)) else held
         date_pages = sized // cpd.PAGE_SIZE + 1
         date_requests = sized // cpd.PAGE_SIZE + READ_MARGIN_PAGES + VERIFY_REQUESTS
         entries.append({"date": date, "held": held, "pages": date_pages})
@@ -865,10 +889,17 @@ class _Reader:
         # other outcome; without this flag an invocation stopped on its last target would be
         # reported unverified rather than interrupted.
         self.stopped = False
+        self.budget_exceeded = False
         # A refresh past the frontier: its lookback, its last date and the row count its reads
         # are sized from at least. None for a recheck of torn dates, whose cursor keeps its shape.
         self.window = dict(window) if window else None
         self.floor_rows = int(self.window["floor_rows"]) if self.window else 0
+        if self.window and "dates" in self.window:
+            self.floor_dates: Optional[Set[str]] = set(self.window["dates"])
+        elif self.window and self.floor_rows > 0:
+            self.floor_dates = None
+        else:
+            self.floor_dates = set()
 
     # ----- bookkeeping -------------------------------------------------------------
 
@@ -1230,7 +1261,7 @@ class _Reader:
         probe - answers a stop this one way.
         """
         if attempts:
-            return self.record(date, attempts=attempts)
+            return self.record(date, attempts=attempts, interrupted=True)
         self.results.pop(date, None)
         return None
 
@@ -1315,11 +1346,20 @@ class _Reader:
         """
         try:
             return self._read_date(date)
+        except BudgetExceeded as budget_exc:
+            self.stopped = True
+            self.budget_exceeded = (getattr(budget_exc, "reason", "budget_reached") == "budget_reached")
+            existing_entry = self.results.get(date)
+            if isinstance(existing_entry, dict) and int(existing_entry.get("attempts") or 0) > 0:
+                return self.record(date, interrupted=True)
+            self.results.pop(date, None)
+            return None
         except UnreadablePage:
             self.log(
                 "[recheck] {} has a results page the source will not render; moving on "
                 "without it".format(date)
             )
+            self.results.get(date, {}).pop("interrupted", None)
             return self.record(date, status=STATUS_UNREADABLE)
         except RequestFailed as failure:
             # A fresh client tells a throttled stall from a broken page (see
@@ -1336,7 +1376,17 @@ class _Reader:
                 )
             )
             self.client = self.client_factory()
-            self.sleep(FAILED_DATE_BACKOFF_SECONDS)
+            try:
+                self.sleep(FAILED_DATE_BACKOFF_SECONDS)
+            except BudgetExceeded as budget_exc:
+                self.stopped = True
+                self.budget_exceeded = (getattr(budget_exc, "reason", "budget_reached") == "budget_reached")
+                existing_entry = self.results.get(date)
+                if isinstance(existing_entry, dict) and int(existing_entry.get("attempts") or 0) > 0:
+                    return self.record(date, interrupted=True)
+                self.results.pop(date, None)
+                return None
+            self.results.get(date, {}).pop("interrupted", None)
             return self.record(date, status=STATUS_FAILED)
 
     def _read_date(self, date: str) -> Optional[Dict[str, Any]]:
@@ -1363,7 +1413,9 @@ class _Reader:
         # Past the frontier a date is held thinly or not at all, so its read is sized from the
         # refresh's floor: built from a held count of nought, a fifteen-page read is estimated
         # as six requests and scheduled into a rebuild, whose error page ends the invocation.
-        estimate = self.read_budget(max(before, self.floor_rows), located)
+        should_floor = (self.floor_rows > 0) and (self.floor_dates is None or date in self.floor_dates)
+        sized_held = max(before, self.floor_rows) if should_floor else before
+        estimate = self.read_budget(sized_held, located)
         refused = self.refuse_too_wide(date, estimate, 0)
         if refused is not None:
             return refused
@@ -1407,7 +1459,9 @@ class _Reader:
                 # estimate of its own, refused exactly as the first one is: the clock and the
                 # client have both moved since, and ``wait_for_clear_window`` can only clamp a
                 # read too wide for any window, never find one it fits in.
-                estimate = self.read_budget(max(before, self.floor_rows), located)
+                should_floor = (self.floor_rows > 0) and (self.floor_dates is None or date in self.floor_dates)
+                sized_held = max(before, self.floor_rows) if should_floor else before
+                estimate = self.read_budget(sized_held, located)
                 refused = self.refuse_too_wide(date, estimate, attempts)
                 if refused is not None:
                     return refused
@@ -1433,6 +1487,7 @@ class _Reader:
         )
         # The last attempt's summary already says this; saying it again is what makes "every
         # exit sets a status" true of this one too, whatever a later edit does to the loop.
+        self.results.get(date, {}).pop("interrupted", None)
         return self.record(date, status=STATUS_UNVERIFIED, attempts=attempts)
 
     def _summarize(
@@ -1448,6 +1503,8 @@ class _Reader:
         ]
         distinct = len(set(served))
         after = held_on(self.conn, date)
+        if verified:
+            self.results.get(date, {}).pop("interrupted", None)
         entry = self.record(
             date,
             status=STATUS_VERIFIED if verified else STATUS_UNVERIFIED,
@@ -1493,6 +1550,8 @@ def recheck(
     sleep: Callable[[float], None] = time.sleep,
     recent: bool = False,
     lookback: int = DEFAULT_RECENT_LOOKBACK_DAYS,
+    on_run_start: Optional[Callable[[Run], None]] = None,
+    recent_window: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Re-reads the given (or derived) tow dates, one whole group at a time.
 
@@ -1516,7 +1575,9 @@ def recheck(
         targets, coverage = resolve_dates(conn, dates, run_id, limit)
     salt = ensure_salt(conn)
     window = None
-    if recent:
+    if recent_window is not None:
+        window = dict(recent_window)
+    elif recent:
         window = {
             "lookback": lookback,
             "through": today.isoformat(),
@@ -1524,6 +1585,8 @@ def recheck(
             "retired": len(retired),
         }
     run = start_run(conn, CPD_SOURCE_ID, recheck_signature(), page_budget=None)
+    if on_run_start is not None:
+        on_run_start(run)
     reader = _Reader(
         conn, run, salt, today, client_factory, max_attempts, log, stop, now, sleep,
         window=window,
@@ -1541,14 +1604,26 @@ def recheck(
             )
         )
 
+    def _mark_active_interrupted(active_date: Optional[str]) -> None:
+        if not active_date or active_date not in reader.results:
+            return
+        entry = reader.results[active_date]
+        if int(entry.get("attempts") or 0) > 0:
+            entry["interrupted"] = True
+        else:
+            reader.results.pop(active_date, None)
+
     stopped = False
     consecutive_failures = 0
+    active_date: Optional[str] = None
     try:
         for date in targets:
             if stop():
                 stopped = True
                 break
+            active_date = date
             outcome = reader.read_date(date)
+            active_date = None
             reader.save()
             # ``reader.stopped`` as well as the None: a date stopped in the wait before a
             # second attempt keeps the first attempt's record and so returns one, and this
@@ -1573,18 +1648,22 @@ def recheck(
     # later --auto reading them all over again. TransientSourceFault must precede ParseError,
     # of which it is a subclass.
     except cpd.TransientSourceFault:
+        _mark_active_interrupted(active_date)
         reader.save()
         finish_run(conn, run, "failed", "source_fault")
         raise
     except ParseError:
+        _mark_active_interrupted(active_date)
         reader.save()
         finish_run(conn, run, "failed", "schema_changed")
         raise
     except AccessDenied:
+        _mark_active_interrupted(active_date)
         reader.save()
         finish_run(conn, run, "unavailable", "access_denied")
         raise
     except KeyboardInterrupt:
+        _mark_active_interrupted(active_date)
         reader.save()
         finish_run(conn, run, "partial", "interrupted")
         raise
@@ -1593,7 +1672,8 @@ def recheck(
     results = reader.results
     verified = [date for date, record in results.items() if record.get("status") == STATUS_VERIFIED]
     if stopped:
-        status, reason = "partial", REASON_INTERRUPTED
+        status = "partial"
+        reason = "budget_reached" if getattr(reader, "budget_exceeded", False) else REASON_INTERRUPTED
     elif not targets:
         status, reason = "complete", REASON_NOTHING_TO_DO
     elif len(verified) == len(results) == len(targets):

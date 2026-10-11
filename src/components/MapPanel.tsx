@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as L from 'leaflet';
-import { ChevronLeft, ChevronRight, CircleDot, Crosshair, Layers, MapPin } from 'lucide-react';
-import type { MapCluster, MapMode, MapResponse } from '../types/api';
+import {
+  ChevronLeft,
+  ChevronRight,
+  CircleDot,
+  Crosshair,
+  Filter,
+  Layers,
+  MapPin,
+  X,
+} from 'lucide-react';
+import type { BoundingBox, MapCluster, MapMode, MapResponse } from '../types/api';
 import type { FocusRequest } from '../types/ui';
 import type { ResolvedTheme } from '../hooks/useTheme';
 import type { TypeCatalogEntry } from '../lib/typeCatalog';
@@ -14,6 +23,7 @@ import {
   typeColor,
   typeStyle,
 } from '../lib/palette';
+import type { ScreenPoint } from '../lib/geo';
 import {
   CHICAGO_CENTER,
   DEFAULT_ZOOM,
@@ -23,12 +33,13 @@ import {
   cellBounds,
   cellCenter,
   clusterBubbleRadius,
-  clusterHaloRadius,
   clusterHitRadius,
   clusterSizeLegend,
+  computeClusterMaxRadius,
   createZoomReporter,
   describeCellSize,
   groupByPosition,
+  hasScreenCollision,
   locationMethodLabel,
   markerRadius,
 } from '../lib/geo';
@@ -47,6 +58,7 @@ import {
 import { formatCount, formatEventDate } from '../lib/format';
 import { sourceName } from '../lib/sources';
 import { typeLabel } from '../lib/typeCatalog';
+import CountLegend from './CountLegend';
 import StateBlock from './StateBlock';
 
 interface MapPanelProps {
@@ -66,6 +78,9 @@ interface MapPanelProps {
   sourceNames: Record<string, string>;
   focus: FocusRequest | null;
   onFocusArea?: (cluster: MapCluster, cellSize: number) => void;
+  onClearFocus?: () => void;
+  bbox?: BoundingBox | null;
+  onApplyBbox?: (bbox: BoundingBox | null) => void;
   unmapped: number;
   emptySelection?: boolean;
   emptyReason?: string | null;
@@ -131,6 +146,9 @@ export default function MapPanel({
   sourceNames,
   focus,
   onFocusArea,
+  onClearFocus,
+  bbox = null,
+  onApplyBbox,
   unmapped,
   emptySelection = false,
   emptyReason = null,
@@ -161,12 +179,31 @@ export default function MapPanel({
   const isInteractive = Boolean(data && !loading && !stale && !error && data.mode === mode);
 
   const [areaOffset, setAreaOffset] = useState(0);
+  const [areasOpen, setAreasOpen] = useState(false);
+  const [areaColorMode, setAreaColorMode] = useState<'count' | 'types'>('count');
+  const [inspectedCluster, setInspectedCluster] = useState<MapCluster | null>(null);
+  const [mapWidth, setMapWidth] = useState(1024);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (el && el.clientWidth > 0) setMapWidth(el.clientWidth);
+  }, []);
 
   useEffect(() => {
     setAreaOffset(0);
   }, [data, stale, error, mode]);
 
   const activeCellSize = data?.cellSize ?? (mode === 'clusters' ? 0.01 : cellSize);
+  const maxBubbleRadius = useMemo(
+    () =>
+      computeClusterMaxRadius({
+        cellSize: activeCellSize,
+        zoom,
+        viewportWidth: mapWidth,
+      }),
+    [activeCellSize, zoom, mapWidth],
+  );
+
   const maxCellCount = useMemo(
     () => (data?.cells ?? []).reduce((max, cell) => Math.max(max, cell.count), 0),
     [data],
@@ -185,11 +222,40 @@ export default function MapPanel({
     () => clusters.reduce((max, cluster) => Math.max(max, cluster.count), 0),
     [clusters],
   );
-  const sizeLegend = useMemo(() => clusterSizeLegend(maxClusterCount), [maxClusterCount]);
+  const clusterBuckets = useMemo(() => heatBuckets(maxClusterCount, 6), [maxClusterCount]);
+  const clusterColors = useMemo(
+    () => heatRamp(clusterBuckets.length, theme),
+    [clusterBuckets, theme],
+  );
+  const sizeLegend = useMemo(
+    () => clusterSizeLegend(maxClusterCount, maxBubbleRadius),
+    [maxClusterCount, maxBubbleRadius],
+  );
   const hasMixedCluster = useMemo(
     () => clusters.some((cluster) => clusterPrimaryType(cluster) === null),
     [clusters],
   );
+
+  useEffect(() => {
+    if (error || !data || (data.mode === 'clusters' && orderedClusters.length === 0)) {
+      setAreasOpen(false);
+    }
+  }, [error, data, orderedClusters.length]);
+
+  const activeFocusCluster = useMemo(() => {
+    if (!focus || !data || error || mode !== 'clusters' || data.mode !== 'clusters') return null;
+    return orderedClusters.find((item) => item.key === focus.id) ?? null;
+  }, [focus, data, error, mode, orderedClusters]);
+
+  useEffect(() => {
+    if (activeFocusCluster) {
+      setInspectedCluster(activeFocusCluster);
+    } else if (!stale && !loading) {
+      setInspectedCluster(null);
+    }
+  }, [activeFocusCluster, stale, loading]);
+
+  const selectedCluster = activeFocusCluster ?? (stale ? inspectedCluster : null);
 
   // Records on one exact coordinate become one marker in Points mode.
   const groups = useMemo(
@@ -234,7 +300,10 @@ export default function MapPanel({
     const observer =
       typeof ResizeObserver === 'undefined'
         ? null
-        : new ResizeObserver(() => map.invalidateSize({ animate: false }));
+        : new ResizeObserver(() => {
+            map.invalidateSize({ animate: false });
+            if (element.clientWidth > 0) setMapWidth(element.clientWidth);
+          });
     observer?.observe(element);
 
     return () => {
@@ -267,46 +336,46 @@ export default function MapPanel({
     clusterHitMarkers.current.clear();
     if (!data || error || mode !== 'clusters' || data.mode !== 'clusters') return;
 
-    const labeledCoords: { lat: number; lng: number }[] = [];
-    const minLabelSeparation = Math.max(activeCellSize * 1.35, 0.012);
+    const placedScreenPoints: ScreenPoint[] = [];
 
     for (const cluster of orderedClusters) {
-      const visibleRadius = clusterBubbleRadius(cluster.count, maxClusterCount);
-      const haloRadius = clusterHaloRadius(visibleRadius);
+      const visibleRadius = clusterBubbleRadius(cluster.count, maxClusterCount, maxBubbleRadius);
       const hitRadius = clusterHitRadius(visibleRadius);
-      const primaryType = clusterPrimaryType(cluster);
-      const fillColor = primaryType ? typeColor(primaryType, theme) : MIXED_AREA_FILL[theme];
 
-      if (haloRadius > 0) {
-        const halo = L.circleMarker([cluster.latitude, cluster.longitude], {
-          radius: haloRadius,
-          stroke: false,
-          fillColor,
-          fillOpacity: 0.16,
-          interactive: false,
-        });
-        layer.addLayer(halo);
+      let fillColor: string;
+      if (areaColorMode === 'count') {
+        const bucketIdx = heatBucketIndex(cluster.count, clusterBuckets);
+        fillColor =
+          clusterColors[bucketIdx] ?? clusterColors[clusterColors.length - 1] ?? '#2a78d6';
+      } else {
+        const primaryType = clusterPrimaryType(cluster);
+        fillColor = primaryType ? typeColor(primaryType, theme) : MIXED_AREA_FILL[theme];
       }
 
       const bubble = L.circleMarker([cluster.latitude, cluster.longitude], {
         radius: visibleRadius,
-        weight: 1.5,
+        weight: 1,
         color: SURFACE[theme],
-        opacity: 0.96,
+        opacity: 0.9,
         fillColor,
-        fillOpacity: 0.86,
+        fillOpacity: 0.88,
         interactive: false,
       });
       layer.addLayer(bubble);
 
       const formattedCount = formatCount(cluster.count);
-      const tooCloseToExistingLabel = labeledCoords.some(
-        (coord) =>
-          Math.hypot(coord.lat - cluster.latitude, coord.lng - cluster.longitude) <
-          minLabelSeparation,
-      );
-      if (!tooCloseToExistingLabel && canFitClusterLabel(visibleRadius, formattedCount)) {
-        labeledCoords.push({ lat: cluster.latitude, lng: cluster.longitude });
+      const screenPt =
+        map && typeof map.latLngToContainerPoint === 'function'
+          ? map.latLngToContainerPoint([cluster.latitude, cluster.longitude])
+          : null;
+      const screenCollides = screenPt
+        ? hasScreenCollision({ x: screenPt.x, y: screenPt.y }, placedScreenPoints)
+        : false;
+
+      if (!screenCollides && canFitClusterLabel(visibleRadius, formattedCount)) {
+        if (screenPt) {
+          placedScreenPoints.push({ x: screenPt.x, y: screenPt.y });
+        }
         const labelMarker = L.marker([cluster.latitude, cluster.longitude], {
           icon: buildClusterLabelIcon(formattedCount),
           interactive: false,
@@ -337,6 +406,9 @@ export default function MapPanel({
           );
         hitTarget.bindPopup(buildClusterNode);
         hitTarget.bindTooltip(buildClusterNode, { direction: 'top', opacity: 1 });
+        hitTarget.on('click', () => {
+          handleShowArea(cluster);
+        });
         layer.addLayer(hitTarget);
         clusterHitMarkers.current.set(cluster.key, hitTarget);
       }
@@ -348,7 +420,11 @@ export default function MapPanel({
     mode,
     orderedClusters,
     maxClusterCount,
+    maxBubbleRadius,
     activeCellSize,
+    areaColorMode,
+    clusterBuckets,
+    clusterColors,
     theme,
     catalog,
     sourceNames,
@@ -513,8 +589,14 @@ export default function MapPanel({
     const layer = focusLayer.current;
     if (!layer) return;
     layer.clearLayers();
-    if (!focus || !isInteractive || nothingToDraw) return;
-    if (focus.cellSize && mode !== 'clusters') return;
+    if (!focus || !isInteractive || nothingToDraw) {
+      mapRef.current?.closePopup();
+      return;
+    }
+    if (focus.cellSize && mode !== 'clusters') {
+      mapRef.current?.closePopup();
+      return;
+    }
 
     const strokeColor = theme === 'dark' ? '#3987e5' : '#1c5cab';
 
@@ -562,7 +644,7 @@ export default function MapPanel({
 
   const fitToResults = () => {
     const map = mapRef.current;
-    if (!map || !isInteractive || !data) return;
+    if (!map || !isInteractive || loading || stale || !data) return;
     const bounds = boundsOf(currentItemsForBounds(data));
     if (!bounds) return;
     map.fitBounds(bounds, { padding: [24, 24], maxZoom: 15 });
@@ -570,7 +652,7 @@ export default function MapPanel({
   };
 
   const handleShowArea = (cluster: MapCluster) => {
-    if (!isInteractive) return;
+    if (!isInteractive || loading || stale) return;
     if (onFocusArea) {
       onFocusArea(cluster, activeCellSize);
       return;
@@ -584,6 +666,29 @@ export default function MapPanel({
     clusterHitMarkers.current.get(cluster.key)?.openPopup();
   };
 
+  const applyVisibleArea = () => {
+    const map = mapRef.current;
+    if (!map || !isInteractive || loading || stale || !onApplyBbox) return;
+    const b = map.getBounds();
+    const west = Math.max(-180, Math.min(180, Number(b.getWest().toFixed(5))));
+    const south = Math.max(-90, Math.min(90, Number(b.getSouth().toFixed(5))));
+    const east = Math.max(-180, Math.min(180, Number(b.getEast().toFixed(5))));
+    const north = Math.max(-90, Math.min(90, Number(b.getNorth().toFixed(5))));
+    if (west >= east || south >= north) return;
+    onApplyBbox([west, south, east, north]);
+  };
+
+  const handleFilterToArea = (cluster: MapCluster) => {
+    if (!isInteractive || loading || stale || !onApplyBbox) return;
+    const [[south, west], [north, east]] = cellBounds(cluster, activeCellSize);
+    onApplyBbox([
+      Number(west.toFixed(5)),
+      Number(south.toFixed(5)),
+      Number(east.toFixed(5)),
+      Number(north.toFixed(5)),
+    ]);
+  };
+
   const mappedTotal = data?.total ?? 0;
 
   const effectiveAreaOffset = isInteractive ? areaOffset : 0;
@@ -594,8 +699,20 @@ export default function MapPanel({
     effectiveAreaOffset,
     effectiveAreaOffset + AREA_PAGE_SIZE,
   );
-  const canAreaPrev = isInteractive && effectiveAreaOffset > 0;
-  const canAreaNext = isInteractive && effectiveAreaOffset + AREA_PAGE_SIZE < areaTotal;
+  const canAreaPrev = isInteractive && !loading && !stale && effectiveAreaOffset > 0;
+  const canAreaNext =
+    isInteractive && !loading && !stale && effectiveAreaOffset + AREA_PAGE_SIZE < areaTotal;
+
+  const shortMapState =
+    mode === 'clusters'
+      ? isInteractive && !nothingToDraw && data?.mode === 'clusters' && data.coarsened
+        ? `Coarser ${activeCellSize}° areas · all matching mapped records included.`
+        : `${activeCellSize}° areas · all matching mapped records included.`
+      : mode === 'points'
+        ? isInteractive && !nothingToDraw && data?.mode === 'points' && data.truncated
+          ? `Points · ${formatCount(data.points.length)} of ${formatCount(data.total)} mapped records (sample).`
+          : 'Points · all matching mapped records included.'
+        : `${activeCellSize}° count grid · all matching mapped records included.`;
 
   return (
     <section
@@ -615,13 +732,7 @@ export default function MapPanel({
               </span>
             ) : null}
           </div>
-          <p className="panel__sub">
-            {mode === 'clusters'
-              ? 'Full-population area aggregates over every matching mapped record; visible circle area encodes record count.'
-              : mode === 'points'
-                ? 'Mapped source records at block-level or block-centroid accuracy; records at the same position share one marker.'
-                : 'Aggregated counts per approximate degree cell, over every mapped record that matches the filters.'}
-          </p>
+          <p className="panel__sub map-panel__short-state">{shortMapState}</p>
         </div>
 
         <div className="map-panel__controls">
@@ -667,31 +778,8 @@ export default function MapPanel({
               </select>
             </label>
           ) : null}
-
-          <button
-            type="button"
-            className="button button--quiet"
-            disabled={!hasCurrentBounds}
-            onClick={fitToResults}
-          >
-            <Crosshair size={15} aria-hidden="true" /> Fit to results
-          </button>
         </div>
       </div>
-
-      {isInteractive &&
-      !nothingToDraw &&
-      mode === 'clusters' &&
-      data?.mode === 'clusters' &&
-      data.coarsened ? (
-        <p className="map-resolution-banner" role="status">
-          <strong>Coarsened area resolution:</strong> Requested{' '}
-          {data.requestedCellSize ?? activeCellSize}° at zoom {zoom}, rendered at{' '}
-          <strong>{activeCellSize}°</strong> so all {formatCount(data.total)} mapped records fit
-          within {formatCount(data.maxClusters ?? 1200)} areas without dropping records. Zooming in
-          alone will not produce finer areas while the selected population requires coarsening.
-        </p>
-      ) : null}
 
       <div className={`map-shell${stale ? ' is-stale' : ''}`}>
         <div
@@ -738,83 +826,233 @@ export default function MapPanel({
         ) : null}
       </div>
 
+      <div className="map-actions-row">
+        {onApplyBbox ? (
+          <button
+            type="button"
+            className="button button--quiet"
+            disabled={!isInteractive || loading || stale}
+            onClick={applyVisibleArea}
+          >
+            <Filter size={14} aria-hidden="true" /> Apply visible area
+          </button>
+        ) : null}
+
+        {bbox && onApplyBbox ? (
+          <button
+            type="button"
+            className="button button--quiet"
+            disabled={!isInteractive || loading || stale}
+            onClick={() => onApplyBbox(null)}
+          >
+            <X size={14} aria-hidden="true" /> Clear area bounds
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          className="button button--quiet"
+          disabled={!hasCurrentBounds || loading || stale}
+          onClick={fitToResults}
+        >
+          <Crosshair size={15} aria-hidden="true" /> Fit to results
+        </button>
+
+        {mode === 'clusters' ? (
+          <div className="segmented" role="group" aria-label="Area colour encoding">
+            <button
+              type="button"
+              className="segmented__option"
+              aria-pressed={areaColorMode === 'count'}
+              onClick={() => setAreaColorMode('count')}
+            >
+              Count
+            </button>
+            <button
+              type="button"
+              className="segmented__option"
+              aria-pressed={areaColorMode === 'types'}
+              onClick={() => setAreaColorMode('types')}
+            >
+              Types
+            </button>
+          </div>
+        ) : null}
+      </div>
+
       <div className="map-footnotes">
         {mode === 'clusters' ? (
           <>
             <div className="map-legends-row">
-              <div className="legend" aria-label="Area colours">
-                {[...PRIMARY_TYPE_CODES, 'OTHER'].map((code) => {
-                  const style = typeStyle(code === 'OTHER' ? '__other__' : code);
-                  return (
-                    <span className="legend__item" key={code}>
-                      <span
-                        className="swatch swatch--dot"
-                        style={{
-                          background: `var(--series-${style.primary ? code.toLowerCase() : 'other'})`,
-                        }}
-                        aria-hidden="true"
-                      />
-                      <span className="legend__label">
-                        {code === 'OTHER'
-                          ? 'Other / unrecognised codes (pure)'
-                          : `${typeLabel(code, catalog)} (${code} only)`}
-                      </span>
-                    </span>
-                  );
-                })}
-                {isInteractive && hasMixedCluster ? (
-                  <span className="legend__item">
-                    <span
-                      className="swatch swatch--dot swatch--mixed-area"
-                      style={{ background: MIXED_AREA_FILL[theme] }}
-                      aria-hidden="true"
-                    />
-                    <span className="legend__label">Mixed record types in area</span>
-                  </span>
-                ) : null}
-              </div>
-
-              {isInteractive && sizeLegend.length > 0 ? (
-                <div className="legend legend--sizes" aria-label="Area bubble size scale">
-                  <span className="legend__caption">Records per area (bubble area scale)</span>
-                  {sizeLegend.map((stop) => {
-                    const d = Math.max(4, Math.round(stop.radius * 2));
-                    return (
-                      <span className="legend__item legend__item--size" key={stop.count}>
-                        <svg
-                          width={d + 4}
-                          height={d + 4}
-                          viewBox={`0 0 ${d + 4} ${d + 4}`}
-                          aria-hidden="true"
-                          className="legend__bubble-svg"
-                        >
-                          <circle
-                            cx={(d + 4) / 2}
-                            cy={(d + 4) / 2}
-                            r={Math.max(1.5, stop.radius)}
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.5"
+              {areaColorMode === 'count' ? (
+                isInteractive && maxClusterCount > 0 ? (
+                  <CountLegend
+                    maxCount={maxClusterCount}
+                    theme={theme}
+                    caption="Records per area"
+                    ariaLabel="Area count colours"
+                    sizeStops={sizeLegend}
+                  />
+                ) : null
+              ) : (
+                <>
+                  <div className="legend" aria-label="Area colours">
+                    {[...PRIMARY_TYPE_CODES, 'OTHER'].map((code) => {
+                      const style = typeStyle(code === 'OTHER' ? '__other__' : code);
+                      return (
+                        <span className="legend__item" key={code}>
+                          <span
+                            className="swatch swatch--dot"
+                            style={{
+                              background: `var(--series-${style.primary ? code.toLowerCase() : 'other'})`,
+                            }}
+                            aria-hidden="true"
                           />
-                        </svg>
-                        <span className="legend__label">{stop.label}</span>
+                          <span className="legend__label">
+                            {code === 'OTHER'
+                              ? 'Other / unrecognised codes (pure)'
+                              : `${typeLabel(code, catalog)} (${code} only)`}
+                          </span>
+                        </span>
+                      );
+                    })}
+                    {isInteractive && hasMixedCluster ? (
+                      <span className="legend__item">
+                        <span
+                          className="swatch swatch--dot swatch--mixed-area"
+                          style={{ background: MIXED_AREA_FILL[theme] }}
+                          aria-hidden="true"
+                        />
+                        <span className="legend__label">Mixed record types in area</span>
                       </span>
-                    );
-                  })}
-                </div>
-              ) : null}
+                    ) : null}
+                  </div>
+
+                  {isInteractive && sizeLegend.length > 0 ? (
+                    <div className="legend legend--sizes" aria-label="Area bubble size scale">
+                      <span className="legend__caption">Records per area (bubble area scale)</span>
+                      {sizeLegend.map((stop) => {
+                        const d = Math.max(4, Math.round(stop.radius * 2));
+                        return (
+                          <span className="legend__item legend__item--size" key={stop.count}>
+                            <svg
+                              width={d + 4}
+                              height={d + 4}
+                              viewBox={`0 0 ${d + 4} ${d + 4}`}
+                              aria-hidden="true"
+                              className="legend__bubble-svg"
+                            >
+                              <circle
+                                cx={(d + 4) / 2}
+                                cy={(d + 4) / 2}
+                                r={stop.radius}
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.5"
+                              />
+                            </svg>
+                            <span className="legend__label">{stop.label}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </>
+              )}
             </div>
 
             {stale ? (
               <p className="footnote">
                 Updating map resolution and record counts for current filters…
               </p>
-            ) : isInteractive && !nothingToDraw ? (
-              <p className="footnote">{describeClusterMap(data)}</p>
+            ) : null}
+
+            {selectedCluster ? (
+              <div
+                className={`area-inspector${stale ? ' is-stale' : ''}`}
+                role="region"
+                aria-label="Selected area details"
+              >
+                <div className="area-inspector__head">
+                  <div>
+                    <h3 className="area-inspector__title">
+                      Selected area:{' '}
+                      <code>
+                        {selectedCluster.latitude.toFixed(4)}, {selectedCluster.longitude.toFixed(4)}
+                      </code>
+                    </h3>
+                    <p className="area-inspector__sub">
+                      <strong>{formatCount(selectedCluster.count)}</strong> mapped records (
+                      {formatAreaShare(selectedCluster.count, mappedTotal)}) · {activeCellSize}° grid
+                      area
+                    </p>
+                  </div>
+                  <div className="area-inspector__actions">
+                    {onApplyBbox ? (
+                      <button
+                        type="button"
+                        className="button button--quiet"
+                        disabled={!isInteractive || loading || stale}
+                        onClick={() => handleFilterToArea(selectedCluster)}
+                      >
+                        <Filter size={13} aria-hidden="true" /> Filter to area
+                      </button>
+                    ) : null}
+                    {onClearFocus ? (
+                      <button
+                        type="button"
+                        className="button button--quiet"
+                        disabled={!isInteractive || loading || stale}
+                        onClick={onClearFocus}
+                      >
+                        <X size={13} aria-hidden="true" /> Close inspector
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="area-inspector__body">
+                  <div className="area-inspector__col">
+                    <span className="area-inspector__label">Record types:</span>
+                    <span className="area-inspector__value">
+                      {[...selectedCluster.byType]
+                        .filter((item) => item.count > 0)
+                        .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
+                        .map(
+                          (item) =>
+                            `${typeLabel(item.code, catalog)} (${item.code}): ${formatCount(
+                              item.count,
+                            )}`,
+                        )
+                        .join(' · ') || '—'}
+                    </span>
+                  </div>
+                  <div className="area-inspector__col">
+                    <span className="area-inspector__label">Sources:</span>
+                    <span className="area-inspector__value">
+                      {[...selectedCluster.bySource]
+                        .filter((item) => item.count > 0)
+                        .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id))
+                        .map(
+                          (item) =>
+                            `${sourceName(item.id, sourceNames)}: ${formatCount(item.count)}`,
+                        )
+                        .join(' · ') || '—'}
+                    </span>
+                  </div>
+                </div>
+              </div>
             ) : null}
 
             {!error && data?.mode === 'clusters' && orderedClusters.length > 0 ? (
-              <div className={`area-table-block${stale ? ' is-stale' : ''}`}>
+              <details
+                className={`area-table-block areas-disclosure${stale ? ' is-stale' : ''}`}
+                open={areasOpen}
+                onToggle={(event) => setAreasOpen(event.currentTarget.open)}
+              >
+                <summary className="areas-disclosure__summary">
+                  <ChevronRight size={14} aria-hidden="true" className="areas-disclosure__chevron" />
+                  <span>Browse all {formatCount(areaTotal)} areas</span>
+                </summary>
                 <div
                   className="table-scroll table-scroll--areas"
                   role="region"
@@ -881,7 +1119,7 @@ export default function MapPanel({
                               <button
                                 type="button"
                                 className="button button--quiet"
-                                disabled={!isInteractive}
+                                disabled={!isInteractive || loading || stale}
                                 onClick={() => handleShowArea(cluster)}
                               >
                                 <Crosshair size={13} aria-hidden="true" /> Show area
@@ -910,7 +1148,7 @@ export default function MapPanel({
                         className="button button--quiet"
                         disabled={!canAreaPrev}
                         onClick={() => {
-                          if (!isInteractive) return;
+                          if (!isInteractive || loading || stale) return;
                           setAreaOffset((current) => Math.max(0, current - AREA_PAGE_SIZE));
                         }}
                       >
@@ -921,7 +1159,7 @@ export default function MapPanel({
                         className="button button--quiet"
                         disabled={!canAreaNext}
                         onClick={() => {
-                          if (!isInteractive) return;
+                          if (!isInteractive || loading || stale) return;
                           setAreaOffset((current) => current + AREA_PAGE_SIZE);
                         }}
                       >
@@ -930,7 +1168,7 @@ export default function MapPanel({
                     </div>
                   </div>
                 ) : null}
-              </div>
+              </details>
             ) : null}
           </>
         ) : mode === 'points' ? (
@@ -974,19 +1212,12 @@ export default function MapPanel({
         ) : (
           <>
             {isInteractive && legend.length > 0 ? (
-              <div className="legend legend--ramp" aria-label="Records per cell">
-                <span className="legend__caption">Records per cell</span>
-                {legend.map((stop) => (
-                  <span className="legend__item" key={stop.label}>
-                    <span
-                      className="swatch swatch--block"
-                      style={{ background: stop.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="legend__label">{stop.label}</span>
-                  </span>
-                ))}
-              </div>
+              <CountLegend
+                maxCount={maxCellCount}
+                theme={theme}
+                caption="Records per cell"
+                ariaLabel="Records per cell"
+              />
             ) : null}
             {stale ? (
               <p className="footnote">Updating map for current filters…</p>
@@ -1002,13 +1233,46 @@ export default function MapPanel({
             ) : null}
           </>
         )}
-        <p className="footnote">
-          Positions are approximate. Official crime rows sit at the publisher&apos;s block-level
-          coordinates or, where the publisher gives none, at a hundred-block centroid derived
-          locally from other official reports on the same block; Find My Car rows always sit at
-          such a centroid. Each popup and the table say which. The Atlas never maps pound or
-          storage addresses.
+
+        <p className="footnote map-panel__caveat">
+          Positions are approximate hundred-block occurrences (official block coordinates or local
+          block centroids), never pound or storage addresses. Counts are source records, not unique
+          incidents, rates, or current vehicle locations.
         </p>
+
+        <details className="map-method">
+          <summary className="map-method__summary">
+            <ChevronRight size={14} aria-hidden="true" className="map-method__chevron" />
+            <span>Map method</span>
+          </summary>
+          <div className="map-method__body">
+            {isInteractive &&
+            !nothingToDraw &&
+            mode === 'clusters' &&
+            data?.mode === 'clusters' &&
+            data.coarsened ? (
+              <p className="map-resolution-banner" role="status">
+                <strong>Coarsened area resolution:</strong> Requested{' '}
+                {data.requestedCellSize ?? activeCellSize}° at zoom {zoom}, rendered at{' '}
+                <strong>{activeCellSize}°</strong> so all {formatCount(data.total)} mapped records
+                fit within {formatCount(data.maxClusters ?? 1200)} areas without dropping records.
+                Zooming in alone will not produce finer areas while the selected population requires
+                coarsening.
+              </p>
+            ) : null}
+
+            {isInteractive && !nothingToDraw && mode === 'clusters' ? (
+              <p className="footnote">{describeClusterMap(data, maxBubbleRadius)}</p>
+            ) : null}
+
+            <p className="footnote">
+              Official crime rows sit at the publisher&apos;s block-level coordinates or, where the
+              publisher gives none, at a hundred-block centroid derived locally from other official
+              reports on the same block; Find My Car rows always sit at such a centroid. Each popup
+              and the table say which. The Atlas never maps pound or storage addresses.
+            </p>
+          </div>
+        </details>
       </div>
     </section>
   );

@@ -1,0 +1,22 @@
+# Chicago Vehicle Atlas — 15-minute persistent eligibility timer for bounded refresh.
+#
+# Fires every 15 minutes (`Persistent=true` catches up after host downtime).
+# Works for both 1-day (`--interval-days 1`) and true 72-hour (`--interval-days 3`) cadences:
+# `ingestion refresh` checks durable elapsed-time eligibility before making any upstream requests
+# or backup copies. When not due, it exits immediately (exit code 0).
+# A 15-minute eligibility check cadence ensures that when a 24-hour or 72-hour window elapses,
+# the refresh job runs within 15 minutes (+ bounded jitter) rather than skipping to the next 24-hour tick
+# (which would otherwise degrade cadences to 2 or 4 days).
+
+[Unit]
+Description=15-minute persistent eligibility timer for Chicago Vehicle Atlas bounded refresh
+
+[Timer]
+OnCalendar=*:0/15:00
+Persistent=true
+RandomizedDelaySec=2m
+AccuracySec=1m
+Unit=chicago-vehicle-atlas-refresh.service
+
+[Install]
+WantedBy=timers.target
