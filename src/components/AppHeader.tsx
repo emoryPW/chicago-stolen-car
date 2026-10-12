@@ -35,7 +35,7 @@ export default function AppHeader({
         <div className="wordmark">
           <h1 className="wordmark__name">Chicago Vehicle Atlas</h1>
           <p className="wordmark__tag">
-            Independent street-grid explorer of tow &amp; stolen-vehicle source records
+            Independent Chicago occurrence-map of tow &amp; stolen-vehicle source records
           </p>
         </div>
       </div>

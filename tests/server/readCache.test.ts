@@ -52,6 +52,19 @@ const URLS = [
   '/api/map?mode=clusters',
   '/api/map?mode=clusters&zoom=14',
   `/api/map?source=${CRIME_SOURCE}`,
+  '/api/geography',
+  '/api/geography?scheme=community',
+  '/api/summary?areas=1&areaScheme=police',
+  '/api/summary?areas=1,2,12&areaScheme=police',
+  '/api/summary?areas=31&areaScheme=police',
+  '/api/summary?areas=&areaScheme=police',
+  '/api/summary?areas=1&areaScheme=community',
+  '/api/analysis?areas=1&areaScheme=police',
+  '/api/events?areas=1&areaScheme=police',
+  '/api/map?mode=districts&scheme=police',
+  '/api/map?mode=districts&scheme=community',
+  '/api/map?mode=districts&scheme=police&areas=1&areaScheme=police',
+  '/api/map?mode=districts&scheme=community&areas=1&areaScheme=police',
 ];
 
 let handle: ReturnType<typeof createTestDb>;
@@ -190,6 +203,55 @@ describe('read cache invalidation', () => {
     other.close();
     expect(during).toBe(first);
     expect(next).toBe(first + 3);
+  });
+
+  it('invalidates area selections and district maps when coordinates cross an area boundary', async () => {
+    // Seed an event in Police District 1 / Community 32 (Loop: 41.88, -87.63)
+    insertEvent(handle.db, {
+      sourceId: CRIME_SOURCE,
+      rowKey: 'SYNTH-RC-BOUNDARY-CROSS',
+      recordType: 'STLVEH',
+      occurredAt: '2026-05-10T10:00:00',
+      block: '001XX S SYNTH LOOP AVE',
+      latitude: 41.88,
+      longitude: -87.63,
+      locationMethod: 'source',
+    });
+    await startBoth();
+
+    // Warm the read cache on area-filtered and district-map endpoints
+    const d1Before = (await getJson(cached!, '/api/summary?areas=1&areaScheme=police')).body;
+    const c1Before = (await getJson(cached!, '/api/summary?areas=1&areaScheme=community')).body;
+    expect(d1Before.total).toBe(1);
+    expect(c1Before.total).toBe(0);
+    await expectSameAsUncached();
+
+    // Own-connection update moves coordinate across boundary into Rogers Park (District 24 / Community 1: 42.01, -87.67)
+    handle.db.exec(
+      "UPDATE events SET latitude = 42.01, longitude = -87.67 WHERE source_row_key = 'SYNTH-RC-BOUNDARY-CROSS'",
+    );
+    const d1AfterOwn = (await getJson(cached!, '/api/summary?areas=1&areaScheme=police')).body;
+    const c1AfterOwn = (await getJson(cached!, '/api/summary?areas=1&areaScheme=community')).body;
+    expect(d1AfterOwn.total).toBe(0);
+    expect(c1AfterOwn.total).toBe(1);
+    await expectSameAsUncached();
+
+    // External connection moves coordinate outside Chicago (42.50, -87.60)
+    const other = new DatabaseSync(handle.file);
+    other.exec('PRAGMA busy_timeout = 2000');
+    other.exec(
+      "UPDATE events SET latitude = 42.50, longitude = -87.60 WHERE source_row_key = 'SYNTH-RC-BOUNDARY-CROSS'",
+    );
+    other.close();
+
+    const c1AfterExt = (await getJson(cached!, '/api/summary?areas=1&areaScheme=community')).body;
+    const districtsAfterExt = (
+      await getJson(cached!, '/api/map?mode=districts&scheme=police')
+    ).body;
+    expect(c1AfterExt.total).toBe(0);
+    expect(districtsAfterExt.geography.assigned).toBe(0);
+    expect(districtsAfterExt.geography.outside).toBe(1);
+    await expectSameAsUncached();
   });
 });
 

@@ -6,6 +6,7 @@ import FilterPanel from './components/FilterPanel';
 import HeadlineStats from './components/HeadlineStats';
 import MapPanel from './components/MapPanel';
 import MethodologyPanel from './components/MethodologyPanel';
+import PeriodNavigator from './components/PeriodNavigator';
 import RecordsTable from './components/RecordsTable';
 import WarningList from './components/WarningList';
 import { useApiResource } from './hooks/useApiResource';
@@ -13,6 +14,8 @@ import { useTheme } from './hooks/useTheme';
 import {
   DEFAULT_FILTERS,
   activeFilterChips,
+  applyAreaScheme,
+  applyAreasFilter,
   countActiveFilters,
   describeEmptySelection,
   filterKey,
@@ -22,12 +25,15 @@ import {
 import type { Filters } from './lib/filters';
 import { mergeWarnings } from './lib/format';
 import { DEFAULT_ZOOM, clampMapZoom, resolveClusterForAnchor } from './lib/geo';
+import type { ColorScaleMode } from './lib/palette';
 import { mergeSourceCatalog, sourceNameMap, sumUndated } from './lib/sources';
 import { mergeTypeCatalog } from './lib/typeCatalog';
 import type {
   AnalysisResponse,
   AtlasEvent,
   EventsResponse,
+  GeographyResponse,
+  GeographyScheme,
   MapCluster,
   MapMode,
   MapResponse,
@@ -40,7 +46,9 @@ export default function App() {
   const { mode: themeMode, theme, setMode: setThemeMode } = useTheme();
 
   const [filters, setFilters] = useState<Filters>({ ...DEFAULT_FILTERS });
-  const [mapMode, setMapMode] = useState<MapMode>('clusters');
+  const [mapMode, setMapMode] = useState<MapMode>('districts');
+  const [boundaryScheme, setBoundaryScheme] = useState<GeographyScheme>('police');
+  const [colorScale, setColorScale] = useState<ColorScaleMode>('log');
   const [mapZoom, setMapZoom] = useState<number>(DEFAULT_ZOOM);
   const [cellSize, setCellSize] = useState(0.005);
   const [limit, setLimit] = useState(25);
@@ -60,14 +68,37 @@ export default function App() {
 
   const updateFilters = useCallback((next: Filters) => {
     setFilters(next);
+    if (next.areaScheme && next.areaScheme !== boundaryScheme) {
+      setBoundaryScheme(next.areaScheme);
+    }
     setOffset(0);
     setFocus(null);
-  }, []);
+  }, [boundaryScheme]);
 
   const handleModeChange = useCallback((nextMode: MapMode) => {
     setMapMode(nextMode);
     setFocus(null);
   }, []);
+
+  const handleBoundarySchemeChange = useCallback(
+    (nextScheme: GeographyScheme) => {
+      setBoundaryScheme(nextScheme);
+      setFilters((current) => applyAreaScheme(current, nextScheme));
+      setOffset(0);
+      setFocus(null);
+    },
+    [],
+  );
+
+  const handleApplyAreas = useCallback(
+    (nextAreas: readonly string[] | null, scheme: GeographyScheme) => {
+      setBoundaryScheme(scheme);
+      setFilters((current) => applyAreasFilter(current, nextAreas, scheme));
+      setOffset(0);
+      setFocus(null);
+    },
+    [],
+  );
 
   const handleZoomChange = useCallback((nextZoom: number) => {
     setMapZoom((current) => {
@@ -75,6 +106,74 @@ export default function App() {
       return current === clamped ? current : clamped;
     });
   }, []);
+
+  // Fetch immutable official geography catalog once per boundary scheme
+  const [cachedGeography, setCachedGeography] = useState<
+    Partial<Record<GeographyScheme, GeographyResponse>>
+  >({});
+  const [geoEpoch, setGeoEpoch] = useState<Record<GeographyScheme, number>>({
+    police: 0,
+    community: 0,
+  });
+
+  const activeEpoch = geoEpoch[boundaryScheme] ?? 0;
+  const activeGeoCached = cachedGeography[boundaryScheme] ?? null;
+  const geoUrl = activeGeoCached
+    ? null
+    : `/api/geography?scheme=${boundaryScheme}${activeEpoch > 0 ? `&retry=${activeEpoch}` : ''}`;
+  const geoResource = useApiResource<GeographyResponse>(geoUrl);
+
+  useEffect(() => {
+    if (
+      geoUrl !== null &&
+      !geoResource.loading &&
+      !geoResource.stale &&
+      !geoResource.error &&
+      geoResource.data &&
+      geoResource.responseUrl === geoUrl &&
+      geoResource.data.scheme === boundaryScheme
+    ) {
+      setCachedGeography((prev) => ({
+        ...prev,
+        [boundaryScheme]: geoResource.data!,
+      }));
+    }
+  }, [
+    geoUrl,
+    geoResource.loading,
+    geoResource.stale,
+    geoResource.error,
+    geoResource.data,
+    geoResource.responseUrl,
+    boundaryScheme,
+  ]);
+
+  const freshGeoData =
+    geoUrl !== null &&
+    !geoResource.loading &&
+    !geoResource.stale &&
+    !geoResource.error &&
+    geoResource.responseUrl === geoUrl &&
+    geoResource.data?.scheme === boundaryScheme
+      ? geoResource.data
+      : null;
+
+  const currentGeography = activeGeoCached ?? freshGeoData;
+  const currentGeographyLoading = !activeGeoCached && geoResource.loading;
+  const currentGeographyError = !activeGeoCached ? geoResource.error : null;
+
+  const handleRetryGeography = useCallback(() => {
+    setCachedGeography((prev) => {
+      const next = { ...prev };
+      delete next[boundaryScheme];
+      return next;
+    });
+    setGeoEpoch((prev) => ({
+      ...prev,
+      [boundaryScheme]: (prev[boundaryScheme] ?? 0) + 1,
+    }));
+    geoResource.reload();
+  }, [boundaryScheme, geoResource]);
 
   const meta = useApiResource<MetaResponse>('/api/meta');
   const summary = useApiResource<SummaryResponse>(rangeError ? null : `/api/summary?${query}`);
@@ -84,6 +183,9 @@ export default function App() {
   );
   const mapUrl = useMemo(() => {
     if (rangeError) return null;
+    if (mapMode === 'districts') {
+      return `/api/map?${query}&mode=districts&scheme=${boundaryScheme}`;
+    }
     if (mapMode === 'clusters') {
       return `/api/map?${query}&mode=clusters&zoom=${mapZoom}`;
     }
@@ -91,7 +193,7 @@ export default function App() {
       return `/api/map?${query}&mode=heatmap&cell=${cellSize}`;
     }
     return `/api/map?${query}&mode=points`;
-  }, [rangeError, query, mapMode, mapZoom, cellSize]);
+  }, [rangeError, query, mapMode, boundaryScheme, mapZoom, cellSize]);
   const map = useApiResource<MapResponse>(mapUrl);
 
   const extraCodes = useMemo(() => {
@@ -126,9 +228,22 @@ export default function App() {
     [meta.data, filters],
   );
   const sourceNames = useMemo(() => sourceNameMap(meta.data?.sources ?? []), [meta.data]);
+  const areaNames = useMemo(() => {
+    const names: Record<string, string> = {};
+    for (const feat of currentGeography?.features ?? []) {
+      names[feat.id] = feat.name;
+    }
+    for (const area of map.data?.areas ?? []) {
+      if (!names[area.id] && area.name) {
+        names[area.id] = area.name;
+      }
+    }
+    return names;
+  }, [currentGeography, map.data]);
+
   const chips = useMemo(
-    () => activeFilterChips(filters, { catalog, sourceNames }),
-    [filters, catalog, sourceNames],
+    () => activeFilterChips(filters, { catalog, sourceNames, areaNames }),
+    [filters, catalog, sourceNames, areaNames],
   );
 
   const focusNonceRef = useRef(0);
@@ -266,6 +381,9 @@ export default function App() {
           undatedTotal={undatedTotal}
           rangeError={rangeError}
           triggerRef={filterTriggerRef}
+          geographyFeatures={currentGeography?.features ?? []}
+          boundaryScheme={boundaryScheme}
+          onBoundarySchemeChange={handleBoundarySchemeChange}
         />
 
         <main className="content" id="main-content">
@@ -298,6 +416,14 @@ export default function App() {
             />
 
             <WarningList warnings={warnings} compact />
+
+            <PeriodNavigator
+              filters={filters}
+              onChange={updateFilters}
+              dateRangeFrom={meta.data?.dateRange.from}
+              dateRangeTo={meta.data?.dateRange.to}
+              referenceYear={today.getFullYear()}
+            />
           </div>
 
           <MapPanel
@@ -308,6 +434,17 @@ export default function App() {
             onRetry={map.reload}
             mode={mapMode}
             onModeChange={handleModeChange}
+            boundaryScheme={boundaryScheme}
+            onBoundarySchemeChange={handleBoundarySchemeChange}
+            colorScale={colorScale}
+            onColorScaleChange={setColorScale}
+            geography={currentGeography}
+            geographyLoading={currentGeographyLoading}
+            geographyError={currentGeographyError}
+            onRetryGeography={handleRetryGeography}
+            selectedAreaIds={filters.areas}
+            selectedAreaScheme={filters.areaScheme ?? boundaryScheme}
+            onApplyAreas={handleApplyAreas}
             zoom={mapZoom}
             onZoomChange={handleZoomChange}
             cellSize={cellSize}

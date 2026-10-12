@@ -24,6 +24,7 @@ import {
   type BoundingBox,
   type DatedFilter,
   type Filters,
+  type GeographyScheme,
   type IsoWeekday,
   type KnownLocationMethod,
   type MapMode,
@@ -33,6 +34,7 @@ import {
   type View,
   type ViewMode,
 } from '../shared/api';
+import { getGeographyCatalog } from './geography';
 
 export {
   BBOX_EAST_MAX,
@@ -54,6 +56,7 @@ export {
   type BoundingBox,
   type DatedFilter,
   type Filters,
+  type GeographyScheme,
   type IsoWeekday,
   type KnownLocationMethod,
   type MapMode,
@@ -77,11 +80,13 @@ export const MAX_Q_LENGTH = 120;
 export const MAX_TYPES_FILTER = 32;
 export const MAX_LOCATIONS_FILTER = 16;
 export const MAX_WEEKDAYS_FILTER = 7;
+export const MAX_AREAS_FILTER = 77;
 const MAX_PARAM_LENGTH = 1024;
 const TYPE_PATTERN = /^[A-Z0-9_-]{1,16}$/;
 const SOURCE_PATTERN = /^[a-z0-9-]{1,40}$/;
 const Q_PATTERN = /^[A-Za-z0-9 .,'/#&-]*$/;
 const DECIMAL_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+const CANONICAL_DECIMAL_ID_PATTERN = /^[1-9]\d*$/;
 
 export type QueryValue = undefined | string | string[] | Record<string, unknown>;
 export type QueryLike = Record<string, QueryValue>;
@@ -324,6 +329,38 @@ export function parseFilters(
     );
   }
 
+  const rawAreaScheme = single(query, 'areaScheme');
+  let areaScheme: GeographyScheme = 'police';
+  if (rawAreaScheme !== undefined) {
+    const trimmed = rawAreaScheme.trim();
+    if (trimmed !== 'police' && trimmed !== 'community') {
+      throw new HttpError(400, 'Invalid areaScheme: expected police or community');
+    }
+    areaScheme = trimmed;
+  }
+
+  const rawAreas = single(query, 'areas');
+  let areas: string[] | null = null;
+  if (rawAreas !== undefined) {
+    const trimmed = rawAreas.trim();
+    if (trimmed === '') {
+      // Explicit "no areas selected": a valid, empty selection.
+      areas = [];
+    } else {
+      const parts = trimmed.split(',').map((part) => part.trim());
+      if (parts.length > MAX_AREAS_FILTER) {
+        throw new HttpError(400, `Invalid areas: maximum ${MAX_AREAS_FILTER} area ids`);
+      }
+      const catalog = getGeographyCatalog(areaScheme);
+      for (const part of parts) {
+        if (!CANONICAL_DECIMAL_ID_PATTERN.test(part) || !catalog.featuresById.has(part)) {
+          throw new HttpError(400, `Invalid areas: unknown or malformed area id for ${areaScheme}`);
+        }
+      }
+      areas = Array.from(new Set(parts)).sort((a, b) => Number(a) - Number(b));
+    }
+  }
+
   const rawView = single(query, 'view');
   let view: View = 'analytics';
   if (rawView !== undefined && rawView.trim() !== '') {
@@ -334,7 +371,7 @@ export function parseFilters(
     view = value;
   }
 
-  return { types, from, to, q, source, sources, locations, dated, view, bbox, weekdays };
+  return { types, from, to, q, source, sources, locations, dated, view, bbox, weekdays, areas, areaScheme };
 }
 
 /** Resolves the effective list of selected source IDs in registered-source order. */
@@ -382,22 +419,36 @@ export function parsePaging(query: Record<string, QueryValue>): Paging {
   };
 }
 
+export function parseGeographyScheme(
+  query: Record<string, QueryValue>,
+  paramName = 'scheme',
+): GeographyScheme {
+  const raw = single(query, paramName);
+  if (raw === undefined) return 'police';
+  const value = raw.trim();
+  if (value !== 'police' && value !== 'community') {
+    throw new HttpError(400, `Invalid ${paramName}: expected police or community`);
+  }
+  return value;
+}
+
 export function parseMapParams(query: Record<string, QueryValue>): MapParams {
   const rawMode = single(query, 'mode');
   const rawCell = single(query, 'cell');
   const rawZoom = single(query, 'zoom');
+  const scheme = parseGeographyScheme(query, 'scheme');
 
   let mode: MapMode = 'points';
   if (rawMode !== undefined && rawMode.trim() !== '') {
     const value = rawMode.trim();
-    if (value !== 'points' && value !== 'heatmap' && value !== 'clusters') {
-      throw new HttpError(400, 'Invalid mode: expected points, heatmap or clusters');
+    if (value !== 'points' && value !== 'heatmap' && value !== 'clusters' && value !== 'districts') {
+      throw new HttpError(400, 'Invalid mode: expected points, heatmap, clusters or districts');
     }
     mode = value;
   }
 
-  if (mode === 'clusters' && rawCell !== undefined) {
-    throw new HttpError(400, 'Invalid cell: cell parameter is not supported when mode=clusters');
+  if ((mode === 'clusters' || mode === 'districts') && rawCell !== undefined) {
+    throw new HttpError(400, `Invalid cell: cell parameter is not supported when mode=${mode}`);
   }
 
   let cell = MAP_DEFAULT_CELL_SIZE;
@@ -432,7 +483,7 @@ export function parseMapParams(query: Record<string, QueryValue>): MapParams {
     zoom = parsed;
   }
 
-  return { mode, cell, zoom };
+  return { mode, cell, zoom, scheme };
 }
 
 /** Escapes LIKE wildcards so a user query cannot widen its own match. */

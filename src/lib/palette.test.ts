@@ -2,12 +2,19 @@ import { describe, expect, it } from 'vitest';
 import {
   BLUE_RAMP,
   PRIMARY_TYPE_CODES,
+  empiricalMidRankPercentile,
+  evaluateContinuousColor,
+  formatPercentileRank,
   heatBucketIndex,
   heatBuckets,
   heatLegend,
   heatRamp,
+  hexRelativeLuminance,
+  interpolateBlueRamp,
+  log1pNormalized,
   typeColor,
   typeStyle,
+  zeroAreaFill,
 } from './palette';
 
 describe('type styles', () => {
@@ -97,5 +104,73 @@ describe('heatLegend', () => {
 
   it('is empty when nothing is mapped', () => {
     expect(heatLegend(0, 'light')).toEqual([]);
+  });
+});
+
+describe('continuous log and empirical mid-rank percentile scales', () => {
+  it('computes log1pNormalized with empty guard', () => {
+    expect(log1pNormalized(0, 100)).toBe(0);
+    expect(log1pNormalized(10, 0)).toBe(0);
+    expect(log1pNormalized(100, 100)).toBeCloseTo(1, 5);
+    expect(log1pNormalized(9, 99)).toBeCloseTo(Math.log1p(9) / Math.log1p(99), 5);
+  });
+
+  it('computes empiricalMidRankPercentile with denominator n-1, ties identical, and singleton/all-equal at 0.5', () => {
+    expect(empiricalMidRankPercentile(0, [10, 20, 30])).toBe(0);
+    expect(empiricalMidRankPercentile(10, [])).toBe(0);
+
+    // Singleton -> 0.5
+    expect(empiricalMidRankPercentile(42, [42])).toBe(0.5);
+
+    // All ties -> 0.5
+    expect(empiricalMidRankPercentile(10, [10, 10, 10])).toBe(0.5);
+
+    // Distinct values [10, 20, 30, 40] -> n-1 = 3 -> 0, 1/3, 2/3, 1
+    expect(empiricalMidRankPercentile(10, [10, 20, 30, 40])).toBeCloseTo(0, 5);
+    expect(empiricalMidRankPercentile(20, [10, 20, 30, 40])).toBeCloseTo(1 / 3, 5);
+    expect(empiricalMidRankPercentile(30, [10, 20, 30, 40])).toBeCloseTo(2 / 3, 5);
+    expect(empiricalMidRankPercentile(40, [10, 20, 30, 40])).toBeCloseTo(1, 5);
+
+    // Ties in middle: [5, 10, 10, 20] -> less=1, equal=2 -> midRank = 1.5 -> 1.5/3 = 0.5
+    expect(empiricalMidRankPercentile(10, [5, 10, 10, 20])).toBeCloseTo(0.5, 5);
+  });
+
+  it('interpolates monotone blue ramps in light and dark themes', () => {
+    const steps = [0, 0.2, 0.4, 0.6, 0.8, 1];
+    const lightLuminances = steps.map((t) => hexRelativeLuminance(interpolateBlueRamp(t, 'light')));
+    const darkLuminances = steps.map((t) => hexRelativeLuminance(interpolateBlueRamp(t, 'dark')));
+
+    for (let i = 1; i < steps.length; i += 1) {
+      // Light mode: darker as t increases (strictly decreasing luminance)
+      expect(lightLuminances[i]).toBeLessThan(lightLuminances[i - 1]);
+      // Dark mode: lighter as t increases (strictly increasing luminance)
+      expect(darkLuminances[i]).toBeGreaterThan(darkLuminances[i - 1]);
+    }
+  });
+
+  it('gives zero counts a distinct empty appearance separate from positive counts', () => {
+    const zeroSample = evaluateContinuousColor(0, 'percentile', [5, 10, 20], 'light');
+    expect(zeroSample.isZero).toBe(true);
+    expect(zeroSample.color).toBe(zeroAreaFill('light'));
+    expect(zeroSample.percentileRank).toBeNull();
+
+    const posSample = evaluateContinuousColor(5, 'percentile', [5, 10, 20], 'light');
+    expect(posSample.isZero).toBe(false);
+    expect(posSample.t).toBe(0);
+    expect(posSample.color).toBe(BLUE_RAMP[0]);
+    expect(posSample.color).not.toBe(zeroSample.color);
+  });
+
+  it('formats tied [1, 1, 2, 2] mid-rank percentiles faithfully as 16.7th %ile and 83.3th %ile', () => {
+    const tied = [1, 1, 2, 2];
+    const r1 = empiricalMidRankPercentile(1, tied);
+    const r2 = empiricalMidRankPercentile(2, tied);
+    expect(r1).toBeCloseTo(1 / 6, 5);
+    expect(r2).toBeCloseTo(5 / 6, 5);
+    expect(formatPercentileRank(r1)).toBe('16.7th %ile');
+    expect(formatPercentileRank(r2)).toBe('83.3th %ile');
+    expect(formatPercentileRank(0)).toBe('0th %ile');
+    expect(formatPercentileRank(0.5)).toBe('50th %ile');
+    expect(formatPercentileRank(1)).toBe('100th %ile');
   });
 });

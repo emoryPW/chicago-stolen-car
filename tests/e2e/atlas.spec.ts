@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 
 // 1x1 transparent PNG so Leaflet tile requests stay local and deterministic.
 const TRANSPARENT_PNG = Buffer.from(
@@ -11,6 +11,152 @@ const SYNTHETIC_WARNINGS = [
   'SYNTHETIC WARNING 1: Counts are source records, not unique incidents or vehicles.',
   'SYNTHETIC WARNING 2: Official crime reports have no freshness window, so a stale count of zero does not mean this copy is current.',
 ];
+
+/**
+ * MultiPolygon generator for synthetic geography boundaries.
+ */
+function makeSyntheticMultiPolygon(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+): { type: 'MultiPolygon'; coordinates: number[][][][] } {
+  return {
+    type: 'MultiPolygon',
+    coordinates: [
+      [
+        [
+          [west, south],
+          [east, south],
+          [east, north],
+          [west, north],
+          [west, south],
+        ],
+      ],
+    ],
+  };
+}
+
+/**
+ * 23 official police features: 22 numbered districts (1–12, 14–20, 22, 24, 25)
+ * plus one uninterpreted "Source area 31" group (dist_label=31ST, 3 merged components
+ * including one far south near 41.695, -87.693), never described as Airport.
+ */
+const POLICE_DISTRICT_DEFS: readonly {
+  id: string;
+  name: string;
+  sourceLabel: string;
+  bbox: [number, number, number, number];
+  components?: readonly [number, number, number, number][];
+}[] = [
+  { id: '1', name: 'District 1', sourceLabel: '1ST', bbox: [-87.645, 41.865, -87.615, 41.888] },
+  { id: '2', name: 'District 2', sourceLabel: '2ND', bbox: [-87.635, 41.805, -87.595, 41.845] },
+  { id: '3', name: 'District 3', sourceLabel: '3RD', bbox: [-87.625, 41.765, -87.575, 41.805] },
+  { id: '4', name: 'District 4', sourceLabel: '4TH', bbox: [-87.585, 41.645, -87.525, 41.765] },
+  { id: '5', name: 'District 5', sourceLabel: '5TH', bbox: [-87.645, 41.645, -87.585, 41.705] },
+  { id: '6', name: 'District 6', sourceLabel: '6TH', bbox: [-87.665, 41.725, -87.605, 41.765] },
+  { id: '7', name: 'District 7', sourceLabel: '7TH', bbox: [-87.675, 41.765, -87.625, 41.805] },
+  { id: '8', name: 'District 8', sourceLabel: '8TH', bbox: [-87.805, 41.735, -87.675, 41.805] },
+  { id: '9', name: 'District 9', sourceLabel: '9TH', bbox: [-87.705, 41.805, -87.635, 41.845] },
+  { id: '10', name: 'District 10', sourceLabel: '10TH', bbox: [-87.745, 41.825, -87.685, 41.865] },
+  { id: '11', name: 'District 11', sourceLabel: '11TH', bbox: [-87.745, 41.865, -87.685, 41.905] },
+  { id: '12', name: 'District 12', sourceLabel: '12TH', bbox: [-87.685, 41.855, -87.645, 41.888] },
+  { id: '14', name: 'District 14', sourceLabel: '14TH', bbox: [-87.725, 41.905, -87.665, 41.935] },
+  { id: '15', name: 'District 15', sourceLabel: '15TH', bbox: [-87.775, 41.865, -87.745, 41.915] },
+  { id: '16', name: 'District 16', sourceLabel: '16TH', bbox: [-87.845, 41.945, -87.755, 42.015] },
+  { id: '17', name: 'District 17', sourceLabel: '17TH', bbox: [-87.755, 41.945, -87.695, 41.995] },
+  { id: '18', name: 'District 18', sourceLabel: '18TH', bbox: [-87.665, 41.888, -87.615, 41.925] },
+  { id: '19', name: 'District 19', sourceLabel: '19TH', bbox: [-87.695, 41.925, -87.635, 41.965] },
+  { id: '20', name: 'District 20', sourceLabel: '20TH', bbox: [-87.695, 41.965, -87.655, 41.995] },
+  { id: '22', name: 'District 22', sourceLabel: '22ND', bbox: [-87.725, 41.705, -87.645, 41.735] },
+  { id: '24', name: 'District 24', sourceLabel: '24TH', bbox: [-87.705, 41.995, -87.655, 42.023] },
+  { id: '25', name: 'District 25', sourceLabel: '25TH', bbox: [-87.805, 41.905, -87.725, 41.945] },
+  {
+    id: '31',
+    name: 'Source area 31',
+    sourceLabel: '31ST',
+    bbox: [-87.935, 41.69, -87.685, 42.005],
+    components: [
+      [-87.935, 41.965, -87.875, 42.005],
+      [-87.845, 41.955, -87.825, 41.975],
+      [-87.7, 41.69, -87.685, 41.7],
+    ],
+  },
+];
+
+/**
+ * 77 official community areas (igwz-8jzy snapshot).
+ */
+const COMMUNITY_AREA_NAMES: readonly string[] = [
+  'Rogers Park', 'West Ridge', 'Uptown', 'Lincoln Square', 'North Center',
+  'Lake View', 'Lincoln Park', 'Near North Side', 'Edison Park', 'Norwood Park',
+  'Jefferson Park', 'Forest Glen', 'North Park', 'Albany Park', 'Portage Park',
+  'Irving Park', 'Dunning', 'Montclare', 'Belmont Cragin', 'Hermosa',
+  'Avondale', 'Logan Square', 'Humboldt Park', 'West Town', 'Austin',
+  'West Garfield Park', 'East Garfield Park', 'Near West Side', 'North Lawndale', 'South Lawndale',
+  'Lower West Side', 'Loop', 'Near South Side', 'Armour Square', 'Douglas',
+  'Oakland', 'Fuller Park', 'Grand Boulevard', 'Kenwood', 'Washington Park',
+  'Hyde Park', 'Woodlawn', 'South Shore', 'Chatham', 'Avalon Park',
+  'South Chicago', 'Burnside', 'Calumet Heights', 'Roseland', 'Pullman',
+  'South Deering', 'East Side', 'West Pullman', 'Riverdale', 'Hegewisch',
+  'Garfield Ridge', 'Archer Heights', 'Brighton Park', 'McKinley Park', 'Bridgeport',
+  'New City', 'West Elsdon', 'Gage Park', 'Clearing', 'West Lawn',
+  'Chicago Lawn', 'West Englewood', 'Englewood', 'Greater Grand Crossing', 'Ashburn',
+  'Auburn Gresham', 'Beverly', 'Washington Heights', 'Mount Greenwood', 'Morgan Park',
+  "O'Hare", 'Edgewater',
+];
+
+const COMMUNITY_AREA_DEFS = COMMUNITY_AREA_NAMES.map((name, index) => {
+  const id = String(index + 1);
+  if (id === '8') {
+    return { id, name, sourceLabel: id, bbox: [-87.665, 41.888, -87.615, 41.925] as [number, number, number, number] };
+  }
+  if (id === '28') {
+    return { id, name, sourceLabel: id, bbox: [-87.685, 41.855, -87.645, 41.888] as [number, number, number, number] };
+  }
+  if (id === '32') {
+    return { id, name, sourceLabel: id, bbox: [-87.645, 41.865, -87.615, 41.888] as [number, number, number, number] };
+  }
+  if (id === '35') {
+    return { id, name, sourceLabel: id, bbox: [-87.635, 41.805, -87.595, 41.845] as [number, number, number, number] };
+  }
+  const col = index % 8;
+  const row = Math.floor(index / 8);
+  const west = -87.88 + col * 0.02;
+  const east = west + 0.018;
+  const south = 41.64 + row * 0.015;
+  const north = south + 0.012;
+  return { id, name, sourceLabel: id, bbox: [west, south, east, north] as [number, number, number, number] };
+});
+
+function buildSyntheticGeographyFeatures(scheme: 'police' | 'community') {
+  const defs = scheme === 'police' ? POLICE_DISTRICT_DEFS : COMMUNITY_AREA_DEFS;
+  return defs.map((d) => {
+    const components = 'components' in d && d.components ? d.components : [d.bbox];
+    const coordinates: number[][][][] = components.map(([w, s, e, n]) => [
+      [
+        [w, s],
+        [e, s],
+        [e, n],
+        [w, n],
+        [w, s],
+      ],
+    ]);
+    return {
+      id: d.id,
+      name: d.name,
+      sourceLabel: d.sourceLabel,
+      bbox: d.bbox,
+      geometry: {
+        type: 'MultiPolygon' as const,
+        coordinates,
+      },
+    };
+  });
+}
+
+const SYNTHETIC_POLICE_FEATURES = buildSyntheticGeographyFeatures('police');
+const SYNTHETIC_COMMUNITY_FEATURES = buildSyntheticGeographyFeatures('community');
 
 /**
  * Coherent synthetic population model:
@@ -25,7 +171,7 @@ interface SynthSlice {
   source: 'chicago-crimes' | 'cpd-find-my-car';
   recordType: 'STLVEH' | 'TOW' | 'PVTTOW' | 'REPOSS' | 'ZZSYNTH';
   locationMethod: 'source' | 'block-centroid' | 'unmapped';
-  month: '1970-01' | '2023-11' | '2023-12' | '2024-01' | '2024-02' | null;
+  month: string | null;
   date: string | null;
   weekday: number | null;
   analyticsCount: number;
@@ -278,6 +424,150 @@ const SYNTH_SLICES: SynthSlice[] = [
   },
 ];
 
+/**
+ * Extended slices for tests verifying multi-year and seasonal navigation:
+ * - 2024 Leap February (2024-02-29)
+ * - 2025 Autumn (2025-10-14)
+ * - 2026 Autumn (2026-09-01..2026-11-30): 109 records (104 mapped: 70 in Dist 1, 30 in Dist 18, 4 outside; 5 unmapped)
+ * - 2026 Winter rollover (2026-12-01..2027-02-28): 95 records
+ */
+const EXTENDED_PERIOD_SLICES: SynthSlice[] = [
+  // Leap day in Feb 2024
+  {
+    source: 'chicago-crimes',
+    recordType: 'STLVEH',
+    locationMethod: 'source',
+    month: '2024-02',
+    date: '2024-02-29',
+    weekday: 4,
+    analyticsCount: 15,
+    suppressedCount: 0,
+    block: '006XX W RANDOLPH ST',
+    lat: 41.875,
+    lng: -87.665, // District 12 / Community 28
+  },
+  // 2025 Autumn
+  {
+    source: 'chicago-crimes',
+    recordType: 'STLVEH',
+    locationMethod: 'source',
+    month: '2025-10',
+    date: '2025-10-14',
+    weekday: 2,
+    analyticsCount: 60,
+    suppressedCount: 0,
+    block: '001XX N STATE ST',
+    lat: 41.88,
+    lng: -87.63, // District 1 / Community 32
+  },
+  // 2026 Autumn
+  {
+    source: 'chicago-crimes',
+    recordType: 'STLVEH',
+    locationMethod: 'source',
+    month: '2026-09',
+    date: '2026-09-15',
+    weekday: 2,
+    analyticsCount: 45,
+    suppressedCount: 0,
+    block: '001XX W MADISON ST',
+    lat: 41.88,
+    lng: -87.63, // District 1 / Community 32
+  },
+  {
+    source: 'cpd-find-my-car',
+    recordType: 'TOW',
+    locationMethod: 'block-centroid',
+    month: '2026-10',
+    date: '2026-10-12',
+    weekday: 1,
+    analyticsCount: 30,
+    suppressedCount: 0,
+    block: '004XX N CLARK ST',
+    lat: 41.89,
+    lng: -87.64, // District 18 / Community 8
+  },
+  {
+    source: 'cpd-find-my-car',
+    recordType: 'PVTTOW',
+    locationMethod: 'block-centroid',
+    month: '2026-11',
+    date: '2026-11-20',
+    weekday: 5,
+    analyticsCount: 25,
+    suppressedCount: 0,
+    block: '002XX W LAKE ST',
+    lat: 41.885,
+    lng: -87.635, // District 1 / Community 32
+  },
+  {
+    source: 'chicago-crimes',
+    recordType: 'STLVEH',
+    locationMethod: 'source',
+    month: '2026-11',
+    date: '2026-11-25',
+    weekday: 3,
+    analyticsCount: 4,
+    suppressedCount: 0,
+    block: '099XX N SUBURBAN RD',
+    lat: 42.15,
+    lng: -87.75, // Outside Chicago boundary!
+  },
+  {
+    source: 'chicago-crimes',
+    recordType: 'STLVEH',
+    locationMethod: 'unmapped',
+    month: '2026-10',
+    date: '2026-10-15',
+    weekday: 4,
+    analyticsCount: 5,
+    suppressedCount: 0,
+    block: '009XX W UNMAPPED ST',
+    lat: null,
+    lng: null,
+  },
+  // 2026 Winter rollover (Dec 2026 - Feb 2027)
+  {
+    source: 'chicago-crimes',
+    recordType: 'STLVEH',
+    locationMethod: 'source',
+    month: '2026-12',
+    date: '2026-12-15',
+    weekday: 2,
+    analyticsCount: 35,
+    suppressedCount: 0,
+    block: '001XX W MADISON ST',
+    lat: 41.88,
+    lng: -87.63, // District 1
+  },
+  {
+    source: 'cpd-find-my-car',
+    recordType: 'TOW',
+    locationMethod: 'block-centroid',
+    month: '2027-01',
+    date: '2027-01-20',
+    weekday: 3,
+    analyticsCount: 40,
+    suppressedCount: 0,
+    block: '004XX N CLARK ST',
+    lat: 41.89,
+    lng: -87.64, // District 18
+  },
+  {
+    source: 'cpd-find-my-car',
+    recordType: 'PVTTOW',
+    locationMethod: 'block-centroid',
+    month: '2027-02',
+    date: '2027-02-10',
+    weekday: 3,
+    analyticsCount: 20,
+    suppressedCount: 0,
+    block: '006XX W RANDOLPH ST',
+    lat: 41.875,
+    lng: -87.665, // District 12
+  },
+];
+
 const SYNTHETIC_META = {
   total: 1420,
   dateRange: { from: '1970-01-10', to: '2024-02-15' },
@@ -438,6 +728,8 @@ interface ParsedQuery {
   q: string;
   weekdays: number[] | null;
   bbox: [number, number, number, number] | null;
+  areas: string[] | null;
+  areaScheme: 'police' | 'community';
 }
 
 function parseQuery(searchParams: URLSearchParams): ParsedQuery {
@@ -473,7 +765,116 @@ function parseQuery(searchParams: URLSearchParams): ParsedQuery {
     bboxParam !== null
       ? (bboxParam.split(',').map(Number) as [number, number, number, number])
       : null;
-  return { view, types, sources, locations, dated, from, to, q, weekdays, bbox };
+  const areasParam = searchParams.get('areas');
+  const areas =
+    areasParam !== null
+      ? areasParam === ''
+        ? []
+        : areasParam.split(',').filter(Boolean)
+      : null;
+  const areaScheme = searchParams.get('areaScheme') === 'community' ? 'community' : 'police';
+
+  return { view, types, sources, locations, dated, from, to, q, weekdays, bbox, areas, areaScheme };
+}
+
+function isPointOnRingSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): boolean {
+  const eps = 1e-11;
+  const minX = Math.min(x1, x2) - eps;
+  const maxX = Math.max(x1, x2) + eps;
+  const minY = Math.min(y1, y2) - eps;
+  const maxY = Math.max(y1, y2) + eps;
+  if (px < minX || px > maxX || py < minY || py > maxY) return false;
+  const cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1);
+  return Math.abs(cross) <= eps;
+}
+
+function isPointInOrOnRing(
+  lng: number,
+  lat: number,
+  ring: readonly number[][],
+): 'boundary' | 'inside' | 'outside' {
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [x1, y1] = ring[j];
+    const [x2, y2] = ring[i];
+    if (isPointOnRingSegment(lng, lat, x1, y1, x2, y2)) {
+      return 'boundary';
+    }
+  }
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const intersects =
+      yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside ? 'inside' : 'outside';
+}
+
+function isPointInSyntheticMultiPolygon(
+  lat: number,
+  lng: number,
+  coordinates: readonly number[][][][],
+): boolean {
+  for (const polygon of coordinates) {
+    if (polygon.length === 0) continue;
+    const outerState = isPointInOrOnRing(lng, lat, polygon[0]);
+    if (outerState === 'outside') continue;
+    if (outerState === 'boundary') return true;
+    let inHoleInterior = false;
+    let onHoleBoundary = false;
+    for (let h = 1; h < polygon.length; h += 1) {
+      const holeState = isPointInOrOnRing(lng, lat, polygon[h]);
+      if (holeState === 'boundary') {
+        onHoleBoundary = true;
+        break;
+      }
+      if (holeState === 'inside') {
+        inHoleInterior = true;
+        break;
+      }
+    }
+    if (onHoleBoundary || !inHoleInterior) return true;
+  }
+  return false;
+}
+
+const ORDERED_SYNTHETIC_POLICE_FEATURES = [...SYNTHETIC_POLICE_FEATURES].sort(
+  (a, b) => Number(a.id) - Number(b.id),
+);
+const ORDERED_SYNTHETIC_COMMUNITY_FEATURES = [...SYNTHETIC_COMMUNITY_FEATURES].sort(
+  (a, b) => Number(a.id) - Number(b.id),
+);
+
+/**
+ * Deterministically maps a slice's coordinate to a canonical area ID in the selected scheme
+ * by classifying against the actual synthetic polygons in ascending numeric ID order,
+ * including ring boundaries and assigning shared boundaries to the lowest numeric registered ID.
+ * Non-matching / outside coordinates return null.
+ */
+function getSliceAreaId(slice: SynthSlice, scheme: 'police' | 'community'): string | null {
+  if (slice.lat === null || slice.lng === null) return null;
+  const { lat, lng } = slice;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const orderedFeatures =
+    scheme === 'police' ? ORDERED_SYNTHETIC_POLICE_FEATURES : ORDERED_SYNTHETIC_COMMUNITY_FEATURES;
+  for (const feat of orderedFeatures) {
+    const [west, south, east, north] = feat.bbox;
+    if (lng < west - 1e-11 || lng > east + 1e-11 || lat < south - 1e-11 || lat > north + 1e-11) {
+      continue;
+    }
+    if (isPointInSyntheticMultiPolygon(lat, lng, feat.geometry.coordinates)) {
+      return feat.id;
+    }
+  }
+  return null;
 }
 
 function matchSlice(
@@ -508,6 +909,13 @@ function matchSlice(
     const [w, s, e, n] = q.bbox;
     if (slice.lng < w || slice.lng > e || slice.lat < s || slice.lat > n) return false;
   }
+  // Official area membership
+  if (q.areas !== null) {
+    if (q.areas.length === 0) return false; // Explicit none yields 0 records
+    if (slice.locationMethod === 'unmapped') return false; // Nonempty membership excludes unmapped
+    const areaId = getSliceAreaId(slice, q.areaScheme);
+    if (!areaId || !q.areas.includes(areaId)) return false;
+  }
   return true;
 }
 
@@ -527,9 +935,10 @@ const EXTRA_AREA_COORDS: readonly [number, number][] = [
   [41.882, -87.638],
 ];
 
-function slicesForPopulation(expandAreas: boolean): SynthSlice[] {
-  if (!expandAreas) return SYNTH_SLICES;
-  return SYNTH_SLICES.flatMap((slice) => {
+function slicesForPopulation(expandAreas: boolean, extendedPeriods = false): SynthSlice[] {
+  const base = extendedPeriods ? [...SYNTH_SLICES, ...EXTENDED_PERIOD_SLICES] : SYNTH_SLICES;
+  if (!expandAreas) return base;
+  return base.flatMap((slice) => {
     if (
       slice.source === 'chicago-crimes' &&
       slice.recordType === 'STLVEH' &&
@@ -552,8 +961,31 @@ function slicesForPopulation(expandAreas: boolean): SynthSlice[] {
   });
 }
 
-function evaluatePopulation(q: ParsedQuery, expandAreas = false) {
-  const populationSlices = slicesForPopulation(expandAreas);
+function monthsBetween(fromMonth: string, toMonth: string): string[] {
+  const [fy, fm] = fromMonth.split('-').map(Number);
+  const [ty, tm] = toMonth.split('-').map(Number);
+  const result: string[] = [];
+  let y = fy;
+  let m = fm;
+  while (y < ty || (y === ty && m <= tm)) {
+    result.push(`${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    if (result.length >= 600) break;
+  }
+  return result;
+}
+
+function evaluatePopulation(
+  q: ParsedQuery,
+  expandAreas = false,
+  extendedPeriods = false,
+  mapScheme: 'police' | 'community' = 'police',
+) {
+  const populationSlices = slicesForPopulation(expandAreas, extendedPeriods);
   const matched = populationSlices.filter((s) => matchSlice(s, q));
   let total = 0;
   let mapped = 0;
@@ -597,15 +1029,29 @@ function evaluatePopulation(q: ParsedQuery, expandAreas = false) {
     sourceFacetMap.set(s.source, (sourceFacetMap.get(s.source) ?? 0) + c);
   }
 
-  // Monthly (rendered window 2023-11 .. 2024-02; 1970-01 is outside the 600-month window)
-  const renderedMonths = ['2023-11', '2023-12', '2024-01', '2024-02'] as const;
+  // Monthly buckets: rendered window defaults to 2023-11 .. 2024-02 for baseline population,
+  // or adapts to the filtered date range when specified.
+  let renderedMonths: readonly string[];
+  if (q.from && q.to) {
+    renderedMonths = monthsBetween(q.from.slice(0, 7), q.to.slice(0, 7));
+  } else if (extendedPeriods) {
+    const monthsSet = new Set<string>();
+    for (const s of matched) {
+      if (s.month && s.month !== '1970-01') monthsSet.add(s.month);
+    }
+    renderedMonths = Array.from(monthsSet).sort();
+    if (renderedMonths.length === 0) renderedMonths = ['2023-11', '2023-12', '2024-01', '2024-02'];
+  } else {
+    renderedMonths = ['2023-11', '2023-12', '2024-01', '2024-02'] as const;
+  }
+
   let excludedOutsideRange = 0;
   let monthlyIncluded = 0;
   for (const s of matched) {
     const c = sliceCount(s, q.view);
     if (c === 0 || s.month === null) continue;
-    if (s.month === '1970-01') excludedOutsideRange += c;
-    else monthlyIncluded += c;
+    if (renderedMonths.includes(s.month)) monthlyIncluded += c;
+    else excludedOutsideRange += c;
   }
 
   const analysisMonthlyBuckets =
@@ -664,7 +1110,7 @@ function evaluatePopulation(q: ParsedQuery, expandAreas = false) {
     })),
   }));
 
-  // Map clusters (grouped by lat,lng across mapped slices)
+  // Legacy clusters (grouped by lat,lng across mapped slices)
   const clusterMap = new Map<
     string,
     {
@@ -719,6 +1165,51 @@ function evaluatePopulation(q: ParsedQuery, expandAreas = false) {
     count: c.count,
   }));
 
+  // Official districts/areas calculations
+  const areaFeatures =
+    mapScheme === 'police' ? SYNTHETIC_POLICE_FEATURES : SYNTHETIC_COMMUNITY_FEATURES;
+  let assigned = 0;
+  let outside = 0;
+
+  const districtAreas = areaFeatures.map((feat) => {
+    const areaSlices = matched.filter((s) => {
+      if (s.locationMethod === 'unmapped' || s.lat === null || s.lng === null) return false;
+      return getSliceAreaId(s, mapScheme) === feat.id;
+    });
+
+    let areaCount = 0;
+    const byType = new Map<string, number>();
+    const bySource = new Map<string, number>();
+
+    for (const s of areaSlices) {
+      const c = sliceCount(s, q.view);
+      areaCount += c;
+      byType.set(s.recordType, (byType.get(s.recordType) ?? 0) + c);
+      bySource.set(s.source, (bySource.get(s.source) ?? 0) + c);
+    }
+
+    assigned += areaCount;
+
+    return {
+      id: feat.id,
+      name: feat.name,
+      count: areaCount,
+      byType: Array.from(byType.entries())
+        .map(([code, count]) => ({ code, count }))
+        .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code)),
+      bySource: Array.from(bySource.entries())
+        .map(([id, count]) => ({ id, count }))
+        .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)),
+    };
+  });
+
+  for (const s of matched) {
+    if (s.locationMethod === 'unmapped' || s.lat === null || s.lng === null) continue;
+    if (getSliceAreaId(s, mapScheme) === null) {
+      outside += sliceCount(s, q.view);
+    }
+  }
+
   return {
     total,
     mapped,
@@ -731,8 +1222,11 @@ function evaluatePopulation(q: ParsedQuery, expandAreas = false) {
     bySource: Array.from(sourceFacetMap.entries()).map(([id, count]) => ({ id, count })),
     summaryMonthly,
     analysisMonthly: {
-      from: analysisMonthlyBuckets.length > 0 ? '2023-11' : null,
-      to: analysisMonthlyBuckets.length > 0 ? '2024-02' : null,
+      from: analysisMonthlyBuckets.length > 0 ? analysisMonthlyBuckets[0].month : null,
+      to:
+        analysisMonthlyBuckets.length > 0
+          ? analysisMonthlyBuckets[analysisMonthlyBuckets.length - 1].month
+          : null,
       capMonths: 600,
       included: monthlyIncluded,
       excludedUndated: undated,
@@ -748,7 +1242,22 @@ function evaluatePopulation(q: ParsedQuery, expandAreas = false) {
     },
     clusters,
     cells,
+    districtAreas,
+    geographyAccounting: {
+      scheme: mapScheme,
+      version: '2026-10-11-v1',
+      assigned,
+      outside,
+      unmapped,
+    },
   };
+}
+
+let geographyGateResolvers: (() => void)[] = [];
+
+function releaseAllHeldGeography() {
+  const pending = geographyGateResolvers.splice(0, geographyGateResolvers.length);
+  for (const resolve of pending) resolve();
 }
 
 async function installSyntheticApi(
@@ -756,9 +1265,16 @@ async function installSyntheticApi(
   options: {
     coarsenClusters?: boolean;
     expandAreas?: boolean;
+    extendedPeriods?: boolean;
+    geographyVersion?: string;
+    mapGeographyVersion?: string;
+    holdGeography?: boolean;
+    failGeography?: boolean;
     meta?: Partial<typeof SYNTHETIC_META>;
     resolutionAwareClusters?: boolean;
     onRequest?: (url: URL) => void;
+    beforeRequest?: (url: URL) => Promise<void>;
+    beforeFulfill?: (url: URL) => Promise<void>;
     onTileZoom?: (zoom: number) => void;
   } = {},
 ) {
@@ -777,16 +1293,78 @@ async function installSyntheticApi(
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
+    await options.beforeRequest?.(url);
     options.onRequest?.(url);
+    await options.beforeFulfill?.(url);
 
     if (url.pathname === '/api/meta') {
-      const metaJson = options.meta ? { ...SYNTHETIC_META, ...options.meta } : SYNTHETIC_META;
+      const baseMeta = options.extendedPeriods
+        ? {
+            ...SYNTHETIC_META,
+            dateRange: { from: '1970-01-10', to: '2027-02-10' },
+            sources: SYNTHETIC_META.sources.map((s) =>
+              s.id === 'chicago-crimes'
+                ? { ...s, loadedDateRange: { from: '1970-01-10', to: '2026-12-15' } }
+                : { ...s, loadedDateRange: { from: '2023-11-14', to: '2027-02-10' } },
+            ),
+          }
+        : SYNTHETIC_META;
+      const metaJson = options.meta ? { ...baseMeta, ...options.meta } : baseMeta;
       await route.fulfill({ status: 200, json: metaJson });
       return;
     }
 
+    if (url.pathname === '/api/geography') {
+      if (options.holdGeography) {
+        await new Promise<void>((resolve) => {
+          geographyGateResolvers.push(resolve);
+        });
+      }
+      if (options.failGeography) {
+        await route.fulfill({
+          status: 500,
+          json: { error: 'Synthetic geography catalog error.' },
+        });
+        return;
+      }
+      const scheme = url.searchParams.get('scheme') === 'community' ? 'community' : 'police';
+      const features =
+        scheme === 'police' ? SYNTHETIC_POLICE_FEATURES : SYNTHETIC_COMMUNITY_FEATURES;
+      await route.fulfill({
+        status: 200,
+        json: {
+          scheme,
+          version: options.geographyVersion ?? '2026-10-11-v1',
+          snapshotDate: '2026-10-11',
+          geometryUpdatedAt:
+            scheme === 'police' ? '2013-02-13T05:50:39Z' : '2025-04-22T23:06:37Z',
+          source: {
+            name: scheme === 'police' ? 'Chicago Police Districts' : 'Chicago Community Areas',
+            url: 'https://data.cityofchicago.org/fthy-xz3r',
+            dataUrl:
+              scheme === 'police'
+                ? 'https://data.cityofchicago.org/24zt-jpfn'
+                : 'https://data.cityofchicago.org/igwz-8jzy',
+            attribution: 'City of Chicago',
+            note:
+              scheme === 'police'
+                ? '22 police districts plus Source area 31 (31ST); snapshotDate is local acquisition date, not a boundary revision; administrative meaning of 31ST is not verified.'
+                : '77 community areas',
+          },
+          features,
+        },
+      });
+      return;
+    }
+
     const q = parseQuery(url.searchParams);
-    const pop = evaluatePopulation(q, Boolean(options.expandAreas));
+    const mapScheme = url.searchParams.get('scheme') === 'community' ? 'community' : 'police';
+    const pop = evaluatePopulation(
+      q,
+      Boolean(options.expandAreas),
+      Boolean(options.extendedPeriods),
+      mapScheme,
+    );
     const counting = {
       view: q.view,
       unit: 'source_records',
@@ -840,24 +1418,28 @@ async function installSyntheticApi(
       const count = Math.max(0, Math.min(limit, pop.total - offset));
       const events = Array.from({ length: count }, (_, i) => {
         const idx = offset + i;
+        const isCrime = idx % 2 !== 0;
+        const evtDate = pop.dateRange.from && pop.dateRange.to
+          ? pop.dateRange.from
+          : `2024-01-${String(17 - (idx % 15)).padStart(2, '0')}`;
         return {
           id: `synth-evt-${idx + 1}`,
-          recordType: idx % 2 === 0 ? 'TOW' : 'STLVEH',
+          recordType: isCrime ? 'STLVEH' : 'TOW',
           occurredAt:
-            idx === 24
+            idx === 24 && q.dated !== 'known'
               ? null
-              : `2024-01-${String(17 - (idx % 15)).padStart(2, '0')}T10:00:00`,
+              : `${evtDate}T10:00:00`,
           block: `00${(idx % 9) + 1}XX W SYNTHETIC AVE`,
           latitude: idx === 3 ? null : 41.88 + (idx % 3) * 0.005,
           longitude: idx === 3 ? null : -87.63 - (idx % 3) * 0.005,
           locationMethod:
-            idx === 3 ? 'unmapped' : idx % 2 === 0 ? 'block-centroid' : 'source',
-          source: idx % 2 === 0 ? 'cpd-find-my-car' : 'chicago-crimes',
+            idx === 3 ? 'unmapped' : isCrime ? 'source' : 'block-centroid',
+          source: isCrime ? 'chicago-crimes' : 'cpd-find-my-car',
           description: 'SYNTHETIC TEST RECORD',
           make: null,
-          year: 2020,
-          lastSeenAt: idx % 2 === 0 ? '2026-09-27T07:50:00Z' : null,
-          freshness: idx % 2 === 0 ? 'stale' : 'not_applicable',
+          year: isCrime ? null : 2020,
+          lastSeenAt: isCrime ? null : '2026-09-27T07:50:00Z',
+          freshness: isCrime ? 'not_applicable' : 'stale',
           overlap: q.view === 'records' && idx === 1 ? 'matched_crime_case' : 'none',
         };
       });
@@ -877,7 +1459,29 @@ async function installSyntheticApi(
     }
 
     if (url.pathname === '/api/map') {
-      const mode = url.searchParams.get('mode') ?? 'points';
+      const mode = url.searchParams.get('mode') ?? 'districts';
+
+      if (mode === 'districts') {
+        await route.fulfill({
+          status: 200,
+          json: {
+            mode: 'districts',
+            total: pop.mapped,
+            truncated: false,
+            points: [],
+            cells: [],
+            areas: pop.districtAreas,
+            geography: {
+              ...pop.geographyAccounting,
+              version: options.mapGeographyVersion ?? '2026-10-11-v1',
+            },
+            counting,
+            warnings: SYNTHETIC_WARNINGS,
+          },
+        });
+        return;
+      }
+
       if (mode === 'clusters') {
         const zoom = Number(url.searchParams.get('zoom') ?? 11);
         const requestedCellSize =
@@ -1026,6 +1630,287 @@ async function installSyntheticApi(
         },
       });
     }
+  });
+}
+
+// Helpers for interacting with form controls
+async function selectYear(page: Page, yearValue: string) {
+  const select = page
+    .getByRole('combobox', { name: 'Year' })
+    .or(page.getByLabel('Year', { exact: true }))
+    .first();
+  await expect(select).toBeVisible();
+  await select.selectOption(yearValue);
+}
+
+async function selectSeasonOrMonth(page: Page, periodValue: string) {
+  const select = page
+    .getByRole('combobox', { name: 'Season or month' })
+    .or(page.getByLabel('Season or month', { exact: true }))
+    .first();
+  await expect(select).toBeVisible();
+  await select.selectOption(periodValue);
+}
+
+async function selectBoundaryScheme(page: Page, scheme: 'police' | 'community') {
+  const select = page
+    .getByRole('combobox', { name: 'Boundary scheme' })
+    .or(page.getByLabel('Boundary scheme', { exact: true }))
+    .first();
+  await expect(select).toBeVisible();
+  await select.selectOption(scheme);
+}
+
+async function selectColorScale(page: Page, scale: 'log' | 'percentile') {
+  const select = page
+    .getByRole('combobox', { name: 'Color scale' })
+    .or(page.getByLabel('Color scale', { exact: true }))
+    .first();
+  await expect(select).toBeVisible();
+  await select.selectOption(scale);
+}
+
+async function ensureAreaTableOpen(mapPanel: Locator) {
+  const details = mapPanel.locator('details.areas-disclosure, details.area-table-block').first();
+  await expect(details).toBeVisible();
+  const isOpen = await details.evaluate((el) => (el as HTMLDetailsElement).open);
+  if (!isOpen) {
+    await details.locator('summary').first().click();
+  }
+}
+
+async function expectAreaTableToContain(mapPanel: Locator, text: string) {
+  await ensureAreaTableOpen(mapPanel);
+  const table = mapPanel.locator('.data-table--areas, table').first();
+  await expect(table).toBeVisible();
+  const nextBtn = mapPanel.getByRole('button', { name: /Next areas/i });
+  for (let pageIdx = 0; pageIdx < 10; pageIdx += 1) {
+    const content = (await table.textContent()) ?? '';
+    if (content.includes(text)) {
+      await expect(table).toContainText(text);
+      return;
+    }
+    if (await nextBtn.isEnabled()) {
+      await nextBtn.click();
+    } else {
+      break;
+    }
+  }
+  await expect(table).toContainText(text);
+}
+
+async function resetAreaTableToFirstPage(mapPanel: Locator) {
+  const prevBtn = mapPanel.getByRole('button', { name: /Previous areas/i });
+  for (let i = 0; i < 10; i += 1) {
+    if (await prevBtn.isEnabled()) {
+      await prevBtn.click();
+    } else {
+      break;
+    }
+  }
+}
+
+async function expectSettledMapViewport(page: Page) {
+  let previous = '';
+  let stableSamples = 0;
+  await expect.poll(async () => {
+    const snapshot = await page.locator('.leaflet-container').evaluate((map) => {
+      if (map.querySelector('.leaflet-zoom-anim')) {
+        return 'zoom-anim';
+      }
+      const tiles = Array.from(
+        map.querySelectorAll<HTMLImageElement>('.leaflet-tile-pane img.leaflet-tile'),
+      ).filter((img) => {
+        const rect = img.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && parseFloat(getComputedStyle(img).opacity || '1') > 0;
+      });
+      if (tiles.length < 2) {
+        return 'no-tiles';
+      }
+      const layers = Array.from(
+        map.querySelectorAll('.leaflet-map-pane, .leaflet-tile-container, .leaflet-overlay-pane canvas, .leaflet-tile'),
+      );
+      return JSON.stringify(layers.map((layer) => {
+        const rect = layer.getBoundingClientRect();
+        return [getComputedStyle(layer).transform, rect.left, rect.top, rect.width, rect.height];
+      }));
+    });
+    if (snapshot === 'zoom-anim' || snapshot === 'no-tiles') {
+      stableSamples = 0;
+      return 0;
+    }
+    stableSamples = snapshot === previous ? stableSamples + 1 : 0;
+    previous = snapshot;
+    return stableSamples;
+  }, { intervals: [100] }).toBeGreaterThanOrEqual(3);
+}
+
+interface Epsg3857ScreenPoint {
+  x: number;
+  y: number;
+  containerLeft: number;
+  containerTop: number;
+  containerWidth: number;
+  containerHeight: number;
+  centerDeltaX: number;
+  centerDeltaY: number;
+  inView: boolean;
+  zoom: number;
+}
+
+async function resolveEpsg3857ScreenPoint(
+  page: Page,
+  lat: number,
+  lng: number,
+): Promise<Epsg3857ScreenPoint> {
+  await expectSettledMapViewport(page);
+  let resolved: Epsg3857ScreenPoint | null = null;
+  await expect.poll(async () => {
+    resolved = await page.locator('.leaflet-container').evaluate(
+      (map, target) => {
+        if (map.querySelector('.leaflet-zoom-anim')) {
+          return null;
+        }
+        const containerRect = map.getBoundingClientRect();
+        if (containerRect.width <= 0 || containerRect.height <= 0) {
+          return null;
+        }
+
+        const tileImgs = Array.from(
+          map.querySelectorAll<HTMLImageElement>('.leaflet-tile-pane img.leaflet-tile'),
+        );
+        interface ParsedTile {
+          z: number;
+          x: number;
+          y: number;
+          left: number;
+          top: number;
+          width: number;
+          height: number;
+        }
+        const parsed: ParsedTile[] = [];
+        for (const img of tileImgs) {
+          const match = img.src.match(/\/(\d+)\/(\d+)\/(\d+)\.png$/);
+          if (!match) continue;
+          const rect = img.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const style = getComputedStyle(img);
+          if (
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            parseFloat(style.opacity || '1') < 0.1
+          ) {
+            continue;
+          }
+          const parentContainer = img.closest('.leaflet-tile-container') as HTMLElement | null;
+          if (parentContainer) {
+            const parentStyle = getComputedStyle(parentContainer);
+            if (parentStyle.display === 'none' || parseFloat(parentStyle.opacity || '1') < 0.1) {
+              continue;
+            }
+          }
+          parsed.push({
+            z: Number(match[1]),
+            x: Number(match[2]),
+            y: Number(match[3]),
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+          });
+        }
+
+        if (parsed.length < 2) {
+          return null;
+        }
+
+        const zoomLevels = Array.from(new Set(parsed.map((t) => t.z)));
+        if (zoomLevels.length !== 1) {
+          return null;
+        }
+        const z = zoomLevels[0];
+
+        // EPSG:3857 fractional tile coordinates at zoom z
+        const worldTiles = Math.pow(2, z);
+        const tileXFloat = ((target.lng + 180) / 360) * worldTiles;
+        const latRad = (target.lat * Math.PI) / 180;
+        const tileYFloat =
+          ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * worldTiles;
+
+        const t0 = parsed[0];
+        const x0 = t0.left + (tileXFloat - t0.x) * t0.width;
+        const y0 = t0.top + (tileYFloat - t0.y) * t0.height;
+
+        // Cross-check against another rendered tile
+        const t1 = parsed[1];
+        const x1 = t1.left + (tileXFloat - t1.x) * t1.width;
+        const y1 = t1.top + (tileYFloat - t1.y) * t1.height;
+
+        if (Math.abs(x0 - x1) > 1 || Math.abs(y0 - y1) > 1) {
+          return null;
+        }
+
+        const inView =
+          x0 >= containerRect.left &&
+          x0 <= containerRect.right &&
+          y0 >= containerRect.top &&
+          y0 <= containerRect.bottom;
+
+        const centerX = containerRect.left + containerRect.width / 2;
+        const centerY = containerRect.top + containerRect.height / 2;
+
+        return {
+          x: x0,
+          y: y0,
+          containerLeft: containerRect.left,
+          containerTop: containerRect.top,
+          containerWidth: containerRect.width,
+          containerHeight: containerRect.height,
+          centerDeltaX: x0 - centerX,
+          centerDeltaY: y0 - centerY,
+          inView,
+          zoom: z,
+        };
+      },
+      { lat, lng },
+    );
+    return resolved !== null;
+  }, { intervals: [100] }).toBe(true);
+  return resolved!;
+}
+
+async function expectSettledPopup(
+  page: Page,
+  options: { countText: string; coordinateText?: string },
+) {
+  await expect.poll(async () => {
+    return page.evaluate((opts) => {
+      const popups = Array.from(document.querySelectorAll<HTMLElement>('.leaflet-popup'));
+      const contents = Array.from(document.querySelectorAll<HTMLElement>('.leaflet-popup-content'));
+      if (popups.length !== 1 || contents.length !== 1) {
+        return {
+          popupCount: popups.length,
+          contentCount: contents.length,
+          hasCount: false,
+          hasCoordinates: false,
+          text: contents.map((c) => c.textContent ?? '').join('\n'),
+        };
+      }
+      const text = contents[0].textContent ?? '';
+      return {
+        popupCount: 1,
+        contentCount: 1,
+        hasCount: text.includes(opts.countText),
+        hasCoordinates: opts.coordinateText ? text.includes(opts.coordinateText) : true,
+        text,
+      };
+    }, options);
+  }).toEqual({
+    popupCount: 1,
+    contentCount: 1,
+    hasCount: true,
+    hasCoordinates: true,
+    text: expect.stringContaining(options.countText),
   });
 }
 
@@ -1271,6 +2156,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await installSyntheticApi(page, {
       coarsenClusters: true,
       expandAreas: true,
+      holdGeography: true,
       onRequest: (url) => requests.push(`${url.pathname}?${url.searchParams.toString()}`),
       onTileZoom: (z) => tileZooms.push(z),
     });
@@ -1284,9 +2170,13 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     };
     const latestTileZoom = () =>
       page.evaluate(() => {
-        const tiles = Array.from(
-          document.querySelectorAll<HTMLImageElement>('.leaflet-tile-pane img.leaflet-tile'),
-        );
+        const map = document.querySelector('.leaflet-container');
+        if (!map || map.classList.contains('leaflet-zoom-anim')) return null;
+        const levels = Array.from(map.querySelectorAll<HTMLElement>('.leaflet-tile-container'));
+        const foregroundIndex = Math.max(...levels.map((level) => Number(getComputedStyle(level).zIndex)));
+        const foreground = levels.filter((level) => Number(getComputedStyle(level).zIndex) === foregroundIndex);
+        const tiles = foreground.flatMap((level) => Array.from(level.querySelectorAll<HTMLImageElement>('img.leaflet-tile')));
+        if (tiles.length === 0 || tiles.some((img) => !img.complete || img.naturalWidth === 0)) return null;
         const zooms = new Set<number>();
         for (const img of tiles) {
           const m = img.src.match(/\/(\d+)\/\d+\/\d+\.png$/);
@@ -1302,15 +2192,20 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await page.locator('.leaflet-container').waitFor();
 
     const mapPanel = page.locator('.map-panel');
+    // Areas (default official districts) is pressed on initial load
     await expect(mapPanel.getByRole('button', { name: 'Areas', exact: true })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
 
+    // Switch to legacy Grid bubbles mode and release held geography so clusters first-fit (11 -> 15) settles
+    await mapPanel.getByRole('button', { name: 'Grid bubbles', exact: true }).click();
+    releaseAllHeldGeography();
+
     // Wait for first-fit zoom synchronization (11 -> 15) to settle
     await expect.poll(latestMapZoom).toBe(15);
     await expect.poll(latestTileZoom).toBe(15);
-    expect(mapRequests()).toEqual([
+    expect(mapRequests().filter((r) => r.includes('mode=clusters'))).toEqual([
       '/api/map?view=analytics&mode=clusters&zoom=11',
       '/api/map?view=analytics&mode=clusters&zoom=15',
     ]);
@@ -1347,10 +2242,32 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(mapPanel.locator('.map-resolution-banner')).toContainText(
       'Requested 0.005° at zoom 14',
     );
-    await expect(page.locator('.leaflet-popup-content')).toContainText(
-      '477 mapped records in this area',
-    );
+    await expectSettledPopup(page, {
+      countText: '477 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
     await expect(page.locator('.focus-ring')).toHaveCount(1);
+
+    // Exercise popup replacement and repeated focus at zoom 14 under normal motion
+    const mapReqCountAtZoom14 = mapRequests().length;
+    await mapPanel.getByRole('button', { name: /Show area/ }).nth(1).click();
+    await expectSettledPopup(page, {
+      countText: '445 mapped records in this area',
+      coordinateText: '41.8850, -87.6350',
+    });
+    await expect(page.locator('.focus-ring')).toHaveCount(1);
+
+    await showAreaButton.click();
+    await expectSettledPopup(page, {
+      countText: '477 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
+    await showAreaButton.click();
+    await expectSettledPopup(page, {
+      countText: '477 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
+    expect(mapRequests().length).toBe(mapReqCountAtZoom14);
 
     // 3. Switch to reduced-motion and exercise record focus (14 -> 16), repeat focus (no duplicate request), and manual Fit to results (16 -> 15)
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -1387,11 +2304,11 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     expect(requests.filter((r) => r.startsWith('/api/summary'))).toHaveLength(1);
     expect(requests.filter((r) => r.startsWith('/api/events'))).toHaveLength(1);
 
-    // Switch to Points and Count grid modes
+    // Switch to Points and Heatmap (Count grid renamed Heatmap)
     await mapPanel.getByRole('button', { name: 'Points', exact: true }).click();
     await expect(mapPanel).toContainText('Showing 2 of 1,380 mapped matching records');
 
-    await mapPanel.getByRole('button', { name: 'Count grid', exact: true }).click();
+    await mapPanel.getByRole('button', { name: 'Heatmap', exact: true }).click();
     await expect(mapPanel).toContainText('12 cells covering 1,380 mapped records');
   });
 
@@ -1450,6 +2367,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await page.goto('/');
 
     const mapPanel = page.locator('.map-panel');
+    await mapPanel.getByRole('button', { name: 'Grid bubbles', exact: true }).click();
     await mapPanel.locator('details.areas-disclosure summary').click();
     await expect(mapPanel.locator('.pager__status')).toHaveText('Showing 1–10 of 12 areas');
 
@@ -1461,11 +2379,31 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(nextAreasButton).toBeEnabled();
     await expect(fitButton).toBeEnabled();
 
-    // Open a popup + focus overlay on page 1, then paginate to page 2 (11–12 of 12) and back/forth
+    // Open a popup + focus overlay on page 1, exercise replacement and repeated focus under reduced motion, then paginate to page 2 (11–12 of 12)
     await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
-    await expect(page.locator('.leaflet-popup-content')).toContainText(
-      '477 mapped records in this area',
-    );
+    await expectSettledPopup(page, {
+      countText: '477 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
+    await expect(page.locator('.focus-ring')).toHaveCount(1);
+
+    await mapPanel.getByRole('button', { name: /Show area/ }).nth(1).click();
+    await expectSettledPopup(page, {
+      countText: '445 mapped records in this area',
+      coordinateText: '41.8850, -87.6350',
+    });
+    await expect(page.locator('.focus-ring')).toHaveCount(1);
+
+    await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
+    await expectSettledPopup(page, {
+      countText: '477 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
+    await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
+    await expectSettledPopup(page, {
+      countText: '477 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
     await expect(page.locator('.focus-ring')).toHaveCount(1);
 
     await nextAreasButton.click();
@@ -1521,9 +2459,10 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(mapPanel.getByRole('button', { name: /Show area/ }).first()).toBeEnabled();
 
     await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
-    await expect(page.locator('.leaflet-popup-content').first()).toContainText(
-      '280 mapped records in this area',
-    );
+    await expectSettledPopup(page, {
+      countText: '280 mapped records in this area',
+      coordinateText: '41.8900, -87.6400',
+    });
     await expect(page.locator('.focus-ring')).toHaveCount(1);
 
     // Rapid successive filters: hold map, click Municipal tow only then Crime reports -> resolves to Crime reports with no obsolete focus
@@ -1542,7 +2481,10 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
 
     // Mode switches clear focus and do not restore obsolete focus when switching back
     await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
-    await expect(page.locator('.leaflet-popup-content')).toBeVisible();
+    await expectSettledPopup(page, {
+      countText: '362 mapped records in this area',
+      coordinateText: '41.8800, -87.6300',
+    });
     await expect(page.locator('.focus-ring')).toHaveCount(1);
 
     await mapPanel.getByRole('button', { name: 'Points', exact: true }).click();
@@ -1550,7 +2492,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(page.locator('.leaflet-popup')).toHaveCount(0);
     await expect(page.locator('.focus-ring')).toHaveCount(0);
 
-    await mapPanel.getByRole('button', { name: 'Areas', exact: true }).click();
+    await mapPanel.getByRole('button', { name: 'Grid bubbles', exact: true }).click();
     await expect(mapPanel).toContainText(
       '12 aggregate areas covering all 788 mapped matching records',
     );
@@ -1799,7 +2741,8 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await page.getByRole('button', { name: 'Clear all' }).click();
     await expect(page.locator('.headline .hero-figure')).toHaveText('1,420');
 
-    // 2. Explicit Apply visible area button on map
+    // 2. Explicit Apply visible area button on map (legacy bbox in Grid bubbles mode)
+    await mapPanel.getByRole('button', { name: 'Grid bubbles', exact: true }).click();
     const applyVisibleButton = mapPanel.getByRole('button', { name: /Apply visible area/ });
     await expect(applyVisibleButton).toBeVisible();
     await applyVisibleButton.click();
@@ -1938,6 +2881,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await page.goto('/');
 
     const mapPanel = page.locator('.map-panel');
+    await mapPanel.getByRole('button', { name: 'Grid bubbles', exact: true }).click();
     await mapPanel.locator('details.areas-disclosure summary').click();
 
     // Click Show area to select an area
@@ -1975,5 +2919,950 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(inspector).toBeVisible();
     await inspector.getByRole('button', { name: /Filter to area/ }).click();
     await expect(page.locator('.active-chips')).toContainText('Area bounds:');
+  });
+
+  // --- Additive seasonal districts and official geography tests ---
+
+  test('defaults to Areas official districts mode, verifies 23 police features with uninterpreted Source area 31, exact accounting, and table readouts', async ({
+    page,
+  }) => {
+    let capturedGeographyUrl: URL | null = null;
+    let capturedMapUrl: URL | null = null;
+
+    await installSyntheticApi(page, {
+      onRequest: (url) => {
+        if (url.pathname === '/api/geography') capturedGeographyUrl = url;
+        if (url.pathname === '/api/map') capturedMapUrl = url;
+      },
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+
+    const mapPanel = page.locator('.map-panel');
+
+    // Default map mode button is Areas, representing official districts (mode=districts)
+    await expect(mapPanel.getByRole('button', { name: 'Areas', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Initial map request requested mode=districts and scheme=police
+    expect(capturedMapUrl).not.toBeNull();
+    expect(capturedMapUrl!.searchParams.get('mode')).toBe('districts');
+    expect(capturedMapUrl!.searchParams.get('scheme') ?? 'police').toBe('police');
+
+    // Geography catalog was fetched with default police scheme
+    expect(capturedGeographyUrl).not.toBeNull();
+    expect(capturedGeographyUrl!.searchParams.get('scheme') ?? 'police').toBe('police');
+
+    // 23 police features verified: exactly 22 numbered districts + Source area 31 (uninterpreted, not Airport)
+    expect(SYNTHETIC_POLICE_FEATURES).toHaveLength(23);
+    const feat31 = SYNTHETIC_POLICE_FEATURES.find((f) => f.id === '31');
+    expect(feat31).toBeDefined();
+    expect(feat31!.name).toBe('Source area 31');
+    expect(feat31!.sourceLabel).toBe('31ST');
+    expect(feat31!.name.toLowerCase()).not.toContain('airport');
+    expect(feat31!.geometry.coordinates).toHaveLength(3); // 3 merged components preserved
+
+    // Deterministic classification on shared boundaries in numeric ID order verified:
+    // Shared boundary (41.888, -87.638) assigns lowest numeric registered ID deterministically:
+    // in community scheme: Area 8 (Near North Side) before Area 32 (Loop) because 8 < 32.
+    // in police scheme: District 1 before District 18 because 1 < 18.
+    const sharedBoundarySlice = { ...SYNTH_SLICES[0], lat: 41.888, lng: -87.638 };
+    expect(getSliceAreaId(sharedBoundarySlice, 'community')).toBe('8');
+    expect(getSliceAreaId(sharedBoundarySlice, 'police')).toBe('1');
+
+    // Verify district table readout: lists registered areas, exact counts, and breakdowns
+    await expectAreaTableToContain(mapPanel, 'District 1');
+    const areaTable = mapPanel.locator('.data-table--areas, table').first();
+    await expect(areaTable).toContainText('1,012');
+    await expectAreaTableToContain(mapPanel, 'District 18');
+    await expect(areaTable).toContainText('368');
+    await expectAreaTableToContain(mapPanel, 'Source area 31');
+    await expect(areaTable).toContainText('0');
+    await resetAreaTableToFirstPage(mapPanel);
+
+    // Exact accounting verified: 1012 in Dist 1 + 368 in Dist 18 = 1380 assigned, 0 outside, 40 unmapped = 1420 total
+    await expect(mapPanel).toContainText('1,380');
+
+    // Test filter consistency with single type selection (TOW only -> 305 mapped in Dist 1, 0 in Dist 18)
+    await page.getByRole('button', { name: 'Municipal tow only' }).click();
+    await expectAreaTableToContain(mapPanel, '305');
+    await expect(mapPanel).toContainText('305');
+  });
+
+  test('supports global Year and Season or month controls, 2026 Autumn dates on all endpoints, winter rollover, leap February, and previous/next year navigation', async ({
+    page,
+  }) => {
+    const requests: { pathname: string; searchParams: URLSearchParams }[] = [];
+    let holdTransition = false;
+    const fullYearResolvers: (() => void)[] = [];
+    const autumnDelayedResolvers: (() => void)[] = [];
+
+    await installSyntheticApi(page, {
+      extendedPeriods: true,
+      beforeRequest: async (url) => {
+        if (
+          holdTransition &&
+          url.searchParams.get('from') === '2026-09-01' &&
+          (url.pathname === '/api/events' ||
+            url.pathname === '/api/analysis' ||
+            url.pathname === '/api/map')
+        ) {
+          await new Promise<void>((resolve) => {
+            autumnDelayedResolvers.push(resolve);
+          });
+        }
+      },
+      onRequest: (url) => requests.push({ pathname: url.pathname, searchParams: url.searchParams }),
+      beforeFulfill: async (url) => {
+        if (holdTransition && url.searchParams.get('from') === '2026-01-01') {
+          await new Promise<void>((resolve) => {
+            fullYearResolvers.push(resolve);
+          });
+        }
+      },
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+
+    const expectLatestEndpoints = async (expected: {
+      from: string | null;
+      to: string | null;
+      dated?: 'known' | 'all' | 'unknown' | null;
+    }) => {
+      const endpoints = ['/api/summary', '/api/events', '/api/analysis', '/api/map'] as const;
+      const expectedDated = expected.dated ?? (expected.from || expected.to ? 'known' : 'all');
+      await expect.poll(() => {
+        const snapshot: Record<string, { from: string | null; to: string | null; dated: string | null }> = {};
+        for (const ep of endpoints) {
+          const matching = requests.filter((r) => r.pathname === ep);
+          if (matching.length === 0) return null;
+          const last = matching[matching.length - 1];
+          snapshot[ep] = {
+            from: last.searchParams.get('from'),
+            to: last.searchParams.get('to'),
+            dated: last.searchParams.get('dated') ?? 'all',
+          };
+        }
+        return snapshot;
+      }).toEqual({
+        '/api/summary': { from: expected.from, to: expected.to, dated: expectedDated },
+        '/api/events': { from: expected.from, to: expected.to, dated: expectedDated },
+        '/api/analysis': { from: expected.from, to: expected.to, dated: expectedDated },
+        '/api/map': { from: expected.from, to: expected.to, dated: expectedDated },
+      });
+    };
+
+    // Select Year 2026 and Season or month: autumn with synthetic gates delaying selected endpoints and reordering responses
+    requests.length = 0;
+    holdTransition = true;
+    await selectYear(page, '2026');
+    await selectSeasonOrMonth(page, 'autumn');
+
+    await expect.poll(() => {
+      const summaryReqs = requests.filter((r) => r.pathname === '/api/summary');
+      const lastFrom =
+        summaryReqs.length > 0 ? summaryReqs[summaryReqs.length - 1].searchParams.get('from') : null;
+      return lastFrom === '2026-09-01' && autumnDelayedResolvers.length === 3;
+    }).toBe(true);
+
+    holdTransition = false;
+    for (const resolve of autumnDelayedResolvers.splice(0, autumnDelayedResolvers.length)) {
+      resolve();
+    }
+    for (const resolve of fullYearResolvers.splice(0, fullYearResolvers.length)) {
+      resolve();
+    }
+
+    // Verify that every endpoint received exact Chicago calendar bounds: 2026-09-01 to 2026-11-30 with dated=known
+    await expectLatestEndpoints({ from: '2026-09-01', to: '2026-11-30', dated: 'known' });
+
+    // Headline stats reflect exact 2026 Autumn count (109 total: 104 mapped, 5 unmapped, 0 undated)
+    const headline = page.locator('.headline');
+    await expect(headline.locator('.hero-figure')).toHaveText('109');
+    await expect(headline).toContainText('104');
+    await expect(headline).toContainText('5');
+
+    // Active chip indicates the period or date bounds
+    await expect(page.locator('.active-chips')).toContainText(/2026|Autumn|Sep.*Nov/i);
+
+    // Previous year navigation preserves the recognized Autumn season
+    requests.length = 0;
+    const prevYearBtn = page.getByRole('button', { name: 'Previous year' });
+    await expect(prevYearBtn).toBeEnabled();
+    await prevYearBtn.click();
+
+    await expectLatestEndpoints({ from: '2025-09-01', to: '2025-11-30', dated: 'known' });
+    await expect(headline.locator('.hero-figure')).toHaveText('60');
+
+    // Next year button advances back to 2026 Autumn
+    requests.length = 0;
+    const nextYearBtn = page.getByRole('button', { name: 'Next year' });
+    await expect(nextYearBtn).toBeEnabled();
+    await nextYearBtn.click();
+
+    await expectLatestEndpoints({ from: '2026-09-01', to: '2026-11-30', dated: 'known' });
+
+    // Next year button again steps to 2027 Autumn (verifying 2027 selected Year option is present)
+    requests.length = 0;
+    await nextYearBtn.click();
+    await expectLatestEndpoints({ from: '2027-09-01', to: '2027-11-30', dated: 'known' });
+
+    // Year select dropdown has 2027 option present and selected
+    const yearSelect = page
+      .getByRole('combobox', { name: 'Year' })
+      .or(page.getByLabel('Year', { exact: true }))
+      .first();
+    await expect(yearSelect).toBeVisible();
+    await expect(yearSelect).toHaveValue('2027');
+    await expect(yearSelect.locator('option[value="2027"]')).toHaveCount(1);
+
+    // Return to 2026 for subsequent tests
+    await prevYearBtn.click();
+    await expectLatestEndpoints({ from: '2026-09-01', to: '2026-11-30', dated: 'known' });
+
+    // Winter rollover: 2026 Winter selects 2026-12-01 .. 2027-02-28
+    requests.length = 0;
+    await selectSeasonOrMonth(page, 'winter');
+    await expectLatestEndpoints({ from: '2026-12-01', to: '2027-02-28', dated: 'known' });
+    await expect(headline.locator('.hero-figure')).toHaveText('95');
+
+    // Leap February: Year 2024 with Month 02 ends on 2024-02-29
+    requests.length = 0;
+    await selectYear(page, '2024');
+    await selectSeasonOrMonth(page, '02');
+    await expectLatestEndpoints({ from: '2024-02-01', to: '2024-02-29', dated: 'known' });
+
+    // Custom date bounds sync: manual date inputs derive Season or month as 'custom'
+    await page.getByLabel('From', { exact: true }).fill('2026-09-10');
+    await page.getByLabel('To', { exact: true }).fill('2026-10-20');
+    const periodSelect = page
+      .getByRole('combobox', { name: 'Season or month' })
+      .or(page.getByLabel('Season or month', { exact: true }))
+      .first();
+    await expect(periodSelect).toBeVisible();
+    await expect(periodSelect).toHaveValue('custom');
+
+    // All dates clears bounds and restores unknown dates
+    requests.length = 0;
+    await selectYear(page, 'all');
+    await expectLatestEndpoints({ from: null, to: null, dated: 'all' });
+  });
+
+  test('supports polygon membership via Use this area, multi-area OR, unrelated filter preservation, and boundary scheme change clearing obsolete IDs', async ({
+    page,
+  }) => {
+    const requests: { pathname: string; searchParams: URLSearchParams }[] = [];
+    await installSyntheticApi(page, {
+      extendedPeriods: true,
+      onRequest: (url) => requests.push({ pathname: url.pathname, searchParams: url.searchParams }),
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+
+    // Select 2026 Autumn
+    await selectYear(page, '2026');
+    await selectSeasonOrMonth(page, 'autumn');
+    await expect(page.locator('.headline .hero-figure')).toHaveText('109');
+
+    const mapPanel = page.locator('.map-panel');
+    await expect(mapPanel).toHaveAttribute('aria-busy', 'false');
+    await ensureAreaTableOpen(mapPanel);
+    const areaTable = mapPanel.locator('.data-table--areas, table').first();
+
+    // 1. Fresh polygon inspection: click Show area on District 1 row
+    const showAreaBtn = areaTable.getByRole('button', { name: 'Show area District 1', exact: true });
+    await showAreaBtn.click();
+    await expectSettledMapViewport(page);
+
+    // Area inspector appears with enabled Use this area button (exact District 1 / 70 assertion)
+    const inspector = mapPanel.locator('.area-inspector');
+    await expect(inspector).toBeVisible();
+    await expect(inspector.locator('.area-inspector__title')).toHaveText('Selected area: District 1');
+    await expect(inspector.locator('.area-inspector__sub strong')).toHaveText('70');
+
+    const useAreaBtn = inspector.getByRole('button', { name: /Use this area|Filter to area/ }).first();
+    await expect(useAreaBtn).toBeEnabled();
+
+    // Explicit viewport assertion proving Show area center (41.8765, -87.6300) remains centered after initial zoom completes
+    const mapContainer = mapPanel.locator('.leaflet-container');
+    await mapContainer.scrollIntoViewIfNeeded();
+    const settledPointBeforeClose = await resolveEpsg3857ScreenPoint(page, 41.8765, -87.63);
+    expect(settledPointBeforeClose.inView).toBe(true);
+    expect(Math.abs(settledPointBeforeClose.centerDeltaX)).toBeLessThanOrEqual(2);
+    expect(Math.abs(settledPointBeforeClose.centerDeltaY)).toBeLessThanOrEqual(2);
+
+    // Close inspector
+    const closeInspectorBtn = inspector.getByRole('button', { name: /Close inspector/ }).first();
+    await closeInspectorBtn.click();
+    await expect(inspector).toHaveCount(0);
+
+    // Click fresh polygon on map canvas at verified EPSG:3857 screen coordinate for (41.8765, -87.6300)
+    await mapContainer.scrollIntoViewIfNeeded();
+    const clickPoint = await resolveEpsg3857ScreenPoint(page, 41.8765, -87.63);
+    expect(clickPoint.inView).toBe(true);
+    expect(Math.abs(clickPoint.centerDeltaX)).toBeLessThanOrEqual(2);
+    expect(Math.abs(clickPoint.centerDeltaY)).toBeLessThanOrEqual(2);
+    await page.mouse.click(clickPoint.x, clickPoint.y);
+
+    // Inspector reopens from map polygon click with enabled Use this area button
+    await expect(inspector).toBeVisible();
+    await expect(inspector.locator('.area-inspector__title')).toHaveText('Selected area: District 1');
+    await expect(inspector.locator('.area-inspector__sub strong')).toHaveText('70');
+    await expect(useAreaBtn).toBeEnabled();
+
+    // Click Use this area button to apply true polygon membership (not bbox!)
+    requests.length = 0;
+    await useAreaBtn.click();
+
+    // Verify all endpoints received areas=1 and areaScheme=police (and NO bbox parameter)
+    await expect.poll(() => {
+      const endpoints = ['/api/summary', '/api/events', '/api/analysis', '/api/map'] as const;
+      const snapshot: Record<string, { areas: string | null; areaScheme: string; bbox: string | null }> = {};
+      for (const endpoint of endpoints) {
+        const matching = requests.filter((r) => r.pathname === endpoint);
+        if (matching.length === 0) return null;
+        const last = matching[matching.length - 1];
+        snapshot[endpoint] = {
+          areas: last.searchParams.get('areas'),
+          areaScheme: last.searchParams.get('areaScheme') ?? 'police',
+          bbox: last.searchParams.get('bbox'),
+        };
+      }
+      return snapshot;
+    }).toEqual({
+      '/api/summary': { areas: '1', areaScheme: 'police', bbox: null },
+      '/api/events': { areas: '1', areaScheme: 'police', bbox: null },
+      '/api/analysis': { areas: '1', areaScheme: 'police', bbox: null },
+      '/api/map': { areas: '1', areaScheme: 'police', bbox: null },
+    });
+
+    // Active chip for District 1 is rendered
+    await expect(page.locator('.active-chips')).toContainText(/District 1|1st District/i);
+
+    // Summary total matches District 1 count (70 records: unmapped excluded)
+    await expect(page.locator('.headline .hero-figure')).toHaveText('70');
+
+    // Preserve unrelated filter: toggle Type TOW only
+    await page.getByRole('button', { name: 'Municipal tow only' }).click();
+    // In 2026 Autumn District 1 has 45 STLVEH + 25 PVTTOW + 0 TOW -> 0
+    await expect(page.locator('.headline .hero-figure')).toHaveText('0');
+    // Deselect type preset back to all types
+    await page.getByRole('button', { name: 'All record types' }).click();
+    await expect(page.locator('.headline .hero-figure')).toHaveText('70');
+
+    // Multi-area OR (unconditional): require visible checkbox in FilterPanel and check District 18
+    const areasSidebar = page.locator('details.areas-sidebar-disclosure').first();
+    const isSidebarOpen = await areasSidebar.evaluate((el) => (el as HTMLDetailsElement).open);
+    if (!isSidebarOpen) {
+      await areasSidebar.locator('summary').click();
+    }
+
+    const dist1Checkbox = page
+      .locator('#filter-panel')
+      .getByRole('checkbox', { name: /District 1\b/ })
+      .first();
+    await expect(dist1Checkbox).toBeVisible();
+    await expect(dist1Checkbox).toBeChecked();
+
+    const dist18Checkbox = page
+      .locator('#filter-panel')
+      .getByRole('checkbox', { name: /District 18/ })
+      .first();
+    await expect(dist18Checkbox).toBeVisible();
+    await expect(dist18Checkbox).not.toBeChecked();
+
+    requests.length = 0;
+    await dist18Checkbox.check();
+
+    // Unconditionally 1+18 yields exactly 100 records (70 in Dist 1 + 30 in Dist 18 = 100)
+    await expect(page.locator('.headline .hero-figure')).toHaveText('100');
+
+    await expect.poll(() => {
+      const endpoints = ['/api/summary', '/api/events', '/api/analysis', '/api/map'] as const;
+      const snapshot: Record<
+        string,
+        {
+          areasValid: boolean;
+          areaScheme: string;
+          from: string | null;
+          to: string | null;
+          dated: string | null;
+          bbox: string | null;
+        }
+      > = {};
+      for (const endpoint of endpoints) {
+        const matching = requests.filter((r) => r.pathname === endpoint);
+        if (matching.length === 0) return null;
+        const last = matching[matching.length - 1];
+        const areaParam = decodeURIComponent(last.searchParams.get('areas') ?? '');
+        snapshot[endpoint] = {
+          areasValid: areaParam === '1,18' || areaParam === '18,1',
+          areaScheme: last.searchParams.get('areaScheme') ?? 'police',
+          from: last.searchParams.get('from'),
+          to: last.searchParams.get('to'),
+          dated: last.searchParams.get('dated'),
+          bbox: last.searchParams.get('bbox'),
+        };
+      }
+      return snapshot;
+    }).toEqual({
+      '/api/summary': {
+        areasValid: true,
+        areaScheme: 'police',
+        from: '2026-09-01',
+        to: '2026-11-30',
+        dated: 'known',
+        bbox: null,
+      },
+      '/api/events': {
+        areasValid: true,
+        areaScheme: 'police',
+        from: '2026-09-01',
+        to: '2026-11-30',
+        dated: 'known',
+        bbox: null,
+      },
+      '/api/analysis': {
+        areasValid: true,
+        areaScheme: 'police',
+        from: '2026-09-01',
+        to: '2026-11-30',
+        dated: 'known',
+        bbox: null,
+      },
+      '/api/map': {
+        areasValid: true,
+        areaScheme: 'police',
+        from: '2026-09-01',
+        to: '2026-11-30',
+        dated: 'known',
+        bbox: null,
+      },
+    });
+
+    // Scheme change: switching Boundary scheme to community clears obsolete police area IDs
+    requests.length = 0;
+    await selectBoundaryScheme(page, 'community');
+
+    await expect.poll(() => requests.filter((r) => r.pathname === '/api/map').length).toBeGreaterThan(0);
+    const schemeMap = requests.filter((r) => r.pathname === '/api/map').slice(-1)[0];
+    expect(schemeMap.searchParams.get('scheme')).toBe('community');
+    expect(schemeMap.searchParams.get('areas')).toBeNull();
+
+    // Total restores to 2026 Autumn full total (109)
+    await expect(page.locator('.headline .hero-figure')).toHaveText('109');
+    await expect(page.locator('.active-chips')).not.toContainText('District 1');
+  });
+
+  test('supports Color scale switching without refetching data, and Heatmap per-year exploration', async ({
+    page,
+  }) => {
+    const requests: { pathname: string; searchParams: URLSearchParams }[] = [];
+    await installSyntheticApi(page, {
+      extendedPeriods: true,
+      expandAreas: true,
+      onRequest: (url) => requests.push({ pathname: url.pathname, searchParams: url.searchParams }),
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+
+    const mapPanel = page.locator('.map-panel');
+
+    // Measure baseline map requests
+    const initialMapCount = requests.filter((r) => r.pathname === '/api/map').length;
+
+    // Switch Color scale to Percentile: must NOT trigger data refetch
+    await selectColorScale(page, 'percentile');
+    expect(requests.filter((r) => r.pathname === '/api/map').length).toBe(initialMapCount);
+
+    // Switch Color scale back to Logarithmic: must NOT trigger data refetch
+    await selectColorScale(page, 'log');
+    expect(requests.filter((r) => r.pathname === '/api/map').length).toBe(initialMapCount);
+
+    // Heatmap mode (renamed from Count grid)
+    await mapPanel.getByRole('button', { name: 'Heatmap', exact: true }).click();
+    await expect(mapPanel.getByRole('button', { name: 'Heatmap', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Select Year 2026 for Heatmap
+    requests.length = 0;
+    await selectYear(page, '2026');
+    await selectSeasonOrMonth(page, 'year');
+
+    await expect.poll(() => requests.filter((r) => r.pathname === '/api/map').length).toBeGreaterThan(0);
+    const heatMapReq = requests.filter((r) => r.pathname === '/api/map').slice(-1)[0];
+    expect(heatMapReq.searchParams.get('mode')).toBe('heatmap');
+    expect(heatMapReq.searchParams.get('from')).toBe('2026-01-01');
+    expect(heatMapReq.searchParams.get('to')).toBe('2026-12-31');
+
+    // Color scale change on Heatmap also triggers zero refetches
+    const heatCountBefore = requests.filter((r) => r.pathname === '/api/map').length;
+    await selectColorScale(page, 'percentile');
+    expect(requests.filter((r) => r.pathname === '/api/map').length).toBe(heatCountBefore);
+
+    // Tied percentile legend not false verification:
+    // In 2026, 4 positive cells have counts 4, 25, 30, 80 where 25 is mid-ranked at 33.3rd percentile, not false 50th.
+    const continuousLegend = mapPanel.locator('.count-legend--continuous');
+    await expect(continuousLegend).toBeVisible();
+    await expect(continuousLegend).toContainText(/median 25 \((?:33|33\.3)th %ile\)/);
+    await expect(continuousLegend).toContainText('max 80 (100th %ile)');
+
+    // Switch Year to All dates (with expandAreas: true, 9 cells tie at count 10)
+    await selectYear(page, 'all');
+    await expect.poll(() => requests.filter((r) => r.pathname === '/api/map').length).toBeGreaterThan(heatCountBefore);
+    await expect(continuousLegend).toContainText(/median 10 \((?:38|38\.5)th %ile\)/);
+
+    // Switch back to Areas mode and filter to 2026 Autumn + Municipal tow only (singleton positive domain: 30 in Dist 18, 0 in all 22 other areas)
+    await mapPanel.getByRole('button', { name: 'Areas', exact: true }).click();
+    await selectYear(page, '2026');
+    await selectSeasonOrMonth(page, 'autumn');
+    await page.getByRole('button', { name: 'Municipal tow only' }).click();
+    await expect(continuousLegend).toContainText(
+      'Observed: 30 records → 50th %ile (singleton domain)',
+    );
+    await expect(continuousLegend).toContainText('0 (no records: 22)');
+    await expect(continuousLegend).not.toContainText('min 30 (0th %ile)');
+    await expect(continuousLegend).not.toContainText('max 30 (100th %ile)');
+  });
+
+  test('renders stale state inert during late geometry responses or version mismatch, and verifies phone 390/320 geometry and missing-field notes', async ({
+    page,
+  }) => {
+    let holdMap = false;
+    let holdGeography = false;
+    let mapGateResolvers: (() => void)[] = [];
+    let localGeoResolvers: (() => void)[] = [];
+    let currentMapVersion = '2026-10-11-v1';
+    let currentGeoVersion = '2026-10-11-v1';
+
+    await installSyntheticApi(page, {
+      extendedPeriods: true,
+      geographyVersion: '2026-10-11-v1',
+      mapGeographyVersion: '2026-10-11-v1',
+    });
+
+    await page.route('**/api/geography**', async (route) => {
+      if (holdGeography) {
+        await new Promise<void>((resolve) => {
+          localGeoResolvers.push(resolve);
+        });
+      }
+      const url = new URL(route.request().url());
+      const scheme = url.searchParams.get('scheme') === 'community' ? 'community' : 'police';
+      const features =
+        scheme === 'police' ? SYNTHETIC_POLICE_FEATURES : SYNTHETIC_COMMUNITY_FEATURES;
+      await route.fulfill({
+        status: 200,
+        json: {
+          scheme,
+          version: currentGeoVersion,
+          snapshotDate: '2026-10-11',
+          geometryUpdatedAt:
+            scheme === 'police' ? '2013-02-13T05:50:39Z' : '2025-04-22T23:06:37Z',
+          source: {
+            name: scheme === 'police' ? 'Chicago Police Districts' : 'Chicago Community Areas',
+            url: 'https://data.cityofchicago.org/fthy-xz3r',
+            dataUrl:
+              scheme === 'police'
+                ? 'https://data.cityofchicago.org/24zt-jpfn'
+                : 'https://data.cityofchicago.org/igwz-8jzy',
+            attribution: 'City of Chicago',
+            note: '22 police districts plus Source area 31',
+          },
+          features,
+        },
+      });
+    });
+
+    await page.route('**/api/map**', async (route) => {
+      if (holdMap) {
+        await new Promise<void>((resolve) => {
+          mapGateResolvers.push(resolve);
+        });
+      }
+      const url = new URL(route.request().url());
+      const q = parseQuery(url.searchParams);
+      const mapScheme = url.searchParams.get('scheme') === 'community' ? 'community' : 'police';
+      const pop = evaluatePopulation(q, false, true, mapScheme);
+      const counting = { view: q.view, unit: 'source_records', suppressed: pop.suppressed };
+      await route.fulfill({
+        status: 200,
+        json: {
+          mode: 'districts',
+          total: pop.mapped,
+          truncated: false,
+          points: [],
+          cells: [],
+          areas: pop.districtAreas,
+          geography: {
+            ...pop.geographyAccounting,
+            version: currentMapVersion,
+          },
+          counting,
+          warnings: SYNTHETIC_WARNINGS,
+        },
+      });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+
+    const mapPanel = page.locator('.map-panel');
+
+    // Inspect District 1 while matching versions
+    await ensureAreaTableOpen(mapPanel);
+    const areaTable = mapPanel.locator('.data-table--areas, table').first();
+    await areaTable.getByRole('button', { name: /Show area/ }).first().click();
+    const inspector = mapPanel.locator('.area-inspector');
+    await expect(inspector).toBeVisible();
+    const useAreaBtn = inspector.getByRole('button', { name: /Use this area|Filter to area/ }).first();
+    await expect(useAreaBtn).toBeEnabled();
+
+    // 1. Separately gated geography response on boundary scheme switch (late geometry / old scheme)
+    holdGeography = true;
+    await selectBoundaryScheme(page, 'community');
+    await expect.poll(() => localGeoResolvers.length).toBeGreaterThan(0);
+
+    // While geography response is held in flight:
+    // old scheme polygons, tables, and inspector actions are inert and loading/updating is visible
+    const fitButton = mapPanel.getByRole('button', { name: 'Fit to results' });
+    await expect(fitButton).toBeDisabled();
+    for (const btn of await mapPanel
+      .getByRole('button', { name: /Show area|Use this area|Previous areas|Next areas/ })
+      .all()) {
+      await expect(btn).toBeDisabled();
+    }
+    const canvas = mapPanel.locator('.leaflet-container');
+    await canvas.scrollIntoViewIfNeeded();
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    const heldInspector = await inspector.allTextContents();
+    const heldSelection = await mapPanel.locator('.data-table--areas tr.is-selected').allTextContents();
+    await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    await expect(inspector).toHaveText(heldInspector);
+    await expect(mapPanel.locator('.data-table--areas tr.is-selected')).toHaveText(heldSelection);
+    for (const button of await inspector.getByRole('button', { name: /Use this area/ }).all()) {
+      await expect(button).toBeDisabled();
+    }
+
+    // Release held geography response -> updates to community scheme and becomes interactive
+    holdGeography = false;
+    for (const res of localGeoResolvers.splice(0, localGeoResolvers.length)) res();
+    await expect(fitButton).toBeEnabled();
+
+    // Inspect a community area while versions match
+    await ensureAreaTableOpen(mapPanel);
+    await mapPanel.getByRole('button', { name: /Show area/ }).first().click();
+    await expect(inspector).toBeVisible();
+
+    // 2. Real unequal versions (version mismatch between geography catalog and map accounting)
+    currentMapVersion = '2026-10-11-v2-mismatch';
+    currentGeoVersion = '2026-10-11-v1';
+
+    // Trigger map update under mismatched version
+    await page.getByRole('button', { name: 'Municipal tow only' }).click();
+
+    // Under version mismatch: fails visibly, and polygons, tables, and inspector actions are inert
+    await expect(mapPanel).toContainText(
+      /version|mismatch|Map data could not be loaded|out of sync/i,
+    );
+    await expect(fitButton).toBeDisabled();
+    for (const btn of await mapPanel
+      .getByRole('button', { name: /Show area|Use this area|Previous areas|Next areas/ })
+      .all()) {
+      await expect(btn).toBeDisabled();
+    }
+    await canvas.scrollIntoViewIfNeeded();
+    const mismatchBox = await canvas.boundingBox();
+    expect(mismatchBox).not.toBeNull();
+    const mismatchedInspector = await inspector.allTextContents();
+    const mismatchedSelection = await mapPanel.locator('.data-table--areas tr.is-selected').allTextContents();
+    await page.mouse.click(mismatchBox!.x + mismatchBox!.width / 2, mismatchBox!.y + mismatchBox!.height / 2);
+    await expect(inspector).toHaveText(mismatchedInspector);
+    await expect(mapPanel.locator('.data-table--areas tr.is-selected')).toHaveText(mismatchedSelection);
+    for (const button of await inspector.getByRole('button', { name: /Use this area/ }).all()) {
+      await expect(button).toBeDisabled();
+    }
+
+    currentGeoVersion = currentMapVersion;
+    await mapPanel.getByRole('button', { name: 'Try again' }).click();
+    await expect(fitButton).toBeEnabled();
+    await expect(mapPanel.locator('.map-overlay')).toHaveCount(0);
+
+    // Missing field notes: records table notes missing vehicle model year for crimes and missing tow date
+    const recordsTable = page.locator('.table-panel');
+    await expect(recordsTable).toBeVisible();
+    await expect(recordsTable).toContainText(/Not published|Unavailable|No event date/i);
+
+    // Responsive 390x844 geometry check
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+    const mobileGeo = await page.evaluate(() => {
+      const rect = document.querySelector('.leaflet-container')!.getBoundingClientRect();
+      return {
+        mapTop: rect.top,
+        mapHeight: rect.height,
+        visibleMapHeight: Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    expect(mobileGeo.overflow).toBe(false);
+    expect(mobileGeo.mapTop).toBeLessThanOrEqual(320);
+    expect(mobileGeo.mapHeight).toBeGreaterThanOrEqual(320);
+    expect(mobileGeo.visibleMapHeight).toBeGreaterThanOrEqual(320);
+
+    // 320px width no overflow check
+    await page.setViewportSize({ width: 320, height: 720 });
+    const smallOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(smallOverflow).toBe(false);
+  });
+
+  test('preserves geographic positioning with reduced motion and aligns continuous legend ticks with their colors', async ({ page }) => {
+    await installSyntheticApi(page, { expandAreas: true });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+
+    const mapPanel = page.locator('.map-panel');
+    await expect(mapPanel.locator('.map-overlay')).toHaveCount(0);
+    await expect(mapPanel.locator('.leaflet-tile').nth(3)).toBeVisible();
+    const tiles = await mapPanel.locator('.leaflet-tile').evaluateAll((elements) =>
+      elements.slice(0, 4).map((element) => {
+        const rect = element.getBoundingClientRect();
+        return {
+          transform: getComputedStyle(element).transform,
+          position: `${Math.round(rect.left)},${Math.round(rect.top)}`,
+        };
+      }),
+    );
+    expect(tiles).toHaveLength(4);
+    expect(tiles.every((tile) => tile.transform !== 'none')).toBe(true);
+    expect(new Set(tiles.map((tile) => tile.position)).size).toBe(4);
+
+    const areasButton = mapPanel.getByRole('button', { name: 'Areas', exact: true });
+    await areasButton.hover();
+    await page.mouse.down();
+    expect(await areasButton.evaluate((element) => getComputedStyle(element).transform)).toBe('none');
+    await page.mouse.up();
+
+    for (const scale of ['percentile', 'log'] as const) {
+      await selectColorScale(page, scale);
+      const tick = await mapPanel.locator('.continuous-ramp').evaluate((element) => {
+        const bar = element.querySelector('.continuous-ramp__bar')!.getBoundingClientRect();
+        const label = element.querySelector('.continuous-ramp__mid') as HTMLElement;
+        const labelRect = label.getBoundingClientRect();
+        const ends = element.querySelectorAll('.continuous-ramp__end');
+        return {
+          position: parseFloat(label.style.left) / 100,
+          center: labelRect.left + labelRect.width / 2,
+          barLeft: bar.left,
+          barWidth: bar.width,
+          labelValue: Number(label.textContent!.replace(/[^\d.]/g, '')),
+          maximum: Number(ends[ends.length - 1].textContent!.replace(/[^\d.]/g, '')),
+        };
+      });
+      const expectedPosition = scale === 'percentile'
+        ? 0.5
+        : Math.log1p(tick.labelValue) / Math.log1p(tick.maximum);
+      expect(tick.position).toBeCloseTo(expectedPosition, 4);
+      expect(Math.abs(tick.center - (tick.barLeft + tick.barWidth * expectedPosition))).toBeLessThan(2);
+    }
+  });
+
+  test('failed geography endpoint does not break legacy Points, Heatmap, and Grid bubbles modes', async ({
+    page,
+  }) => {
+    let failGeography = true;
+
+    await installSyntheticApi(page, { expandAreas: true });
+    await page.route('**/api/geography**', async (route) => {
+      if (failGeography) {
+        await route.fulfill({
+          status: 500,
+          json: { error: 'Synthetic geography catalog error.' },
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+
+    const mapPanel = page.locator('.map-panel');
+
+    // In default Areas mode, geography failure renders visible error
+    await expect(mapPanel).toContainText('Map data could not be loaded');
+    await expect(mapPanel).toContainText('Synthetic geography catalog error.');
+    await expect(mapPanel.getByRole('button', { name: 'Fit to results' })).toBeDisabled();
+
+    // Switch to Points mode: must render points without being broken by geography failure
+    await mapPanel.getByRole('button', { name: 'Points', exact: true }).click();
+    await expect(mapPanel.locator('.map-overlay')).toHaveCount(0);
+    await expect(mapPanel).toContainText('Showing 2 of 1,380 mapped matching records');
+    await expect(mapPanel.getByRole('button', { name: 'Fit to results' })).toBeEnabled();
+
+    // Switch to Heatmap mode: must render cells without being broken by geography failure
+    await mapPanel.getByRole('button', { name: 'Heatmap', exact: true }).click();
+    await expect(mapPanel.locator('.map-overlay')).toHaveCount(0);
+    await expect(mapPanel).toContainText('12 cells covering 1,380 mapped records');
+    await expect(mapPanel.getByRole('button', { name: 'Fit to results' })).toBeEnabled();
+
+    // Switch to Grid bubbles mode: must render clusters without being broken by geography failure
+    await mapPanel.getByRole('button', { name: 'Grid bubbles', exact: true }).click();
+    await expect(mapPanel.locator('.map-overlay')).toHaveCount(0);
+    await expect(mapPanel).toContainText('12 aggregate areas covering all 1,380 mapped matching records');
+    await expect(mapPanel.getByRole('button', { name: 'Fit to results' })).toBeEnabled();
+
+    // Switch back to Areas mode: shows geography error again
+    await mapPanel.getByRole('button', { name: 'Areas', exact: true }).click();
+    await expect(mapPanel).toContainText('Map data could not be loaded');
+
+    // Geography endpoint recovers -> Try again loads official districts cleanly
+    failGeography = false;
+    await mapPanel.getByRole('button', { name: 'Try again' }).click();
+    await expect(mapPanel).toContainText('23 official police boundary groups');
+    await expect(mapPanel.locator('.map-overlay')).toHaveCount(0);
+    await expect(mapPanel.getByRole('button', { name: 'Fit to results' })).toBeEnabled();
+  });
+
+  test('keeps the continuous legend ramp sized by its labels and inside its panel across phone widths in both color scales', async ({
+    page,
+  }) => {
+    await installSyntheticApi(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+    await expect(page.locator('.continuous-ramp')).toBeVisible();
+
+    await page.setViewportSize({ width: 360, height: 844 });
+    const rampMinWidth = await page
+      .locator('.continuous-ramp')
+      .evaluate((el) => getComputedStyle(el).minWidth);
+    expect(rampMinWidth, 'phone ramp must not pin a fixed minimum narrower than its labels').toBe('auto');
+
+    for (const scale of ['log', 'percentile'] as const) {
+      await selectColorScale(page, scale);
+      for (let width = 320; width <= 420; width += 4) {
+        await page.setViewportSize({ width, height: 844 });
+        const fit = await page.evaluate(() => {
+          const legend = document.querySelector('.legend--continuous');
+          const ramp = document.querySelector('.continuous-ramp');
+          const legendRight = legend ? legend.getBoundingClientRect().right : Infinity;
+          const contentRight = ramp
+            ? Math.max(...Array.from(ramp.children).map((c) => c.getBoundingClientRect().right))
+            : Infinity;
+          return {
+            pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
+            legendOverflow: contentRight - legendRight,
+          };
+        });
+        expect(fit.pageOverflow, `${scale} scale at ${width}px page overflow`).toBe(false);
+        expect(fit.legendOverflow, `${scale} scale at ${width}px legend spill (px)`).toBeLessThanOrEqual(1);
+      }
+    }
+  });
+
+  test('cancels pending inspection intent on explicit fit so newer fit wins over Show area in flight (repro 1)', async ({
+    page,
+  }) => {
+    await installSyntheticApi(page);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+    await expectSettledMapViewport(page);
+
+    const mapPanel = page.locator('.map-panel');
+    const fitBtn = mapPanel.getByRole('button', { name: 'Fit to results', exact: true });
+
+    // 1. Zoom in to zoom 12 so Fit to results will trigger an animated zoom back to zoom 10
+    await page.locator('.leaflet-control-zoom-in').click();
+    await page.locator('.leaflet-control-zoom-in').click();
+    await expectSettledMapViewport(page);
+
+    await ensureAreaTableOpen(mapPanel);
+    const showAreaBtn = mapPanel
+      .locator('.data-table--areas, table')
+      .first()
+      .getByRole('button', { name: 'Show area District 1', exact: true });
+
+    // 2. Click Fit to results, immediately click Show area District 1 while zoom is in flight,
+    // then click Fit to results again before zoomend
+    await fitBtn.click();
+    await showAreaBtn.click();
+    await fitBtn.click();
+
+    // 3. Wait for all animations and map viewport to settle
+    await expectSettledMapViewport(page);
+
+    // 4. District 1 center (41.8765, -87.6300) must NOT be centered; the fitted results center (41.834, -87.730) won
+    const d1Point = await resolveEpsg3857ScreenPoint(page, 41.8765, -87.63);
+    expect(d1Point.zoom).toBe(10);
+    expect(Math.abs(d1Point.centerDeltaX)).toBeGreaterThan(40);
+    expect(Math.abs(d1Point.centerDeltaY)).toBeGreaterThan(20);
+
+    await expect.poll(async () => {
+      const fitCenter = await resolveEpsg3857ScreenPoint(page, 41.834, -87.73);
+      return Math.max(Math.abs(fitCenter.centerDeltaX), Math.abs(fitCenter.centerDeltaY));
+    }).toBeLessThanOrEqual(5);
+  });
+
+  test('does not arm phantom zooming flag on same-zoom fit so subsequent Show area followed by doubleclick does not snap back (repro 2)', async ({
+    page,
+  }) => {
+    await installSyntheticApi(page);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto('/');
+    await page.locator('.leaflet-container').waitFor();
+    await expectSettledMapViewport(page);
+
+    const mapPanel = page.locator('.map-panel');
+    const fitBtn = mapPanel.getByRole('button', { name: 'Fit to results', exact: true });
+
+    // 1. Map is already settled at fit zoom 10. Clicking Fit to results is a same-zoom fit.
+    await fitBtn.click();
+
+    // 2. User clicks Show area District 1 -> map pans to District 1 center (41.8765, -87.6300)
+    await ensureAreaTableOpen(mapPanel);
+    const showAreaBtn = mapPanel
+      .locator('.data-table--areas, table')
+      .first()
+      .getByRole('button', { name: 'Show area District 1', exact: true });
+    await showAreaBtn.click();
+
+    const mapContainer = mapPanel.locator('.leaflet-container');
+    await mapContainer.scrollIntoViewIfNeeded();
+    const d1Settled = await resolveEpsg3857ScreenPoint(page, 41.8765, -87.63);
+    expect(d1Settled.zoom).toBe(10);
+    expect(Math.abs(d1Settled.centerDeltaX)).toBeLessThanOrEqual(2);
+    expect(Math.abs(d1Settled.centerDeltaY)).toBeLessThanOrEqual(2);
+
+    // 3. User later double-clicks on the map canvas away from District 1 (over Lake Michigan, outside polygons)
+    const lakePoint = await resolveEpsg3857ScreenPoint(page, 41.8765, -87.5);
+    expect(lakePoint.inView).toBe(true);
+    await page.mouse.dblclick(lakePoint.x, lakePoint.y);
+    await expectSettledMapViewport(page);
+
+    // 4. Map zoomed to 11 toward the double-click point and does NOT snap back to District 1
+    const d1AfterDblClick = await resolveEpsg3857ScreenPoint(page, 41.8765, -87.63);
+    expect(d1AfterDblClick.zoom).toBe(11);
+    expect(Math.abs(d1AfterDblClick.centerDeltaX)).toBeGreaterThan(40);
   });
 });

@@ -389,3 +389,82 @@ export function clusterSizeLegend(
     label: formatCount(count),
   }));
 }
+
+/**
+ * Format an official administrative area name without inventing meanings for Source area 31.
+ */
+export function formatAdministrativeAreaName(
+  id: string,
+  name: string | undefined,
+  scheme: 'police' | 'community',
+): string {
+  const canonicalId = String(Number(id) || id);
+  if (scheme === 'police') {
+    if (canonicalId === '31') {
+      return 'Source area 31';
+    }
+    if (name && name.trim() && !name.toLowerCase().startsWith('district')) {
+      return `District ${canonicalId} (${name.trim()})`;
+    }
+    return name && name.trim() ? name.trim() : `District ${canonicalId}`;
+  }
+  if (name && name.trim()) {
+    return `${name.trim()} (#${canonicalId})`;
+  }
+  return `Community Area ${canonicalId}`;
+}
+
+/**
+ * Convert a feature bbox `[west, south, east, north]` into a Leaflet bounds tuple `[[south, west], [north, east]]`.
+ */
+export function boundsFromFeatureBbox(
+  bbox: readonly [number, number, number, number],
+): LatLngBoundsTuple {
+  const [west, south, east, north] = bbox;
+  return [
+    [south, west],
+    [north, east],
+  ];
+}
+
+/**
+ * Center `[latitude, longitude]` of a feature bbox `[west, south, east, north]`.
+ */
+export function centerFromFeatureBbox(
+  bbox: readonly [number, number, number, number],
+): [number, number] {
+  const [west, south, east, north] = bbox;
+  return [(south + north) / 2, (west + east) / 2];
+}
+
+/**
+ * Overall Leaflet bounds covering a list of features with `bbox: [west, south, east, north]`.
+ */
+export function boundsOfFeatures(
+  features: readonly { bbox: readonly [number, number, number, number] }[],
+): LatLngBoundsTuple | null {
+  let south = Number.POSITIVE_INFINITY;
+  let west = Number.POSITIVE_INFINITY;
+  let north = Number.NEGATIVE_INFINITY;
+  let east = Number.NEGATIVE_INFINITY;
+  let seen = 0;
+
+  for (const feat of features) {
+    if (!feat.bbox || feat.bbox.length !== 4) continue;
+    const [w, s, e, n] = feat.bbox;
+    if (!Number.isFinite(w) || !Number.isFinite(s) || !Number.isFinite(e) || !Number.isFinite(n)) {
+      continue;
+    }
+    seen += 1;
+    south = Math.min(south, s);
+    west = Math.min(west, w);
+    north = Math.max(north, n);
+    east = Math.max(east, e);
+  }
+
+  if (seen === 0) return null;
+  return [
+    [south, west],
+    [north, east],
+  ];
+}

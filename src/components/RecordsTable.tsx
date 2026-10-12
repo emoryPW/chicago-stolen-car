@@ -64,15 +64,15 @@ export default function RecordsTable({
 
   return (
     <section className="panel table-panel" aria-labelledby="records-title">
-      <div className="panel__head">
-        <div>
+      <div className="panel__head table-panel__head">
+        <div className="table-panel__intro">
           <h2 className="panel__title" id="records-title">
             Matching records
           </h2>
           <p className="panel__sub">
-            Newest event date first, records without a date last. Each row is one source record,
-            not a confirmed unique incident. The list scrolls inside the panel; the pager below
-            moves between pages.
+            Newest event date first (undated last). Each row is one source record, not a unique
+            incident; official crime reports omit vehicle make/year, model year is manufacturer
+            year (never event year), and missing dates or blocks stay as recorded.
           </p>
         </div>
         <label className="field field--inline">
@@ -184,20 +184,56 @@ export default function RecordsTable({
                       {event.occurredAt ? (
                         formatEventDateTime(event.occurredAt)
                       ) : (
-                        <span className="muted">No event date recorded</span>
+                        <>
+                          <span className="muted">No event date recorded</span>
+                          <span className="cell-note">
+                            No verified event date is available; retained undated
+                          </span>
+                        </>
                       )}
                     </td>
-                    <td role="cell" data-label="Block">{event.block ?? <span className="muted">Not published</span>}</td>
+                    <td role="cell" data-label="Block">
+                      {event.block ?? (
+                        <span className="muted" title="No recognizable occurrence block in source record">
+                          No usable occurrence block
+                        </span>
+                      )}
+                    </td>
                     <td role="cell" data-label="Source">
                       {sourceName(event.source, sourceNames)}
                       {event.description ? (
                         <span className="cell-note">{event.description}</span>
                       ) : null}
+                      {event.make || event.year !== null ? (
+                        <span className="cell-note">
+                          Vehicle:{' '}
+                          {[
+                            event.year !== null ? `Model year ${event.year}` : null,
+                            event.make ? event.make : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}{' '}
+                          (manufacturer year, not event year)
+                        </span>
+                      ) : event.source === 'chicago-crimes' ? (
+                        <span className="cell-note muted">
+                          Vehicle make/model year not published by crime source
+                        </span>
+                      ) : (
+                        <span className="cell-note muted">
+                          Vehicle make/model year not recorded in source
+                        </span>
+                      )}
                     </td>
                     <td role="cell" data-label="Location">
                       {locationMethodLabel(event.locationMethod)}
                       {event.year !== null ? (
                         <span className="cell-note">Vehicle model year {event.year}</span>
+                      ) : null}
+                      {event.locationMethod === 'unmapped' ? (
+                        <span className="cell-note muted">
+                          No valid published coordinates or matching hundred-block centroid
+                        </span>
                       ) : null}
                     </td>
                     <td role="cell" data-label="Status">

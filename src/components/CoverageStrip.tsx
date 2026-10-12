@@ -82,6 +82,12 @@ export default function CoverageStrip({
                 </a>
               </p>
               {detailText ? <p className="coverage-strip__narrative">{detailText}</p> : null}
+              <p className="coverage-strip__narrative">
+                <strong>Why some fields are blank:</strong> Historical crime reports do not publish
+                vehicle make or model year; Find My Car operational listings include record types
+                without event dates or occurrence blocks; and records without a valid block match
+                remain unmapped rather than guessed.
+              </p>
               <ul className="coverage-strip__list">
                 {sourceItems.map((item) => (
                   <li key={item.id} className="coverage-strip__item">

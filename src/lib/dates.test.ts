@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { activeDatePresetId, daysInCalendarMonth, presetWindow, shiftIsoDateYears, toIsoDate } from './dates';
+import {
+  activeDatePresetId,
+  availableYearsList,
+  daysInCalendarMonth,
+  derivePeriodSelection,
+  periodBounds,
+  presetWindow,
+  shiftIsoDateYears,
+  stepYearPeriod,
+  toIsoDate,
+} from './dates';
 
 // 2026-09-20 at 15:00 UTC is 2026-09-20 in America/Chicago regardless of host OS timezone.
 const TODAY = new Date('2026-09-20T15:00:00Z');
@@ -80,5 +90,167 @@ describe('activeDatePresetId', () => {
   it('returns null for a custom range', () => {
     expect(activeDatePresetId('2023-09-20', '2024-01-01', TODAY)).toBeNull();
     expect(activeDatePresetId('2022-01-01', null, TODAY)).toBeNull();
+  });
+});
+
+describe('periodBounds and seasonal dates', () => {
+  it('computes 2026 Autumn as Sep 1 through Nov 30', () => {
+    expect(periodBounds(2026, 'autumn')).toEqual({
+      from: '2026-09-01',
+      to: '2026-11-30',
+    });
+  });
+
+  it('computes Winter of year Y as Dec 1 of Y through end of Feb of Y+1 with leap day handling', () => {
+    // 2026 Winter -> 2026-12-01 to 2027-02-28 (2027 is non-leap)
+    expect(periodBounds(2026, 'winter')).toEqual({
+      from: '2026-12-01',
+      to: '2027-02-28',
+    });
+    // 2023 Winter -> 2023-12-01 to 2024-02-29 (2024 is leap year!)
+    expect(periodBounds(2023, 'winter')).toEqual({
+      from: '2023-12-01',
+      to: '2024-02-29',
+    });
+  });
+
+  it('computes Spring and Summer bounds', () => {
+    expect(periodBounds(2025, 'spring')).toEqual({
+      from: '2025-03-01',
+      to: '2025-05-31',
+    });
+    expect(periodBounds(2025, 'summer')).toEqual({
+      from: '2025-06-01',
+      to: '2025-08-31',
+    });
+  });
+
+  it('computes full year bounds', () => {
+    expect(periodBounds(2024, 'year')).toEqual({
+      from: '2024-01-01',
+      to: '2024-12-31',
+    });
+  });
+
+  it('computes real month bounds including leap February', () => {
+    expect(periodBounds(2024, '02')).toEqual({
+      from: '2024-02-01',
+      to: '2024-02-29',
+    });
+    expect(periodBounds(2025, '02')).toEqual({
+      from: '2025-02-01',
+      to: '2025-02-28',
+    });
+    expect(periodBounds(2026, '04')).toEqual({
+      from: '2026-04-01',
+      to: '2026-04-30',
+    });
+  });
+});
+
+describe('derivePeriodSelection', () => {
+  it('derives all dates when from and to are null and dated is all', () => {
+    const res = derivePeriodSelection(null, null, 'all');
+    expect(res.year).toBe('all');
+    expect(res.period).toBe('all');
+    expect(res.canStepYear).toBe(false);
+  });
+
+  it('derives custom for undated records only', () => {
+    const res = derivePeriodSelection(null, null, 'unknown');
+    expect(res.year).toBe('custom');
+    expect(res.period).toBe('custom');
+    expect(res.canStepYear).toBe(false);
+  });
+
+  it('derives exact season for 2026 Autumn', () => {
+    const res = derivePeriodSelection('2026-09-01', '2026-11-30', 'known');
+    expect(res.year).toBe('2026');
+    expect(res.period).toBe('autumn');
+    expect(res.canStepYear).toBe(true);
+    expect(res.label).toBe('2026 Autumn');
+  });
+
+  it('derives winter cross-year period including leap year February', () => {
+    const res2023 = derivePeriodSelection('2023-12-01', '2024-02-29', 'known');
+    expect(res2023.year).toBe('2023');
+    expect(res2023.period).toBe('winter');
+    expect(res2023.canStepYear).toBe(true);
+
+    const res2026 = derivePeriodSelection('2026-12-01', '2027-02-28', 'known');
+    expect(res2026.year).toBe('2026');
+    expect(res2026.period).toBe('winter');
+    expect(res2026.canStepYear).toBe(true);
+  });
+
+  it('derives calendar month', () => {
+    const res = derivePeriodSelection('2024-02-01', '2024-02-29', 'known');
+    expect(res.year).toBe('2024');
+    expect(res.period).toBe('02');
+    expect(res.canStepYear).toBe(true);
+  });
+
+  it('falls back to custom for arbitrary date bounds', () => {
+    const res = derivePeriodSelection('2024-02-10', '2024-03-15', 'known');
+    expect(res.year).toBe('custom');
+    expect(res.period).toBe('custom');
+    expect(res.canStepYear).toBe(false);
+  });
+});
+
+describe('stepYearPeriod', () => {
+  it('steps exactly recognized periods forward and backward', () => {
+    expect(stepYearPeriod('2025', 'autumn', 1)).toEqual({
+      from: '2026-09-01',
+      to: '2026-11-30',
+    });
+    expect(stepYearPeriod('2026', 'autumn', -1)).toEqual({
+      from: '2025-09-01',
+      to: '2025-11-30',
+    });
+  });
+
+  it('preserves winter leap year transitions when stepping', () => {
+    // Stepping 2022 Winter to 2023 Winter moves end date to 2024-02-29
+    expect(stepYearPeriod('2022', 'winter', 1)).toEqual({
+      from: '2023-12-01',
+      to: '2024-02-29',
+    });
+    // Stepping 2023 Winter to 2024 Winter moves end date to 2025-02-28
+    expect(stepYearPeriod('2023', 'winter', 1)).toEqual({
+      from: '2024-12-01',
+      to: '2025-02-28',
+    });
+  });
+
+  it('disables stepping for custom or all periods', () => {
+    expect(stepYearPeriod('all', 'all', 1)).toBeNull();
+    expect(stepYearPeriod('custom', 'custom', 1)).toBeNull();
+  });
+});
+
+describe('availableYearsList', () => {
+  it('generates a descending list of years including at least 2001 to 2026', () => {
+    const years = availableYearsList('2001-01-01', '2026-10-11', 2026);
+    expect(years[0]).toBe('2026');
+    expect(years).toContain('2024');
+    expect(years).toContain('2001');
+    expect(years[years.length - 1]).toBe('2001');
+  });
+
+  it('extends earlier if fromBound is earlier', () => {
+    const years = availableYearsList('1991-08-29', '2026-10-11', 2026);
+    expect(years).toContain('1991');
+    expect(years[years.length - 1]).toBe('1991');
+  });
+
+  it('includes valid recognized active years outside current meta range (e.g. 2027 or earlier Prev)', () => {
+    const yearsNext = availableYearsList('2001-01-01', '2026-10-11', 2026, '2027');
+    expect(yearsNext[0]).toBe('2027');
+    expect(yearsNext).toContain('2026');
+
+    const yearsPrev = availableYearsList('2001-01-01', '2026-10-11', 2026, '1999');
+    expect(yearsPrev).toContain('1999');
+    expect(yearsPrev[yearsPrev.length - 1]).toBe('1999');
   });
 });

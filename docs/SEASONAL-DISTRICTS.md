@@ -1,0 +1,60 @@
+# Seasonal exploration and official districts
+
+Adopted coordinator implementation contract, 2026-10-11. This is an additive UI/geography milestone; the SQLite event schema, ingestion, suppression, point sampling and existing analysis meanings remain unchanged.
+
+## Design direction
+
+Make the actual Chicago boundary map the visual signature, not a larger headline number or a decorative dashboard. Use a transit-map-inspired navigation line, colorful source/type accents and generous geographic space. Core colors: paper #FCFCFB, navy ink #122B42, lake blue #2A78D6, civic identity red #B63245, theft orange #EB6834 and private-tow aqua #1BAF7A. Retain separately selected dark tokens and the validated first-three categorical palette. Red is a small identity accent, not a crime-severity code. Use available local/system sans fonts, readable 14px controls/body and at least 12px support. Keep data labels in text colors; categorical identity always has a label/table alternative.
+
+The initial idea of tinting identical cards would be a generic reskin. Instead, the revised design spends its emphasis on the city's real silhouette and a compact, connected period navigator. Keep supporting panels quiet, differentiated by purpose rather than identical colored cards. One short coordinated entrance is enough; additional motion must answer an action (filter, selection, disclosure, map focus). No perpetual map pulses or implied live tracking. Respect reduced motion and preserve visible focus, native phone-filter modal behavior and the portable phone hierarchy.
+
+```
+Desktop: header / [filters | selection + source dates / year + season-or-month / official map / analysis / records]
+Phone: compact header / selection + source dates / period navigator / official map / analysis / records
+```
+
+## Period filters
+
+A global `Year` select and `Season or month` select apply to every selected endpoint, not only the map. Use existing inclusive `from`/`to` parameters and `dated=known`. Full year is January 1–December 31; Spring March–May; Summer June–August; Autumn September–November; Winter December of the named year–February of the next year. Thus 2026 Autumn is 2026-09-01..2026-11-30 and 2026 Winter is 2026-12-01..2027-02-28. Month presets use real calendar month ends, including leap February. Previous/next-year actions preserve an exactly recognized season/month. All dates restores unknown dates; selecting unknown dates clears bounds and weekdays. Derive the displayed preset from the real bounds so manual/custom ranges cannot leave a false season label. Preserve unrelated type/source/geography/search/view filters and reset pagination/focus on membership changes. Future/current periods are not promises of loaded coverage. Loaded dates stay visible per source.
+
+## Verified official geography
+
+The City's current police-boundary portal `fthy-xz3r` is a visualization, not the usable polygon resource. Its metadata explicitly references underlying `24zt-jpfn` (PoliceDistrictDec2012). Ordinary public reads on this milestone returned 25 valid MultiPolygon features: 22 numbered districts (1–12, 14–20, 22, 24, 25) plus three features with `dist_num=31`, `dist_label=31ST`. Merge the three geometries under one additional `Source area 31` group; retain the official label and do NOT invent an airport/administrative meaning. Result: 23 displayed groups, honestly described as 22 police districts plus the extra source boundary group. Its `name` is "Source area 31" and its original `sourceLabel` stays `31ST`; show it as "31ST (source area)" in tables, chips and tooltips, visually separate from numbered districts. One of its three components lies far south near 41.695, -87.693; all three are preserved. Source metadata says current boundaries are updated as revised and implemented; do not describe them as historical event-time districts. Geometry publisher update is 2013-02-13; acquisition is 2026-10-11, not a boundary revision.
+
+Community areas come from `igwz-8jzy`: 77 valid MultiPolygons, `area_numbe` 1–77 and `community` names. Publisher geometry update is 2025-04-22 (UTC). Community areas are stable planning/statistical areas, not electoral wards. Historical events are grouped using this downloaded boundary snapshot, not reconstructed historical police boundaries.
+
+Vendor only normalized public geometry, safe numeric IDs, names/official labels, bounds and source/version attribution. Keep downloaded original responses ignored. Preserve coordinate precision and polygon holes; do not simplify away boundaries, publish vehicle data or fetch boundaries on each API request.
+
+## Frozen additive API/DTO shape
+
+- `GeographyScheme = 'police' | 'community'`.
+- `GeographyFeature = {id:string, name:string, sourceLabel:string, bbox:[west,south,east,north], geometry:{type:'MultiPolygon', coordinates:number[][][][]}}`.
+- `GeographyResponse = {scheme, version:string, snapshotDate:string, geometryUpdatedAt:string, source:{name:string,url:string,dataUrl:string,attribution:string,note:string}, features:GeographyFeature[]}`.
+- `GET /api/geography?scheme=police|community` returns an unfiltered immutable source-safe catalog; default police. Invalid/repeated/structured scheme is 400.
+- Common filters add `areas=` and `areaScheme=police|community` (default police). `areas` omitted means no administrative membership constraint; empty means explicitly none; a nonempty list is OR within the registered IDs of that scheme, AND with every existing dimension. IDs are canonical decimal strings in the vendored catalog, deduplicated and numeric-sorted. Unknown IDs, empty members, oversized/repeated/structured values and invalid scheme are sanitized 400s. Nonempty membership excludes unmapped/outside records; empty remains a valid empty population even with unknown dates. Facets continue omitting only their own original dimension. Metadata remains unfiltered.
+- `MapMode` adds `'districts'`; `MapParams` adds optional `scheme` (default police). `mode=districts` rejects `cell`; legacy zoom behavior is preserved. Grouping scheme is independent of common membership scheme; UI scheme changes explicitly clear obsolete area selections.
+- District-map response retains `mode,total,truncated:false,points:[],cells:[],counting,warnings` and adds `areas:[{id,name,count,byType:[{code,count}],bySource:[{id,count}]}]` and `geography:{scheme,version,assigned:number,outside:number,unmapped:number}`. Include EVERY registered area, including zero counts. `total` is every matching mapped record, as in legacy map modes. `sum(areas.count)=geography.assigned`; `assigned+outside=total`; each type/source breakdown sums to its area's count; `unmapped` is the selected unmapped population. No sampling, silent LIMIT or coordinate reassignment. All response queries share the existing synchronous snapshot/read memo.
+
+Use a bounded, cached deterministic SQLite scalar `atlas_area(scheme,latitude,longitude)` for a single shared membership predicate. Polygon bounding boxes narrow candidates; hole interiors are excluded, ring boundaries included, and shared-boundary/overlapping matches use the lowest numeric registered ID deterministically. Invalid/null coordinate inputs return null. Coordinate-classification caching is separate from count memoization and bounded; static geometry/version stays fixed per process. Register the scalar on every API database connection without changing event/schema records. Fail visibly on invalid vendored geometry. Never snap an outside location into a district.
+
+## Map encoding and interaction
+
+Default `Areas` now means official polygons, with a `Boundary scheme` control for Police districts/Community areas. Preserve legacy clusters under the truthful `Grid bubbles` label, plus Points and Heatmap. Keep one Leaflet lifecycle and the existing point/bbox semantics. Inspecting a polygon/table row does not silently change population; `Use this area` applies true polygon membership, not its bounding rectangle. A multi-area sidebar control, removable scope chip and reset must agree with every endpoint. Stale/error/loading representations and inspectors are inert and visibly updating.
+
+Use continuous single-blue-hue color, never discrete count-range classes, on official areas and geographic heatmap cells. `Color scale` chooses Logarithmic count (default) or Percentile. Log is log1p(count)/log1p(max) with an empty guard. Percentile is empirical mid-rank among positive counts, ties identical, denominator n-1, singleton/all-equal domain 0.5. Zero has a distinct empty appearance, not a fabricated percentile. Select the dark ramp separately; test monotone lightness. Label the selected distribution and that colors rescale with filters/year; they are not absolute cross-year comparisons, population-adjusted crime rates, parking-adjusted rates, unique incidents or current vehicle positions. Exact counts remain available in hover/keyboard/table readouts. Provide accessible full-count tables for administrative areas and heatmap cells.
+
+## Missing fields and coverage
+
+Current retained copy: 691,133 raw / 691,072 analytics / 61 suppressed / 686,526 mapped / 4,546 unmapped / 501 undated analytics. Crimes 448,690 through 2026-10-03; Find My Car 242,443 raw through 2026-09-30, partial. The prior bounded refresh finished partial/budget_reached; 63 unreadable pages, 17 unverified dates and the undated tail remain disclosed. There are zero rows merely awaiting a geocode assignment. These are observations, never fixture/default UI constants.
+
+Do not invent missing source dates, coordinates, make/model years, old tows or meanings of unknown record codes. Dates and model year are different dimensions. Make/model year are not published by the historical crime source; many operational codes have no event date or occurrence block. Explain this with source-wide loaded date/undated/unmapped facts and plainly labeled unavailable fields. Keep all source warnings reachable verbatim, even for empty selections. No collection, reset, migration, new geocoder or complete-archive claim is part of this application-only milestone.
+
+## Ownership and acceptance
+
+Backend coder: `shared/api.ts`, new `shared/geography/` safe assets, `server/geography.ts` and `server/areas.ts`, `server/app.ts`, `server/validate.ts`, `server/query.ts`, connection registration if needed, server tests, and narrow container-context inclusion for these assets. No `src/`, ingestion, live database, commits or production restarts.
+
+Frontend coder: `src/` and component/helper tests; no shared DTO/backend/ingestion/docs/e2e edits. Read this frozen contract while backend DTOs land. Preserve legacy engines and source warnings. Add deliberate modern colorful styling and usable animation rather than only new controls.
+
+Browser-test coder: `tests/e2e/` only, coherent clearly synthetic geography/count fixtures and new period/area/scale/race/accessibility cases. Update old labels/default expectations only where product behavior intentionally changed; do not weaken geometry/privacy/count/stale/modal assertions or add feature skips.
+
+Coordinator owns docs, isolated previews, real-copy reconciliation, live visual/contrast/palette/performance verification, deployment, commit/push and actual GitHub CI. Baseline 484 TypeScript tests, 722 Python tests, 11 browser cases and build passed. Verify strict input rejection, holes/shared edges/unmatched accounting, all endpoint/filter/suppression/facet equivalence, geodata asset packaging, season/leap/winter/custom date semantics, log/percentile ties/zeros/singletons, rapid stale transitions, phone320/390/desktop and light/dark/reduced motion, exact table/readout parity, production build/Python/security smoke and private-data exclusion. Keep the existing phone mapTop<=320 gate at390px. Stage against `data/ui-upgrade-verify-plp0haz0/vehicles.sqlite` on unused4311/4312 with isolated build path. Restart the identified real3001 PID only after accepted paired build/backend and green CI. No public hosting or repository-visibility change.

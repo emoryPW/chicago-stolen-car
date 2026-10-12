@@ -1,6 +1,7 @@
 import type {
   BoundingBox,
   DatedFilter,
+  GeographyScheme,
   IsoWeekday,
   KnownLocationMethod,
   SourceFilterSelection,
@@ -48,6 +49,9 @@ export interface Filters {
   view: ViewMode;
   bbox?: BoundingBox | null;
   weekdays?: IsoWeekday[] | null;
+  /** Official polygon membership: omitted/null = unrestricted, [] = explicitly none. */
+  areas?: string[] | null;
+  areaScheme?: GeographyScheme;
 }
 
 export const DEFAULT_FILTERS: Filters = {
@@ -62,6 +66,8 @@ export const DEFAULT_FILTERS: Filters = {
   view: 'analytics',
   bbox: null,
   weekdays: null,
+  areas: null,
+  areaScheme: 'police',
 };
 
 export interface TypePreset {
@@ -485,6 +491,108 @@ export function applyBboxFilter(
 }
 
 /**
+ * Canonicalize area IDs as deduplicated, numeric-sorted decimal strings.
+ */
+export function canonicalizeAreaIds(ids: readonly string[]): string[] {
+  const unique = new Set<string>();
+  for (const raw of ids) {
+    const trimmed = String(raw).trim();
+    if (!trimmed) continue;
+    const num = Number(trimmed);
+    if (Number.isInteger(num) && num > 0) {
+      unique.add(String(num));
+    } else {
+      unique.add(trimmed);
+    }
+  }
+  return Array.from(unique).sort((a, b) => {
+    const na = Number(a);
+    const nb = Number(b);
+    if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+    return a.localeCompare(b);
+  });
+}
+
+export function isAreaSelected(
+  areas: readonly string[] | null | undefined,
+  areaId: string,
+): boolean {
+  if (areas === null || areas === undefined) return true;
+  const canonical = String(Number(areaId));
+  return areas.includes(areaId) || areas.includes(canonical);
+}
+
+export function isEmptyAreaSelection(
+  areas: readonly string[] | null | undefined,
+): boolean {
+  return Array.isArray(areas) && areas.length === 0;
+}
+
+export function toggleAreaId(
+  areas: readonly string[] | null | undefined,
+  areaId: string,
+  knownAreaIds: readonly string[] = [],
+): string[] | null {
+  const canonicalId = Number.isInteger(Number(areaId)) && Number(areaId) > 0
+    ? String(Number(areaId))
+    : areaId.trim();
+  const canonicalKnown = canonicalizeAreaIds(knownAreaIds);
+  const base =
+    areas === null || areas === undefined
+      ? canonicalKnown.length > 0
+        ? [...canonicalKnown]
+        : []
+      : canonicalizeAreaIds(areas);
+  const next = base.includes(canonicalId)
+    ? base.filter((id) => id !== canonicalId)
+    : [...base, canonicalId];
+  if (canonicalKnown.length > 0 && sameCodeSet(next, canonicalKnown)) return null;
+  return canonicalizeAreaIds(next);
+}
+
+export function applyAreasFilter(
+  filters: Filters,
+  areas: readonly string[] | null,
+  scheme?: GeographyScheme,
+): Filters {
+  const nextScheme = scheme ?? filters.areaScheme ?? 'police';
+  return {
+    ...filters,
+    areas: areas === null ? null : canonicalizeAreaIds(areas),
+    areaScheme: nextScheme,
+  };
+}
+
+/**
+ * Switching boundary scheme clears incompatible area selections while preserving all other filters.
+ */
+export function applyAreaScheme(
+  filters: Filters,
+  nextScheme: GeographyScheme,
+  validIdsForNextScheme?: readonly string[],
+): Filters {
+  const currentScheme = filters.areaScheme ?? 'police';
+  if (currentScheme === nextScheme) {
+    return { ...filters, areaScheme: nextScheme };
+  }
+  let nextAreas: string[] | null = null;
+  if (
+    validIdsForNextScheme &&
+    Array.isArray(filters.areas) &&
+    filters.areas.length > 0
+  ) {
+    const validSet = new Set(canonicalizeAreaIds(validIdsForNextScheme));
+    const kept = canonicalizeAreaIds(filters.areas).filter((id) => validSet.has(id));
+    nextAreas = kept.length > 0 ? kept : null;
+  }
+  return {
+    ...filters,
+    areaScheme: nextScheme,
+    areas: nextAreas,
+  };
+}
+
+/**
  * Selecting `dated = 'unknown'` clears any date bounds and clears any weekday selection;
  * otherwise sets `dated` while preserving existing bounds.
  */
@@ -529,13 +637,14 @@ export function applyDateBounds(
   };
 }
 
-/** True when any combinable dimension (`types`, `sources`, `locations`, `weekdays`) is explicitly empty. */
+/** True when any combinable dimension (`types`, `sources`, `locations`, `weekdays`, `areas`) is explicitly empty. */
 export function isEmptySelection(filters: Filters): boolean {
   return (
     isEmptyTypeSelection(filters.types) ||
     isEmptySourceSelection(filters) ||
     isEmptyLocationSelection(filters.locations) ||
-    isEmptyWeekdaySelection(filters.weekdays)
+    isEmptyWeekdaySelection(filters.weekdays) ||
+    isEmptyAreaSelection(filters.areas)
   );
 }
 
@@ -545,6 +654,7 @@ export function describeEmptySelection(filters: Filters): string | null {
   if (isEmptyTypeSelection(filters.types)) emptyDimensions.push('record types');
   if (isEmptyLocationSelection(filters.locations)) emptyDimensions.push('location methods');
   if (isEmptyWeekdaySelection(filters.weekdays)) emptyDimensions.push('calendar weekdays');
+  if (isEmptyAreaSelection(filters.areas)) emptyDimensions.push('administrative areas');
   if (emptyDimensions.length === 0) return null;
   if (emptyDimensions.length === 1) {
     return `No ${emptyDimensions[0]} are selected.`;
@@ -568,9 +678,10 @@ export function activeFilterChips(
   options: {
     catalog?: readonly TypeCatalogEntry[];
     sourceNames?: Record<string, string>;
+    areaNames?: Record<string, string>;
   } = {},
 ): ActiveFilterChip[] {
-  const { catalog = [], sourceNames = {} } = options;
+  const { catalog = [], sourceNames = {}, areaNames = {} } = options;
   const chips: ActiveFilterChip[] = [];
 
   const activeSources = effectiveSources(filters);
@@ -620,6 +731,27 @@ export function activeFilterChips(
       label: `Geography: ${valueText}`,
       removeLabel: 'Remove geography filter',
       nextFilters: { ...filters, locations: null },
+    });
+  }
+
+  if (filters.areas !== undefined && filters.areas !== null) {
+    const scheme = filters.areaScheme ?? 'police';
+    const schemeTitle = scheme === 'community' ? 'Community areas' : 'Police districts';
+    const canonicalAreas = canonicalizeAreaIds(filters.areas);
+    const valueText =
+      canonicalAreas.length === 0
+        ? 'None'
+        : canonicalAreas
+            .map((id) => {
+              const name = areaNames[id];
+              return name ? `${name} (${id})` : scheme === 'community' ? `Area ${id}` : `District ${id}`;
+            })
+            .join(', ');
+    chips.push({
+      id: 'areas',
+      label: `${schemeTitle}: ${valueText}`,
+      removeLabel: 'Remove administrative area filter',
+      nextFilters: { ...filters, areas: null },
     });
   }
 
@@ -720,6 +852,23 @@ export function validateFilters(filters: Filters): string | null {
       }
     }
   }
+  if (
+    filters.areaScheme !== undefined &&
+    filters.areaScheme !== 'police' &&
+    filters.areaScheme !== 'community'
+  ) {
+    return 'Boundary scheme must be police or community.';
+  }
+  if (Array.isArray(filters.areas)) {
+    if (filters.areas.length > 100) {
+      return 'At most 100 administrative areas may be selected.';
+    }
+    for (const id of filters.areas) {
+      if (!/^[1-9]\d*$/.test(String(id).trim())) {
+        return 'Administrative area IDs must be canonical positive integers.';
+      }
+    }
+  }
   if (filters.bbox !== undefined && filters.bbox !== null) {
     if (!Array.isArray(filters.bbox) || filters.bbox.length !== 4) {
       return 'Geographic bounds must contain four coordinates.';
@@ -772,6 +921,15 @@ export function buildFilterParams(filters: Filters): URLSearchParams {
     const sorted = Array.from(new Set(filters.weekdays)).sort((a, b) => a - b);
     params.set('weekdays', sorted.join(','));
   }
+  if (filters.areas !== undefined && filters.areas !== null) {
+    const canonical = canonicalizeAreaIds(filters.areas);
+    params.set('areas', canonical.join(','));
+    if (filters.areaScheme && filters.areaScheme !== 'police') {
+      params.set('areaScheme', filters.areaScheme);
+    }
+  } else if (filters.areaScheme && filters.areaScheme !== 'police') {
+    params.set('areaScheme', filters.areaScheme);
+  }
   if (filters.bbox !== undefined && filters.bbox !== null) {
     params.set('bbox', filters.bbox.join(','));
   }
@@ -800,6 +958,9 @@ export function countActiveFilters(filters: Filters): number {
     active += 1;
   }
   if (filters.weekdays !== undefined && filters.weekdays !== null) {
+    active += 1;
+  }
+  if (filters.areas !== undefined && filters.areas !== null) {
     active += 1;
   }
   if (filters.bbox !== undefined && filters.bbox !== null) {

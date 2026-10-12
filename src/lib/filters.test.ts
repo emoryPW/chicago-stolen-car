@@ -5,13 +5,18 @@ import {
   activeLocationPresetId,
   activePresetId,
   activeSourceTypePresetId,
+  applyAreaScheme,
+  applyAreasFilter,
   applyDateBounds,
   applyDatedFilter,
   applySourceTypePreset,
   buildFilterParams,
+  canonicalizeAreaIds,
   countActiveFilters,
   describeEmptySelection,
   filterKey,
+  isAreaSelected,
+  isEmptyAreaSelection,
   isEmptyLocationSelection,
   isEmptySelection,
   isEmptySourceSelection,
@@ -19,6 +24,7 @@ import {
   isLocationSelected,
   isSourceSelected,
   isTypeSelected,
+  toggleAreaId,
   toggleLocation,
   toggleSource,
   toggleType,
@@ -316,5 +322,72 @@ describe('weekdays and bbox filters', () => {
     expect(validateFilters(make({ bbox: [-87.6, 41.9, -87.7, 41.8] }))).toMatch(/longitude/);
     expect(validateFilters(make({ bbox: [-87.7, 41.9, -87.6, 41.8] }))).toMatch(/latitude/);
     expect(validateFilters(make({ bbox: [-87.7, 41.8, -87.6, 41.9] }))).toBeNull();
+  });
+});
+
+describe('administrative areas and boundary schemes', () => {
+  it('canonicalizes, deduplicates and numeric-sorts area IDs', () => {
+    expect(canonicalizeAreaIds(['12', '01', '3', '1', '31'])).toEqual(['1', '3', '12', '31']);
+  });
+
+  it('serializes areas and areaScheme in buildFilterParams', () => {
+    const defaultParams = buildFilterParams(make());
+    expect(defaultParams.has('areas')).toBe(false);
+    expect(defaultParams.has('areaScheme')).toBe(false);
+
+    const policeParams = buildFilterParams(make({ areas: ['12', '1'], areaScheme: 'police' }));
+    expect(policeParams.get('areas')).toBe('1,12');
+    expect(policeParams.has('areaScheme')).toBe(false);
+
+    const communityParams = buildFilterParams(make({ areas: ['32', '8'], areaScheme: 'community' }));
+    expect(communityParams.get('areas')).toBe('8,32');
+    expect(communityParams.get('areaScheme')).toBe('community');
+
+    const emptyAreas = buildFilterParams(make({ areas: [] }));
+    expect(emptyAreas.get('areas')).toBe('');
+    expect(emptyAreas.toString()).toContain('areas=');
+  });
+
+  it('clears incompatible areas when switching boundary scheme', () => {
+    const withPolice = applyAreasFilter(make({ types: ['STLVEH'] }), ['1', '12'], 'police');
+    expect(withPolice.areas).toEqual(['1', '12']);
+    expect(withPolice.areaScheme).toBe('police');
+
+    const switched = applyAreaScheme(withPolice, 'community');
+    expect(switched.areaScheme).toBe('community');
+    expect(switched.areas).toBeNull();
+    expect(switched.types).toEqual(['STLVEH']);
+  });
+
+  it('emits removable chips for active area selections and counts them', () => {
+    const state = make({ areas: ['1', '31'], areaScheme: 'police' });
+    expect(countActiveFilters(state)).toBe(1);
+    const chips = activeFilterChips(state, {
+      areaNames: { '1': 'District 1', '31': 'Source area 31' },
+    });
+    expect(chips.map((c) => c.id)).toContain('areas');
+    const areaChip = chips.find((c) => c.id === 'areas')!;
+    expect(areaChip.label).toContain('Police districts: District 1 (1), Source area 31 (31)');
+    expect(areaChip.nextFilters.areas).toBeNull();
+  });
+
+  it('handles empty area selection and toggles', () => {
+    expect(isEmptyAreaSelection([])).toBe(true);
+    expect(isEmptySelection(make({ areas: [] }))).toBe(true);
+    expect(describeEmptySelection(make({ areas: [] }))).toBe(
+      'No administrative areas are selected.',
+    );
+
+    const known = ['1', '2', '3'];
+    expect(isAreaSelected(null, '1')).toBe(true);
+    expect(toggleAreaId(null, '2', known)).toEqual(['1', '3']);
+    expect(toggleAreaId(['1', '3'], '2', known)).toBeNull();
+  });
+
+  it('validates area IDs and scheme', () => {
+    expect(validateFilters(make({ areas: ['1', '31'] }))).toBeNull();
+    expect(validateFilters(make({ areas: ['0'] }))).toMatch(/positive integers/i);
+    expect(validateFilters(make({ areas: ['abc'] }))).toMatch(/positive integers/i);
+    expect(validateFilters(make({ areaScheme: 'invalid' as any }))).toMatch(/police or community/i);
   });
 });

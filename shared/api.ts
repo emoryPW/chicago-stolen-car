@@ -12,7 +12,55 @@
 export type ViewMode = 'analytics' | 'records';
 export type View = ViewMode;
 
-export type MapMode = 'points' | 'heatmap' | 'clusters';
+export type GeographyScheme = 'police' | 'community';
+export type MapMode = 'points' | 'heatmap' | 'clusters' | 'districts';
+
+/**
+ * One official polygon group. Police id "31" is `name` "Source area 31" with original
+ * `sourceLabel` "31ST": three source components merged, administrative meaning NOT
+ * verified (never "Airport"). Render it as "31ST (source area)", separate from the 22
+ * numbered districts (ids 1-12, 14-20, 22, 24, 25); 23 police groups in all.
+ */
+export interface GeographyFeature {
+  id: string;
+  name: string;
+  sourceLabel: string;
+  bbox: BoundingBox;
+  geometry: { type: 'MultiPolygon'; coordinates: number[][][][] };
+}
+
+export interface GeographyResponse {
+  scheme: GeographyScheme;
+  version: string;
+  /** Acquisition date of the vendored public snapshot; NOT a boundary revision date. */
+  snapshotDate: string;
+  /** Publisher geometry update (police 2013-02-13, community 2025-04-22). */
+  geometryUpdatedAt: string;
+  source: {
+    name: string;
+    url: string;
+    dataUrl: string;
+    attribution: string;
+    note: string;
+  };
+  features: GeographyFeature[];
+}
+
+export interface AdministrativeAreaCount {
+  id: string;
+  name: string;
+  count: number;
+  byType: TypeCount[];
+  bySource: SourceCount[];
+}
+
+export interface GeographyAccounting {
+  scheme: GeographyScheme;
+  version: string;
+  assigned: number;
+  outside: number;
+  unmapped: number;
+}
 
 export type AnalysisTab = 'monthly' | 'composition' | 'weekday' | 'mapping';
 export type AnalysisView = AnalysisTab;
@@ -110,6 +158,9 @@ export interface Filters {
    * [] = explicitly none (no records).
    */
   weekdays?: readonly IsoWeekday[] | null;
+  /** Official polygon membership: omitted/null = unrestricted, [] = explicitly none. */
+  areas?: readonly string[] | null;
+  areaScheme?: GeographyScheme;
 }
 
 /**
@@ -153,6 +204,7 @@ export interface MapParams {
   mode: MapMode;
   cell: number;
   zoom: number;
+  scheme?: GeographyScheme;
 }
 
 export type CountingUnit = 'source_records' | (string & {});
@@ -422,6 +474,8 @@ export interface MapResponse {
   points: MapPoint[];
   cells: MapCell[];
   clusters?: MapCluster[];
+  areas?: AdministrativeAreaCount[];
+  geography?: GeographyAccounting;
   cellSize?: number;
   requestedCellSize?: number;
   coarsened?: boolean;
@@ -457,6 +511,13 @@ export interface MapClustersResponse extends MapResponse {
   coarsened: boolean;
   maxClusters: number;
   scope: MapClusterScope;
+}
+
+export interface MapDistrictsResponse extends MapResponse {
+  mode: 'districts';
+  truncated: false;
+  areas: AdministrativeAreaCount[];
+  geography: GeographyAccounting;
 }
 
 export const ANALYSIS_MONTHLY_CAP_MONTHS = 600;

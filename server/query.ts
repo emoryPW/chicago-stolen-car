@@ -2,7 +2,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import { all, get, num, str } from './db';
 import { CPD_SOURCE_ID, CRIME_SOURCE_ID } from './catalog';
 import { likePattern, MAP_POINT_LIMIT, type Filters, type Paging, type View } from './validate';
-import type { SourceCount } from '../shared/api';
+import type { GeographyScheme, SourceCount } from '../shared/api';
+import {
+  getCompiledGeography,
+  selectedAreaComponentBounds,
+  type CandidateAreaBounds,
+  type CompiledCatalog,
+} from './geography';
 
 /**
  * Default analytics suppression, expressed once and reused by every endpoint so totals,
@@ -63,6 +69,80 @@ export const ISO_WEEKDAY_SQL = `CASE WHEN ((
 export interface WhereClause {
   sql: string;
   params: unknown[];
+}
+
+export interface AreaPredicateClause {
+  /** Candidate bounding-box disjunction SQL (`(e.latitude >= ? AND ...) OR ...`). */
+  candidateBoundsSql: string;
+  /** Parameters for `candidateBoundsSql` (`[south, north, west, east, ...]`). */
+  candidateBoundsParams: number[];
+  /** Complete SQL predicate including MAPPED_SQL, candidate bounds, and lazy CASE-guarded exact atlas_area. */
+  sql: string;
+  /** Complete bound parameters for `sql`. */
+  params: unknown[];
+  /** The resolved candidate component bounds from the catalog. */
+  bounds: readonly CandidateAreaBounds[];
+}
+
+/**
+ * Builds a parameterized area predicate that prunes candidate rows by selected polygon
+ * component bounding boxes before evaluating the authoritative scalar `atlas_area`.
+ *
+ * Guarded inside lazy SQL `CASE` so SQLite's query optimizer cannot invoke the JavaScript
+ * scalar function on rows outside the selected component boxes, even under complex joins,
+ * facets or alternative index selections.
+ */
+export function buildAreaPredicate(
+  scheme: GeographyScheme,
+  areas: readonly string[],
+  catalog: CompiledCatalog = getCompiledGeography(scheme),
+): AreaPredicateClause {
+  if (areas.length === 0) {
+    return {
+      candidateBoundsSql: '1 = 0',
+      candidateBoundsParams: [],
+      sql: '1 = 0',
+      params: [],
+      bounds: Object.freeze([]),
+    };
+  }
+
+  const canonicalAreas = Array.from(new Set(areas)).sort((a, b) => Number(a) - Number(b));
+  const bounds = selectedAreaComponentBounds(catalog, canonicalAreas);
+  if (bounds.length === 0) {
+    return {
+      candidateBoundsSql: '1 = 0',
+      candidateBoundsParams: [],
+      sql: '1 = 0',
+      params: [],
+      bounds: Object.freeze([]),
+    };
+  }
+
+  const boxClauses = bounds.map(
+    () => '(e.latitude >= ? AND e.latitude <= ? AND e.longitude >= ? AND e.longitude <= ?)',
+  );
+  const candidateBoundsSql =
+    boxClauses.length === 1 ? boxClauses[0] : `(${boxClauses.join(' OR ')})`;
+  const candidateBoundsParams = bounds.flatMap((b) => [b.south, b.north, b.west, b.east]);
+
+  const matchSql =
+    canonicalAreas.length === 1
+      ? 'atlas_area(?, e.latitude, e.longitude) = ?'
+      : `atlas_area(?, e.latitude, e.longitude) IN (${canonicalAreas.map(() => '?').join(', ')})`;
+  const matchParams: unknown[] = [scheme, ...canonicalAreas];
+
+  const guardedSql = `CASE WHEN (${MAPPED_SQL}) AND ${candidateBoundsSql} THEN ${matchSql} ELSE 0 END`;
+  const sql = `(${MAPPED_SQL}) AND ${candidateBoundsSql} AND (${guardedSql})`;
+  const params: unknown[] = [...candidateBoundsParams, ...candidateBoundsParams, ...matchParams];
+
+  return {
+    candidateBoundsSql,
+    candidateBoundsParams,
+    sql,
+    params,
+    bounds,
+  };
 }
 
 /**
@@ -155,6 +235,17 @@ export function buildWhere(filters: Filters, view: View): WhereClause {
         `e.occurred_date IS NOT NULL AND (${ISO_WEEKDAY_SQL}) IN (${filters.weekdays.map(() => '?').join(', ')})`,
       );
       params.push(...filters.weekdays);
+    }
+  }
+
+  if (filters.areas !== undefined && filters.areas !== null) {
+    if (filters.areas.length === 0) {
+      parts.push('1 = 0');
+    } else {
+      const scheme = filters.areaScheme ?? 'police';
+      const areaPredicate = buildAreaPredicate(scheme, filters.areas);
+      parts.push(areaPredicate.sql);
+      params.push(...areaPredicate.params);
     }
   }
 

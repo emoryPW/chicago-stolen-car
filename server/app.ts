@@ -4,10 +4,12 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import type { DatabaseSync } from 'node:sqlite';
 import type { ReadyChecks, ReadyResponse } from '../shared/api';
 import { buildAnalysis } from './analysis';
+import { aggregateDistricts } from './areas';
 import { ReadCache } from './cache';
 import { listMapClusters } from './clusters';
 import { isClientAvailable, type Config } from './config';
 import { readSnapshot } from './db';
+import { getGeographyCatalog, registerAtlasAreaFunction } from './geography';
 import { buildMeta, buildWarnings, listSources, serializeContext } from './meta';
 import {
   buildFacetWhere,
@@ -29,6 +31,7 @@ import {
   HttpError,
   MAP_POINT_LIMIT,
   parseFilters,
+  parseGeographyScheme,
   parseMapParams,
   parsePaging,
 } from './validate';
@@ -104,6 +107,7 @@ export interface AppOptions {
 }
 
 export function createApp(db: DatabaseSync, config: Config, options: AppOptions = {}): express.Express {
+  registerAtlasAreaFunction(db);
   const app = express();
   const cache = options.readCache === false ? undefined : (options.readCache ?? new ReadCache(db));
   app.disable('x-powered-by');
@@ -231,6 +235,16 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
   );
 
   app.get(
+    '/api/geography',
+    route((req, res) => {
+      const query = asQuery(req.query);
+      const scheme = parseGeographyScheme(query, 'scheme');
+      const catalog = getGeographyCatalog(scheme);
+      res.json(catalog.response);
+    }),
+  );
+
+  app.get(
     '/api/summary',
     route((req, res) => {
       const body = readSnapshot(db, () => {
@@ -304,7 +318,7 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
           query,
           sources.map((source) => source.id),
         );
-        const { mode, cell, zoom } = parseMapParams(query);
+        const { mode, cell, zoom, scheme } = parseMapParams(query);
         const where = buildWhere(filters, filters.view);
         // `total` is every matching mapped row; points are an evenly spaced sample of at most
         // MAP_POINT_LIMIT of them, cells and clusters are not sampled.
@@ -314,6 +328,27 @@ export function createApp(db: DatabaseSync, config: Config, options: AppOptions 
           counting: counting(db, filters, filters.view),
           warnings: buildWarnings(db, filters, filters.view, config, now),
         };
+        if (mode === 'districts') {
+          const baseTotals = totals(db, where);
+          const districtResult = aggregateDistricts(
+            db,
+            where,
+            scheme ?? 'police',
+            total,
+            baseTotals.unmapped,
+          );
+          return {
+            mode,
+            total,
+            truncated: false,
+            points: [],
+            cells: [],
+            areas: districtResult.areas,
+            geography: districtResult.geography,
+            counting: shared.counting,
+            warnings: shared.warnings,
+          };
+        }
         if (mode === 'heatmap') {
           return {
             mode,

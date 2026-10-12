@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  boundsFromFeatureBbox,
   boundsOf,
+  boundsOfFeatures,
   canFitClusterLabel,
   cellBounds,
   cellCenter,
   cellSizeMeters,
+  centerFromFeatureBbox,
   clampMapZoom,
   clusterBubbleRadius,
   clusterHaloRadius,
@@ -14,6 +17,7 @@ import {
   computeClusterMaxRadius,
   createZoomReporter,
   describeCellSize,
+  formatAdministrativeAreaName,
   groupByPosition,
   hasScreenCollision,
   isMappable,
@@ -311,5 +315,42 @@ describe('cluster zoom bands and quantitative bubble geometry', () => {
     // Way outside
     const resNone = resolveClusterForAnchor(clusters, 41.5, -87.1, 0.01);
     expect(resNone).toBeNull();
+  });
+});
+
+describe('official administrative area formatting and feature bounds', () => {
+  it('formats police districts and retains Source area 31 without inventing an airport meaning', () => {
+    expect(formatAdministrativeAreaName('1', 'Central', 'police')).toBe('District 1 (Central)');
+    expect(formatAdministrativeAreaName('12', 'District 12', 'police')).toBe('District 12');
+    expect(formatAdministrativeAreaName('31', 'Source area 31', 'police')).toBe('Source area 31');
+    expect(formatAdministrativeAreaName('31', '31ST', 'police')).toBe('Source area 31');
+    expect(formatAdministrativeAreaName('31', undefined, 'police')).not.toMatch(/airport/i);
+  });
+
+  it('formats community areas with name and canonical ID', () => {
+    expect(formatAdministrativeAreaName('32', 'LOOP', 'community')).toBe('LOOP (#32)');
+    expect(formatAdministrativeAreaName('8', undefined, 'community')).toBe('Community Area 8');
+  });
+
+  it('converts feature bbox [west, south, east, north] into Leaflet bounds and center', () => {
+    const bbox: [number, number, number, number] = [-87.7, 41.8, -87.6, 41.9];
+    expect(boundsFromFeatureBbox(bbox)).toEqual([
+      [41.8, -87.7],
+      [41.9, -87.6],
+    ]);
+    const [lat, lng] = centerFromFeatureBbox(bbox);
+    expect(lat).toBeCloseTo(41.85, 5);
+    expect(lng).toBeCloseTo(-87.65, 5);
+
+    expect(
+      boundsOfFeatures([
+        { bbox: [-87.7, 41.8, -87.6, 41.9] },
+        { bbox: [-87.8, 41.7, -87.5, 42.0] },
+      ]),
+    ).toEqual([
+      [41.7, -87.8],
+      [42.0, -87.5],
+    ]);
+    expect(boundsOfFeatures([])).toBeNull();
   });
 });

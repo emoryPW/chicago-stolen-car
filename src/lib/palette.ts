@@ -118,3 +118,172 @@ export function heatLegend(max: number, theme: 'light' | 'dark', steps = 6): Hea
     };
   });
 }
+
+export type ColorScaleMode = 'log' | 'percentile';
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  return [r, g, b];
+}
+
+function formatHexRgb(r: number, g: number, b: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return `#${clamp(r).toString(16).padStart(2, '0')}${clamp(g).toString(16).padStart(2, '0')}${clamp(b).toString(16).padStart(2, '0')}`;
+}
+
+/**
+ * Relative luminance of a hex color in [0, 1] per WCAG 2.1, used to verify monotone ramps.
+ */
+export function hexRelativeLuminance(hex: string): number {
+  const [r, g, b] = parseHexRgb(hex).map((c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * Continuous single-hue blue interpolation over `t` in [0, 1].
+ * Light mode interpolates light -> dark (`#cde2fb` -> `#0d366b`).
+ * Dark mode flips the ramp (`#0d366b` -> `#cde2fb`) so higher values stand furthest from the dark surface.
+ */
+export function interpolateBlueRamp(t: number, theme: 'light' | 'dark'): string {
+  const clamped = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
+  const stops = theme === 'dark' ? [...BLUE_RAMP].reverse() : [...BLUE_RAMP];
+  const maxIndex = stops.length - 1;
+  const scaled = clamped * maxIndex;
+  const lowerIdx = Math.min(maxIndex, Math.floor(scaled));
+  const upperIdx = Math.min(maxIndex, lowerIdx + 1);
+  const frac = scaled - lowerIdx;
+
+  const [r1, g1, b1] = parseHexRgb(stops[lowerIdx]);
+  const [r2, g2, b2] = parseHexRgb(stops[upperIdx]);
+
+  return formatHexRgb(
+    r1 + (r2 - r1) * frac,
+    g1 + (g2 - g1) * frac,
+    b1 + (b2 - b1) * frac,
+  );
+}
+
+/**
+ * Distinct empty fill for zero-count administrative areas (never mapped onto the positive ramp).
+ */
+export function zeroAreaFill(theme: 'light' | 'dark'): string {
+  return theme === 'dark' ? '#1e2631' : '#f1f3f6';
+}
+
+/**
+ * Logarithmic count normalization: `log1p(count) / log1p(max)` with an empty guard.
+ */
+export function log1pNormalized(count: number, maxCount: number): number {
+  if (!Number.isFinite(count) || !Number.isFinite(maxCount) || count <= 0 || maxCount <= 0) {
+    return 0;
+  }
+  const denom = Math.log1p(maxCount);
+  if (denom <= 0) return 0;
+  return Math.max(0, Math.min(1, Math.log1p(count) / denom));
+}
+
+/**
+ * Empirical mid-rank percentile among positive counts in [0, 1].
+ * Ties receive identical mid-ranks; denominator is `n - 1`; singleton or all-equal domains map to 0.5.
+ * Zero or non-positive counts return 0 (and are styled separately as empty).
+ */
+export function empiricalMidRankPercentile(
+  count: number,
+  positiveCounts: readonly number[],
+): number {
+  if (!Number.isFinite(count) || count <= 0) return 0;
+  const positives = positiveCounts.filter((v) => Number.isFinite(v) && v > 0);
+  if (positives.length === 0) return 0;
+  if (positives.length === 1) return 0.5;
+
+  let minVal = positives[0];
+  let maxVal = positives[0];
+  let less = 0;
+  let equal = 0;
+
+  for (const val of positives) {
+    if (val < minVal) minVal = val;
+    if (val > maxVal) maxVal = val;
+    if (val < count) less += 1;
+    else if (val === count) equal += 1;
+  }
+
+  if (minVal === maxVal) return 0.5;
+  if (equal === 0) {
+    if (count <= minVal) return 0;
+    if (count >= maxVal) return 1;
+    return Math.max(0, Math.min(1, less / (positives.length - 1)));
+  }
+
+  const midRank = less + (equal - 1) / 2;
+  return Math.max(0, Math.min(1, midRank / (positives.length - 1)));
+}
+
+export interface ContinuousScaleSample {
+  count: number;
+  isZero: boolean;
+  t: number;
+  color: string;
+  percentileRank: number | null;
+}
+
+/**
+ * Evaluate continuous color and rank metadata for a single area or heatmap cell count.
+ */
+export function evaluateContinuousColor(
+  count: number,
+  scale: ColorScaleMode,
+  positiveCounts: readonly number[],
+  theme: 'light' | 'dark',
+): ContinuousScaleSample {
+  const positives = positiveCounts.filter((v) => Number.isFinite(v) && v > 0);
+  const maxCount = positives.reduce((max, v) => (v > max ? v : max), 0);
+
+  if (!Number.isFinite(count) || count <= 0 || maxCount <= 0) {
+    return {
+      count: 0,
+      isZero: true,
+      t: 0,
+      color: zeroAreaFill(theme),
+      percentileRank: null,
+    };
+  }
+
+  const percentileRank = empiricalMidRankPercentile(count, positives);
+  const t = scale === 'percentile' ? percentileRank : log1pNormalized(count, maxCount);
+
+  return {
+    count,
+    isZero: false,
+    t,
+    color: interpolateBlueRamp(t, theme),
+    percentileRank,
+  };
+}
+
+/**
+ * Format an empirical percentile rank in [0, 1] as a faithful percentile label
+ * (e.g. "0th %ile", "50th %ile", "100th %ile", or "16.7th %ile" / "83.3th %ile" for tied domains).
+ */
+export function formatPercentileRank(rank0to1: number): string {
+  const pct = Math.max(0, Math.min(100, rank0to1 * 100));
+  const roundedTenths = Math.round(pct * 10) / 10;
+  const formattedNum = Number.isInteger(roundedTenths)
+    ? String(roundedTenths)
+    : roundedTenths.toFixed(1);
+  return `${formattedNum}th %ile`;
+}
+
+/**
+ * CSS linear-gradient string for rendering the continuous ramp bar in the legend.
+ */
+export function continuousRampGradient(theme: 'light' | 'dark'): string {
+  const stops = theme === 'dark' ? [...BLUE_RAMP].reverse() : [...BLUE_RAMP];
+  return `linear-gradient(90deg, ${stops.join(', ')})`;
+}

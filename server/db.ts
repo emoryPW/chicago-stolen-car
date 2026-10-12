@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { schemaPath } from './config';
 import type { ReadCache } from './cache';
+import { registerAtlasAreaFunction } from './geography';
 
 export type Row = Record<string, unknown>;
 
@@ -26,6 +27,7 @@ export function openDatabase(databasePath: string, busyTimeoutMs = 5000): Databa
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec(fs.readFileSync(schemaPath, 'utf8'));
   ensurePublicIdSalt(db);
+  registerAtlasAreaFunction(db);
   return db;
 }
 

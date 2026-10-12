@@ -247,6 +247,33 @@ export default function MethodologyPanel({
 
           <WhyTowsLookLow meta={meta} />
 
+          <h3 className="subhead">Why some fields are blank or incomplete</h3>
+          <ul className="prose-list">
+            <li>
+              <strong>Vehicle make and model year.</strong> The Chicago Data Portal historical crime
+              dataset does not publish vehicle make or model year. Only the Chicago Police Find My Car
+              operational search records vehicle attributes, and even there some records omit them.
+              Vehicle model year is the manufacturer year of the car, never the event year.
+            </li>
+            <li>
+              <strong>Missing event dates.</strong> Find My Car lists many operational record types
+              (such as repossessions, lost or stolen plates, and older holds) without a tow date. The
+              Atlas retains these undated rows with a null event date rather than inventing a
+              timestamp.
+            </li>
+            <li>
+              <strong>Unmapped coordinates.</strong> Records with no recognizable hundred-block, or
+              where no official crime report provides coordinates for that block, remain unmapped and
+              are counted off the map rather than placed at a guessed coordinate.
+            </li>
+            <li>
+              <strong>Official boundaries.</strong> Police districts use City boundary dataset{' '}
+              <code>24zt-jpfn</code> (22 numbered districts plus the separate <code>Source area 31</code>{' '}
+              group retained verbatim without an invented meaning). Community areas use dataset{' '}
+              <code>igwz-8jzy</code> (77 statistical planning areas, not electoral wards).
+            </li>
+          </ul>
+
           <h3 className="subhead">Sources</h3>
           <ul className="prose-list">
             {OFFICIAL_SOURCES.map((source) => (

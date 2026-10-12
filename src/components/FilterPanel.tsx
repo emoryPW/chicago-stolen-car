@@ -1,7 +1,7 @@
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { CalendarRange, Crosshair, MapPin, Search, X } from 'lucide-react';
-import type { MetaSource, ViewMode } from '../types/api';
+import { Building2, CalendarRange, Crosshair, MapPin, Search, X } from 'lucide-react';
+import type { GeographyFeature, GeographyScheme, MetaSource, ViewMode } from '../types/api';
 import { ISO_WEEKDAYS, LOCATION_METHODS } from '../types/api';
 import type { Filters } from '../lib/filters';
 import {
@@ -17,11 +17,14 @@ import {
   activePresetId,
   activeSourceTypePresetId,
   activeWeekdayPresetId,
+  applyAreaScheme,
   applyDateBounds,
   applyDatedFilter,
   applySourceTypePreset,
   applyWeekdaysFilter,
   effectiveSources,
+  isAreaSelected,
+  isEmptyAreaSelection,
   isEmptyLocationSelection,
   isEmptySourceSelection,
   isEmptyTypeSelection,
@@ -30,6 +33,7 @@ import {
   isSourceSelected,
   isTypeSelected,
   isWeekdaySelected,
+  toggleAreaId,
   toggleLocation,
   toggleSource,
   toggleType,
@@ -39,7 +43,7 @@ import { DATE_PRESETS, activeDatePresetId, presetWindow } from '../lib/dates';
 import type { TypeCatalogEntry } from '../lib/typeCatalog';
 import { typeStyle } from '../lib/palette';
 import { formatCount } from '../lib/format';
-import { locationMethodLabel } from '../lib/geo';
+import { formatAdministrativeAreaName, locationMethodLabel } from '../lib/geo';
 import type { SourceCatalogEntry } from '../lib/sources';
 import { statusPresentation } from '../lib/sources';
 import {
@@ -63,6 +67,9 @@ interface FilterPanelProps {
   undatedTotal: number;
   rangeError: string | null;
   triggerRef?: RefObject<HTMLButtonElement>;
+  geographyFeatures?: readonly GeographyFeature[];
+  boundaryScheme?: GeographyScheme;
+  onBoundarySchemeChange?: (scheme: GeographyScheme) => void;
 }
 
 const COMPACT_QUERY = '(max-width: 1023px)';
@@ -97,6 +104,9 @@ export default function FilterPanel({
   undatedTotal,
   rangeError,
   triggerRef,
+  geographyFeatures = [],
+  boundaryScheme = 'police',
+  onBoundarySchemeChange,
 }: FilterPanelProps) {
   const [compact, setCompact] = useState<boolean>(readCompactMatch);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -108,6 +118,10 @@ export default function FilterPanel({
     sourceCatalog ?? sources.map((source) => ({ source, selectedCount: null }));
   const knownCodes = catalog.map((entry) => entry.code);
   const knownSourceIds = sources.map((source) => source.id);
+  const knownAreaIds = geographyFeatures.map((f) => f.id);
+  const activeScheme = filters.areaScheme ?? boundaryScheme;
+  const emptyAreas = isEmptyAreaSelection(filters.areas);
+  const allAreasSelected = filters.areas === null || filters.areas === undefined;
   const preset = activePresetId(filters.types);
   const sourceTypePreset = activeSourceTypePresetId(filters);
   const locationPreset = activeLocationPresetId(filters.locations);
@@ -511,6 +525,97 @@ export default function FilterPanel({
             </button>
           </div>
         ) : null}
+      </section>
+
+      <section className="field-group" aria-labelledby="filter-areas">
+        <h3 className="field-group__title" id="filter-areas">
+          <Building2 size={14} aria-hidden="true" /> Official administrative areas
+        </h3>
+
+        <label className="field">
+          <span className="field__label">Boundary scheme</span>
+          <select
+            aria-label="Filter boundary scheme"
+            value={activeScheme}
+            onChange={(event) => {
+              const nextScheme = event.target.value as GeographyScheme;
+              onBoundarySchemeChange?.(nextScheme);
+              onChange(applyAreaScheme(filters, nextScheme));
+            }}
+          >
+            <option value="police">Police boundary areas (22 districts + Source area 31)</option>
+            <option value="community">Community areas (77 areas)</option>
+          </select>
+        </label>
+
+        <div className="preset-row" role="group" aria-label="Administrative area presets">
+          <button
+            type="button"
+            className="chip"
+            aria-pressed={allAreasSelected}
+            title="Include records across all official areas, plus outside and unmapped records."
+            onClick={() => update({ areas: null, areaScheme: activeScheme })}
+          >
+            All areas
+          </button>
+          <button
+            type="button"
+            className="chip"
+            aria-pressed={emptyAreas}
+            title="Select no administrative areas. The query stays valid and returns nothing."
+            onClick={() => update({ areas: [], areaScheme: activeScheme })}
+          >
+            None
+          </button>
+        </div>
+
+        {geographyFeatures.length > 0 ? (
+          <details className="areas-sidebar-disclosure">
+            <summary className="areas-sidebar-disclosure__summary">
+              Select specific{' '}
+              {activeScheme === 'community' ? 'community areas' : 'police boundary areas'} (
+              {allAreasSelected
+                ? 'All'
+                : emptyAreas
+                  ? '0'
+                  : `${filters.areas?.length ?? 0} of ${geographyFeatures.length}`}
+              )
+            </summary>
+            <ul className="type-list type-list--areas-scroll">
+              {geographyFeatures.map((feat) => {
+                const checked = isAreaSelected(filters.areas, feat.id);
+                return (
+                  <li key={feat.id}>
+                    <label className="type-option type-option--location">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          update({
+                            areaScheme: activeScheme,
+                            areas: toggleAreaId(filters.areas, feat.id, knownAreaIds),
+                          })
+                        }
+                      />
+                      <span className="type-option__text">
+                        <span className="type-option__label">
+                          {formatAdministrativeAreaName(feat.id, feat.name, activeScheme)}
+                        </span>
+                        <span className="type-option__code">ID {feat.id}</span>
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          </details>
+        ) : null}
+
+        <p className="field-note">
+          True polygon membership filter (OR across selected area IDs). Selecting specific areas
+          excludes unmapped records and coordinates outside the boundary polygon.
+          {emptyAreas ? ' No administrative areas are selected, so no records match.' : ''}
+        </p>
       </section>
 
       <section className="field-group" aria-labelledby="filter-weekdays">

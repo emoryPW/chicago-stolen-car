@@ -16,6 +16,15 @@ npm start
 
 Open **http://127.0.0.1:3001**. On this working machine the imported database already exists; a fresh clone starts honestly empty because runtime data is deliberately not committed. For development, stop the production server first, then use `npm run dev` (UI on port 5173, API on 3001).
 
+### Explore years, seasons and official areas
+
+- **Year / Season or month** above the map filters every summary, chart, map and record table together. For example, **2026 Autumn** is September 1–November 30. Winter belongs to its starting year: **2026 Winter** is December 2026–February 2027. Custom dates remain available; records without event dates stay visible under All dates but cannot be assigned to a season.
+- **Areas** uses official City boundaries rather than square grid cells. Choose Police districts or the 77 Community areas; use the area inspector or multi-area checkboxes to apply actual polygon membership. The police source contains 22 numbered districts plus the separate, uninterpreted **Source area 31** group. Historical records use the downloaded boundary snapshot, not reconstructed historical district assignments.
+- **Heatmap** and official areas offer continuous **Logarithmic count** and **Percentile** color scales. Percentile is rank among positive values, not share of crimes or a risk score. Colors rescale with the selection/year; use the exact readouts and tables for numerical comparisons. Grid bubbles and the sampled Points view remain available separately.
+- Loaded dates, missing coordinates/dates and partial source coverage are visible. Missing vehicle attributes are labeled rather than invented; model year is not event year. Animation responds to navigation and selection, and reduced-motion preferences preserve an instant, correctly positioned map.
+
+Boundary attribution and the precise counting/season rules are recorded in [the API contract](docs/API.md) and [seasonal-area design](docs/SEASONAL-DISTRICTS.md). No new data import is required for these controls; a fresh clone still needs its own authorized source import.
+
 ### Load or refresh data
 
 ```sh
