@@ -3,9 +3,8 @@ import { describe, expect, it } from 'vitest';
 import CountLegend from './CountLegend';
 
 describe('CountLegend', () => {
-  it('renders continuous logarithmic count reference axis (0, expm1(0.5*log1p(max)), max) and separate observed readout for [9, 99]', () => {
-    // For max = 99: log1p(99) = ln(100), so t = 0.5 corresponds to expm1(0.5 * ln(100)) = 10 - 1 = 9.
-    // Count 9 is at t = 0.5, NOT at t = 0!
+  it('renders continuous logarithmic count reference axis (min, geometric midpoint, max) and separate observed readout for [9, 99]', () => {
+    // The ramp runs from the smallest to the largest positive count; t = 0.5 is sqrt(9 * 99) ≈ 30.
     const html = renderToStaticMarkup(
       <CountLegend
         maxCount={99}
@@ -20,17 +19,17 @@ describe('CountLegend', () => {
     expect(html).toContain('Records per police boundary area');
     expect(html).toContain('Logarithmic count');
     expect(html).toContain('0 (no records: 1)');
-    // Reference axis: 0 at t=0, 9 at t=0.5, 99 records at t=1
-    expect(html).toContain('<span class="continuous-ramp__end">0</span>');
-    expect(html).toMatch(/<span class="continuous-ramp__mid" style="left:50%">9<\/span>/);
+    // Reference axis: 9 at t=0, 30 at t=0.5, 99 records at t=1
+    expect(html).toContain('<span class="continuous-ramp__end">9</span>');
+    expect(html).toMatch(/<span class="continuous-ramp__mid" style="left:50%">30<\/span>/);
     expect(html).toContain('<span class="continuous-ramp__end">99 records</span>');
     // Observed readout below
     expect(html).toContain('Observed range: min <strong>9</strong>');
     expect(html).toContain('max <strong>99</strong> records');
   });
 
-  it('does not place observed median at t=0.5 on logarithmic ramp when median differs from inverse log midpoint', () => {
-    // [10, 50, 99]: observed median is 50, but true log midpoint at t=0.5 is 9.
+  it('does not place observed median at t=0.5 on logarithmic ramp when median differs from the geometric midpoint', () => {
+    // [10, 50, 99]: observed median is 50, but the log midpoint at t=0.5 is sqrt(10 * 99) ≈ 31.
     const html = renderToStaticMarkup(
       <CountLegend
         maxCount={99}
@@ -41,9 +40,9 @@ describe('CountLegend', () => {
       />,
     );
 
-    // Axis shows 0 -> 9 -> 99 records, NOT 10 -> 50 -> 99
-    expect(html).toContain('<span class="continuous-ramp__end">0</span>');
-    expect(html).toMatch(/<span class="continuous-ramp__mid" style="left:50%">9<\/span>/);
+    // Axis shows 10 -> 31 -> 99 records, NOT 10 -> 50 -> 99
+    expect(html).toContain('<span class="continuous-ramp__end">10</span>');
+    expect(html).toMatch(/<span class="continuous-ramp__mid" style="left:50%">31<\/span>/);
     // The midpoint span always carries a style attribute, so match any mid span
     // whose text is the observed median rather than an attribute-less literal.
     expect(html).not.toMatch(/<span class="continuous-ramp__mid"[^>]*>50<\/span>/);
@@ -126,7 +125,7 @@ describe('CountLegend', () => {
         positiveCounts={[1, 50]}
       />,
     );
-    expect(logHtml).toContain('Logarithmic count (log1p(count) / log1p(max)) in the active selection.');
+    expect(logHtml).toContain('Logarithmic count, scaled from the smallest to the largest positive count in the active selection.');
     expect(logHtml).toContain('Colors rescale with filters or years—not cross-year levels, population/parking rates, unique incidents, or current locations.');
 
     const percentileHtml = renderToStaticMarkup(

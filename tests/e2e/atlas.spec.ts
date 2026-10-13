@@ -3678,7 +3678,7 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
       });
       const expectedPosition = scale === 'percentile'
         ? 0.5
-        : Math.log1p(tick.labelValue) / Math.log1p(tick.maximum);
+        : 0.5;
       expect(tick.position).toBeCloseTo(expectedPosition, 4);
       expect(Math.abs(tick.center - (tick.barLeft + tick.barWidth * expectedPosition))).toBeLessThan(2);
     }

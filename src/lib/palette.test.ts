@@ -12,6 +12,7 @@ import {
   hexRelativeLuminance,
   interpolateBlueRamp,
   log1pNormalized,
+  logRangeNormalized,
   typeColor,
   typeStyle,
   zeroAreaFill,
@@ -108,6 +109,17 @@ describe('heatLegend', () => {
 });
 
 describe('continuous log and empirical mid-rank percentile scales', () => {
+  it('spreads a narrow high band across the log ramp', () => {
+    const counts = [20000, 30000, 47908];
+    const ts = counts.map((c) => evaluateContinuousColor(c, 'log', counts, 'light').t);
+    expect(ts[0]).toBe(0);
+    expect(ts[2]).toBe(1);
+    expect(ts[1]).toBeGreaterThan(0.4);
+    expect(ts[1]).toBeLessThan(0.7);
+    expect(logRangeNormalized(5, 5, 5)).toBe(1);
+    expect(logRangeNormalized(0, 5, 50)).toBe(0);
+  });
+
   it('computes log1pNormalized with empty guard', () => {
     expect(log1pNormalized(0, 100)).toBe(0);
     expect(log1pNormalized(10, 0)).toBe(0);

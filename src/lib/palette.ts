@@ -225,6 +225,19 @@ export function empiricalMidRankPercentile(
   return Math.max(0, Math.min(1, midRank / (positives.length - 1)));
 }
 
+/**
+ * Logarithmic normalization anchored at the smallest positive count in the current selection:
+ * `(ln c - ln min) / (ln max - ln min)`. A zero-anchored scale squeezes populations that sit in a narrow
+ * high band (e.g. 20k-48k per district) into the top few percent of the ramp. A singleton or tied domain maps to 1, as before.
+ */
+export function logRangeNormalized(count: number, minPositive: number, maxCount: number): number {
+  if (!Number.isFinite(count) || !Number.isFinite(minPositive) || !Number.isFinite(maxCount)) return 0;
+  if (count <= 0 || minPositive <= 0 || maxCount <= 0) return 0;
+  if (maxCount <= minPositive) return 1;
+  const t = (Math.log(count) - Math.log(minPositive)) / (Math.log(maxCount) - Math.log(minPositive));
+  return Math.max(0, Math.min(1, t));
+}
+
 export interface ContinuousScaleSample {
   count: number;
   isZero: boolean;
@@ -244,6 +257,7 @@ export function evaluateContinuousColor(
 ): ContinuousScaleSample {
   const positives = positiveCounts.filter((v) => Number.isFinite(v) && v > 0);
   const maxCount = positives.reduce((max, v) => (v > max ? v : max), 0);
+  const minPositive = positives.reduce((min, v) => (v < min ? v : min), Infinity);
 
   if (!Number.isFinite(count) || count <= 0 || maxCount <= 0) {
     return {
@@ -256,7 +270,7 @@ export function evaluateContinuousColor(
   }
 
   const percentileRank = empiricalMidRankPercentile(count, positives);
-  const t = scale === 'percentile' ? percentileRank : log1pNormalized(count, maxCount);
+  const t = scale === 'percentile' ? percentileRank : logRangeNormalized(count, minPositive, maxCount);
 
   return {
     count,

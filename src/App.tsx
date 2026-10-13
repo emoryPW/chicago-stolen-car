@@ -48,7 +48,7 @@ export default function App() {
   const [filters, setFilters] = useState<Filters>({ ...DEFAULT_FILTERS });
   const [mapMode, setMapMode] = useState<MapMode>('districts');
   const [boundaryScheme, setBoundaryScheme] = useState<GeographyScheme>('police');
-  const [colorScale, setColorScale] = useState<ColorScaleMode>('log');
+  const [colorScale, setColorScale] = useState<ColorScaleMode>('percentile');
   const [mapZoom, setMapZoom] = useState<number>(DEFAULT_ZOOM);
   const [cellSize, setCellSize] = useState(0.005);
   const [limit, setLimit] = useState(25);

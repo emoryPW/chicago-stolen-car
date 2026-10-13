@@ -58,7 +58,7 @@ export default function CountLegend({
         ? positives[Math.floor((positives.length - 1) / 2)]
         : Math.max(1, Math.round(Math.sqrt(minPos * maxPos)));
     const allEqual = positives.length <= 1 || minPos === maxPos;
-    const logMidTick = Math.round(Math.expm1(0.5 * Math.log1p(maxPos)));
+    const logMidTick = Math.round(Math.sqrt(minPos * maxPos));
     const scaleName =
       continuousScale === 'percentile' ? 'Percentile rank' : 'Logarithmic count';
 
@@ -88,7 +88,7 @@ export default function CountLegend({
           {positives.length > 0 ? (
             <div className="continuous-ramp">
               <span className="continuous-ramp__end">
-                {continuousScale === 'percentile' ? '0th %ile' : '0'}
+                {continuousScale === 'percentile' ? '0th %ile' : allEqual ? '0' : formatCount(minPos)}
               </span>
               <span
                 className="continuous-ramp__bar"
@@ -98,12 +98,12 @@ export default function CountLegend({
               <span
                 className="continuous-ramp__mid"
                 style={{
-                  left: `${continuousScale === 'percentile' ? 50 : (Math.log1p(logMidTick) / Math.log1p(maxPos)) * 100}%`,
+                  left: `50%`,
                 }}
               >
                 {continuousScale === 'percentile'
                   ? '50th %ile'
-                  : logMidTick > 0 && logMidTick < maxPos
+                  : logMidTick > minPos && logMidTick < maxPos
                     ? formatCount(logMidTick)
                     : ''}
               </span>
@@ -174,7 +174,7 @@ export default function CountLegend({
         <p className="count-legend__note">
           {continuousScale === 'percentile'
             ? 'Empirical mid-rank percentile of positive counts (rank order, not share of total).'
-            : 'Logarithmic count (log1p(count) / log1p(max)) in the active selection.'}{' '}
+            : 'Logarithmic count, scaled from the smallest to the largest positive count in the active selection.'}{' '}
           Colors rescale with filters or years—not cross-year levels, population/parking rates,
           unique incidents, or current locations.
         </p>
