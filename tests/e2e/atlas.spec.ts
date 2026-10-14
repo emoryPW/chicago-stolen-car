@@ -2148,6 +2148,49 @@ test.describe('Chicago Vehicle Atlas synthetic E2E', () => {
     await expect(analysisPanel).toContainText('1,380 mapped + 40 unmapped = 1,420 selected records');
   });
 
+  test('keeps keyboard chart selection through stationary pointer re-entry and permits real pointer movement', async ({ page }) => {
+    await installSyntheticApi(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.addInitScript(() => {
+      const state = window as Window & { __syntheticChartPointer?: { clientX: number; clientY: number } };
+      document.addEventListener('pointermove', (event) => {
+        state.__syntheticChartPointer = { clientX: event.clientX, clientY: event.clientY };
+      }, { passive: true });
+    });
+    await page.goto('/');
+    const panel = page.locator('.analysis-panel');
+    const readout = panel.locator('.chart-readout');
+    const chart = panel.locator('svg.chart-svg');
+    const firstColumn = panel.locator('.chart-column').first();
+    await firstColumn.hover();
+    await expect(readout).toContainText('310 records · Nov 2023');
+    await chart.focus();
+    await page.keyboard.press('Home');
+    await expect(readout).toHaveAttribute('aria-live', 'polite');
+    await page.keyboard.press('End');
+    await expect(readout).toContainText('Feb 2024');
+    await expect(readout).toContainText('Not collected');
+    await firstColumn.evaluate((element) => {
+      const point = (window as Window & { __syntheticChartPointer?: { clientX: number; clientY: number } }).__syntheticChartPointer;
+      if (!point) throw new Error('Synthetic pointer position was not captured');
+      element.dispatchEvent(new MouseEvent('mouseover', {
+        bubbles: true, relatedTarget: document.body, ...point,
+      }));
+    });
+    await expect(readout).toContainText('Feb 2024');
+    await expect(readout).toHaveAttribute('aria-live', 'polite');
+    await expect(chart).toBeFocused();
+    await panel.locator('.chart-column').nth(1).hover();
+    await expect(readout).toContainText('Dec 2023');
+    await expect(readout).toHaveAttribute('aria-live', 'off');
+    await page.keyboard.press('Home');
+    await expect(readout).toContainText('Nov 2023');
+    await expect(readout).toHaveAttribute('aria-live', 'polite');
+    await page.keyboard.press('End');
+    await expect(readout).toContainText('Feb 2024');
+    await expect(panel.locator('svg.chart-svg[tabindex="0"]')).toHaveCount(1);
+  });
+
   test('defaults to Areas map mode, synchronizes zoom across initial fit, area/record focus, and manual fit in both motion modes without refetching analysis', async ({
     page,
   }) => {

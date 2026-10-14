@@ -4,7 +4,7 @@ import type { AnalysisResponse, MetaSource } from '../types/api';
 import { DEFAULT_FILTERS } from '../lib/filters';
 import { heatBucketIndex, heatBuckets, heatRamp } from '../lib/palette';
 import { mergeTypeCatalog } from '../lib/typeCatalog';
-import AnalysisPanel from './AnalysisPanel';
+import AnalysisPanel, { isStationaryReentry } from './AnalysisPanel';
 
 const CRIMES = 'chicago-crimes';
 const FMC = 'cpd-find-my-car';
@@ -436,5 +436,26 @@ describe('AnalysisPanel', () => {
     expect(pendingLightHtml).toContain(
       `data-month="2026-10" data-month-index="25" class="matrix-cell matrix-cell--pending" style="background-color:${lightTopFill}" title="Oct 2026: 7,305 records (not yet fully collected)"`,
     );
+  });
+});
+
+describe('isStationaryReentry', () => {
+  const anchor = { x: 412, y: 640 };
+
+  it('ignores a same-position re-entry only while the keyboard owns the selection', () => {
+    expect(isStationaryReentry('keyboard', anchor, { x: 412, y: 640 })).toBe(true);
+    expect(isStationaryReentry('keyboard', anchor, { x: 413, y: 639 })).toBe(true);
+    expect(isStationaryReentry('pointer', anchor, { x: 412, y: 640 })).toBe(false);
+    expect(isStationaryReentry(null, anchor, { x: 412, y: 640 })).toBe(false);
+  });
+
+  it('lets real pointer movement through on either axis', () => {
+    expect(isStationaryReentry('keyboard', anchor, { x: 414, y: 640 })).toBe(false);
+    expect(isStationaryReentry('keyboard', anchor, { x: 412, y: 642 })).toBe(false);
+    expect(isStationaryReentry('keyboard', anchor, { x: 520, y: 700 })).toBe(false);
+  });
+
+  it('never guesses when the pointer position was never observed', () => {
+    expect(isStationaryReentry('keyboard', null, { x: 0, y: 0 })).toBe(false);
   });
 });

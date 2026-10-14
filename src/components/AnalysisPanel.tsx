@@ -1,5 +1,8 @@
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+} from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Grid3X3, Table2 } from 'lucide-react';
 import type { AnalysisResponse, AnalysisTab, MetaSource } from '../types/api';
 import type { ResolvedTheme } from '../hooks/useTheme';
@@ -55,6 +58,23 @@ const NARROW = 360;
 const NARROW_LEFT = 42;
 const HATCH_PREFIX = 'cva-analysis-uncollected';
 
+/**
+ * True when a hover event is the browser re-dispatching mouseenter for a pointer that has not
+ * moved since the keyboard took over (within one device pixel on both axes).
+ */
+export function isStationaryReentry(
+  modality: 'keyboard' | 'pointer' | null,
+  anchor: { x: number; y: number } | null,
+  point: { x: number; y: number },
+): boolean {
+  return (
+    modality === 'keyboard' &&
+    anchor !== null &&
+    Math.abs(point.x - anchor.x) <= 1 &&
+    Math.abs(point.y - anchor.y) <= 1
+  );
+}
+
 export default function AnalysisPanel({
   data,
   loading,
@@ -74,9 +94,48 @@ export default function AnalysisPanel({
     'columns' | 'matrix' | null
   >(null);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const [inputMode, setInputMode] = useState<'keyboard' | 'pointer' | null>(null);
+  const [inputMode, setInputModeState] = useState<'keyboard' | 'pointer' | null>(null);
   const [plotFocused, setPlotFocused] = useState(false);
   const { ref: wrapRef, width, measured } = useElementWidth(640);
+
+  // Input modality is mirrored in a ref so same-frame callbacks never read a stale closure.
+  const modalityRef = useRef<'keyboard' | 'pointer' | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  // Where the pointer sat when the keyboard took over; null when it was never seen moving.
+  const keyboardAnchorRef = useRef<{ x: number; y: number } | null>(null);
+
+  const changeInputMode = useCallback((mode: 'keyboard' | 'pointer' | null) => {
+    modalityRef.current = mode;
+    if (mode !== 'keyboard') keyboardAnchorRef.current = null;
+    setInputModeState(mode);
+  }, []);
+
+  const takeKeyboard = useCallback(() => {
+    const last = lastPointerRef.current;
+    keyboardAnchorRef.current = last ? { x: last.x, y: last.y } : null;
+    modalityRef.current = 'keyboard';
+    setInputModeState('keyboard');
+  }, []);
+
+  useEffect(() => {
+    const track = (event: MouseEvent) => {
+      lastPointerRef.current = { x: event.clientX, y: event.clientY };
+    };
+    window.addEventListener('mousemove', track, { passive: true });
+    return () => window.removeEventListener('mousemove', track);
+  }, []);
+
+  // A pointer entering a mark moves the selection, except a stationary re-entry (the browser
+  // re-dispatching mouseenter after layout or scroll at the same client position) while the
+  // keyboard owns the selection. Any real movement to another position hands control back.
+  const handleHoverIndex = (idx: number, event: ReactMouseEvent<Element>) => {
+    if (stale) return;
+    const point = { x: event.clientX, y: event.clientY };
+    lastPointerRef.current = point;
+    if (isStationaryReentry(modalityRef.current, keyboardAnchorRef.current, point)) return;
+    changeInputMode('pointer');
+    setActiveIndex(idx);
+  };
 
   const tabMeta = ANALYSIS_TABS.find((entry) => entry.id === tab) ?? ANALYSIS_TABS[0];
 
@@ -125,11 +184,11 @@ export default function AnalysisPanel({
   useEffect(() => {
     if (stale) {
       setActiveIndex(null);
-      setInputMode(null);
+      changeInputMode(null);
       return;
     }
     setActiveIndex((current) => clampMonthIndex(current, itemCount));
-    if (itemCount === 0) setInputMode(null);
+    if (itemCount === 0) changeInputMode(null);
   }, [tab, itemCount, stale, responseUrl]);
 
   const clampedIndex = stale ? null : clampMonthIndex(activeIndex, itemCount);
@@ -138,7 +197,7 @@ export default function AnalysisPanel({
   const handlePlotFocus = () => {
     if (stale || itemCount <= 0) return;
     setPlotFocused(true);
-    setInputMode('keyboard');
+    takeKeyboard();
     setActiveIndex((current) => {
       const clamped = clampMonthIndex(current, itemCount);
       if (clamped !== null) return clamped;
@@ -150,7 +209,7 @@ export default function AnalysisPanel({
     setPlotFocused(false);
     if (inputMode === 'keyboard') {
       setActiveIndex(null);
-      setInputMode(null);
+      changeInputMode(null);
     }
   };
 
@@ -159,14 +218,14 @@ export default function AnalysisPanel({
     if (tab === 'monthly' && !asTable && monthlyPresentation === 'matrix') {
       if (event.key === 'ArrowUp') {
         event.preventDefault();
-        setInputMode('keyboard');
+        takeKeyboard();
         const base = clampedIndex ?? Math.max(0, itemCount - 1);
         setActiveIndex(Math.min(itemCount - 1, base + 12));
         return;
       }
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        setInputMode('keyboard');
+        takeKeyboard();
         const base = clampedIndex ?? Math.max(0, itemCount - 1);
         setActiveIndex(Math.max(0, base - 12));
         return;
@@ -181,7 +240,7 @@ export default function AnalysisPanel({
     const next = stepMonthIndex(clampedIndex, normalizedKey, itemCount);
     if (next === null) return;
     event.preventDefault();
-    setInputMode('keyboard');
+    takeKeyboard();
     setActiveIndex(next);
   };
 
@@ -231,7 +290,7 @@ export default function AnalysisPanel({
                 onClick={() => {
                   setTab(item.id);
                   setActiveIndex(null);
-                  setInputMode(null);
+                  changeInputMode(null);
                 }}
               >
                 {item.label}
@@ -247,7 +306,7 @@ export default function AnalysisPanel({
                 aria-pressed={monthlyPresentation === 'columns'}
                 onClick={() => {
                   setMonthlyPresentationChoice('columns');
-                  setInputMode(null);
+                  changeInputMode(null);
                 }}
               >
                 <BarChart3 size={14} aria-hidden="true" /> Columns
@@ -258,7 +317,7 @@ export default function AnalysisPanel({
                 aria-pressed={monthlyPresentation === 'matrix'}
                 onClick={() => {
                   setMonthlyPresentationChoice('matrix');
-                  setInputMode(null);
+                  changeInputMode(null);
                 }}
               >
                 <Grid3X3 size={14} aria-hidden="true" /> Calendar matrix
@@ -349,27 +408,23 @@ export default function AnalysisPanel({
               clampedIndex={clampedIndex}
               stale={stale}
               theme={theme}
-              onHoverIndex={(idx) => {
-                if (stale) return;
-                setInputMode('pointer');
-                setActiveIndex(idx);
-              }}
+              onHoverIndex={handleHoverIndex}
               onFocusIndex={(idx) => {
                 if (stale) return;
                 setPlotFocused(true);
-                setInputMode('keyboard');
+                takeKeyboard();
                 setActiveIndex(idx);
               }}
               onKeyStep={(idx) => {
                 if (stale) return;
-                setInputMode('keyboard');
+                takeKeyboard();
                 setActiveIndex(idx);
               }}
               onBlur={() => {
                 setPlotFocused(false);
                 if (inputMode === 'keyboard') {
                   setActiveIndex(null);
-                  setInputMode(null);
+                  changeInputMode(null);
                 }
               }}
             />
@@ -411,15 +466,11 @@ export default function AnalysisPanel({
                 onFocus={handlePlotFocus}
                 onBlur={handlePlotBlur}
                 onKeyDown={handlePlotKeyDown}
-                onHoverIndex={(idx) => {
-                  if (stale) return;
-                  setInputMode('pointer');
-                  setActiveIndex(idx);
-                }}
+                onHoverIndex={handleHoverIndex}
                 onMouseLeave={() => {
                   if (!plotFocused) {
                     setActiveIndex(null);
-                    setInputMode(null);
+                    changeInputMode(null);
                   }
                 }}
               />
@@ -452,15 +503,11 @@ export default function AnalysisPanel({
             onFocus={handlePlotFocus}
             onBlur={handlePlotBlur}
             onKeyDown={handlePlotKeyDown}
-            onHoverIndex={(idx) => {
-              if (stale) return;
-              setInputMode('pointer');
-              setActiveIndex(idx);
-            }}
+            onHoverIndex={handleHoverIndex}
             onMouseLeave={() => {
               if (!plotFocused) {
                 setActiveIndex(null);
-                setInputMode(null);
+                changeInputMode(null);
               }
             }}
           />
@@ -500,15 +547,11 @@ export default function AnalysisPanel({
                 onFocus={handlePlotFocus}
                 onBlur={handlePlotBlur}
                 onKeyDown={handlePlotKeyDown}
-                onHoverIndex={(idx) => {
-                  if (stale) return;
-                  setInputMode('pointer');
-                  setActiveIndex(idx);
-                }}
+                onHoverIndex={handleHoverIndex}
                 onMouseLeave={() => {
                   if (!plotFocused) {
                     setActiveIndex(null);
-                    setInputMode(null);
+                    changeInputMode(null);
                   }
                 }}
               />
@@ -535,15 +578,11 @@ export default function AnalysisPanel({
             onFocus={handlePlotFocus}
             onBlur={handlePlotBlur}
             onKeyDown={handlePlotKeyDown}
-            onHoverIndex={(idx) => {
-              if (stale) return;
-              setInputMode('pointer');
-              setActiveIndex(idx);
-            }}
+            onHoverIndex={handleHoverIndex}
             onMouseLeave={() => {
               if (!plotFocused) {
                 setActiveIndex(null);
-                setInputMode(null);
+                changeInputMode(null);
               }
             }}
           />
@@ -572,7 +611,7 @@ interface MonthlySvgProps {
   onFocus: () => void;
   onBlur: () => void;
   onKeyDown: (event: ReactKeyboardEvent<SVGSVGElement>) => void;
-  onHoverIndex: (index: number) => void;
+  onHoverIndex: (index: number, event: ReactMouseEvent<Element>) => void;
   onMouseLeave: () => void;
 }
 
@@ -756,7 +795,7 @@ function MonthlyFacetedSvg({
                     key={point.month}
                     data-month={point.month}
                     className={`chart-column${isActive ? ' is-active' : ''}`}
-                    onMouseEnter={() => onHoverIndex(index)}
+                    onMouseEnter={(event) => onHoverIndex(index, event)}
                   >
                     <rect
                       className="chart-hit"
@@ -825,7 +864,7 @@ function MonthlyMatrixView({
   clampedIndex: number | null;
   stale: boolean;
   theme: ResolvedTheme;
-  onHoverIndex: (index: number) => void;
+  onHoverIndex: (index: number, event: ReactMouseEvent<Element>) => void;
   onFocusIndex: (index: number) => void;
   onKeyStep: (index: number) => void;
   onBlur: () => void;
@@ -957,8 +996,8 @@ function MonthlyMatrixView({
                             tabIndex={isRoving ? 0 : -1}
                             role="gridcell"
                             aria-label={cellTitle}
-                            onMouseEnter={() => {
-                              if (cell.monthIndex !== null) onHoverIndex(cell.monthIndex);
+                            onMouseEnter={(event) => {
+                              if (cell.monthIndex !== null) onHoverIndex(cell.monthIndex, event);
                             }}
                             onFocus={() => {
                               if (cell.monthIndex !== null) onFocusIndex(cell.monthIndex);
@@ -1145,7 +1184,7 @@ interface BarChartInteractionProps {
   onFocus: () => void;
   onBlur: () => void;
   onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
-  onHoverIndex: (index: number) => void;
+  onHoverIndex: (index: number, event: ReactMouseEvent<Element>) => void;
   onMouseLeave: () => void;
 }
 
@@ -1212,7 +1251,7 @@ function CompositionChart({
                   <li
                     key={`${facet.sourceId}-${row.code}`}
                     className={`hbar-row${isActive ? ' is-active' : ''}`}
-                    onMouseEnter={() => onHoverIndex(idx)}
+                    onMouseEnter={(event) => onHoverIndex(idx, event)}
                   >
                     <div className="hbar-row__label">
                       <span
@@ -1350,7 +1389,7 @@ interface WeekdaySvgProps {
   onFocus: () => void;
   onBlur: () => void;
   onKeyDown: (event: ReactKeyboardEvent<SVGSVGElement>) => void;
-  onHoverIndex: (index: number) => void;
+  onHoverIndex: (index: number, event: ReactMouseEvent<Element>) => void;
   onMouseLeave: () => void;
 }
 
@@ -1447,7 +1486,7 @@ function WeekdayFacetedSvg({
                     key={point.weekday}
                     data-weekday={point.weekday}
                     className={`chart-column${isActive ? ' is-active' : ''}`}
-                    onMouseEnter={() => onHoverIndex(index)}
+                    onMouseEnter={(event) => onHoverIndex(index, event)}
                   >
                     <rect
                       className="chart-hit"
@@ -1660,7 +1699,7 @@ function MappingChart({
                   <li
                     key={`${facet.sourceId}-${row.method}`}
                     className={`hbar-row${isActive ? ' is-active' : ''}`}
-                    onMouseEnter={() => onHoverIndex(idx)}
+                    onMouseEnter={(event) => onHoverIndex(idx, event)}
                   >
                     <div className="hbar-row__label">
                       <span className="hbar-row__name">{row.label}</span>
