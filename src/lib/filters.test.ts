@@ -9,6 +9,7 @@ import {
   applyAreasFilter,
   applyDateBounds,
   applyDatedFilter,
+  applyRecentWindow,
   applySourceTypePreset,
   buildFilterParams,
   canonicalizeAreaIds,
@@ -20,10 +21,13 @@ import {
   isEmptyLocationSelection,
   isEmptySelection,
   isEmptySourceSelection,
+  isCpdOnlySelection,
   isEmptyTypeSelection,
   isLocationSelected,
   isSourceSelected,
   isTypeSelected,
+  matchesRecentWindow,
+  rollRecentWindow,
   toggleAreaId,
   toggleLocation,
   toggleSource,
@@ -389,5 +393,85 @@ describe('administrative areas and boundary schemes', () => {
     expect(validateFilters(make({ areas: ['0'] }))).toMatch(/positive integers/i);
     expect(validateFilters(make({ areas: ['abc'] }))).toMatch(/positive integers/i);
     expect(validateFilters(make({ areaScheme: 'invalid' as any }))).toMatch(/police or community/i);
+  });
+});
+
+describe('rolling CPD windows', () => {
+  const TODAY = '2026-10-14';
+
+  it('sets dates, CPD-only scope and known dates', () => {
+    const next = applyRecentWindow(make({ source: 'chicago-crimes', dated: 'unknown' }), 7, TODAY);
+    expect(next.from).toBe('2026-10-08');
+    expect(next.to).toBe('2026-10-14');
+    expect(next.source).toBeNull();
+    expect(next.sources).toEqual(['cpd-find-my-car']);
+    expect(next.dated).toBe('known');
+    const params = buildFilterParams(next);
+    expect(params.get('sources')).toBe('cpd-find-my-car');
+    expect(params.has('source')).toBe(false);
+  });
+
+  it('preserves record types and every unrelated filter', () => {
+    const base = make({
+      types: ['STLVEH'],
+      q: 'MADISON',
+      locations: ['source'],
+      weekdays: [6, 7],
+      areas: ['4'],
+      areaScheme: 'community',
+      view: 'records',
+      bbox: [-87.7, 41.8, -87.6, 41.9],
+    });
+    const next = applyRecentWindow(base, 30, TODAY);
+    expect(next.types).toEqual(['STLVEH']);
+    expect(next.q).toBe('MADISON');
+    expect(next.locations).toEqual(['source']);
+    expect(next.weekdays).toEqual([6, 7]);
+    expect(next.areas).toEqual(['4']);
+    expect(next.areaScheme).toBe('community');
+    expect(next.view).toBe('records');
+    expect(next.bbox).toEqual(base.bbox);
+    expect(applyRecentWindow(make({ types: null }), 60, TODAY).types).toBeNull();
+  });
+
+  it('recognizes the active window and ends the intent on any scope or date change', () => {
+    const active = applyRecentWindow(make(), 7, TODAY);
+    expect(matchesRecentWindow(active, 7, TODAY)).toBe(true);
+    // Same dates, unrelated edit: intent survives.
+    expect(matchesRecentWindow({ ...active, q: 'x', types: ['TOW'] }, 7, TODAY)).toBe(true);
+    // Year, season or manual dates clear it.
+    expect(matchesRecentWindow({ ...active, from: '2026-10-07' }, 7, TODAY)).toBe(false);
+    expect(matchesRecentWindow({ ...active, to: null }, 7, TODAY)).toBe(false);
+    expect(matchesRecentWindow({ ...active, from: '2026-09-01', to: '2026-11-30' }, 7, TODAY)).toBe(false);
+    // Leaving CPD-only or dropping known dates clears it.
+    expect(matchesRecentWindow({ ...active, sources: null }, 7, TODAY)).toBe(false);
+    expect(matchesRecentWindow({ ...active, sources: ['chicago-crimes'] }, 7, TODAY)).toBe(false);
+    expect(matchesRecentWindow({ ...active, sources: ['cpd-find-my-car', 'chicago-crimes'] }, 7, TODAY)).toBe(false);
+    expect(matchesRecentWindow({ ...active, dated: 'all' }, 7, TODAY)).toBe(false);
+    // A different length is a different window.
+    expect(matchesRecentWindow(active, 30, TODAY)).toBe(false);
+  });
+
+  it('isCpdOnlySelection reads the legacy single source too', () => {
+    expect(isCpdOnlySelection(make({ source: 'cpd-find-my-car' }))).toBe(true);
+    expect(isCpdOnlySelection(make())).toBe(false);
+    expect(isCpdOnlySelection(make({ sources: [] }))).toBe(false);
+  });
+
+  it('rolls forward at Chicago midnight without touching other filters', () => {
+    const active = applyRecentWindow(make({ q: 'A', types: ['TOW'] }), 7, TODAY);
+    const rolled = rollRecentWindow(active, 7, '2026-10-15');
+    expect(rolled).not.toBeNull();
+    expect(rolled?.from).toBe('2026-10-09');
+    expect(rolled?.to).toBe('2026-10-15');
+    expect(rolled?.q).toBe('A');
+    expect(rolled?.types).toEqual(['TOW']);
+    // No day change: same object, so no re-render or refetch.
+    expect(rollRecentWindow(active, 7, TODAY)).toBe(active);
+  });
+
+  it('never overwrites a manual range once sources left CPD-only', () => {
+    const manual = make({ from: '2025-01-01', to: '2025-12-31', dated: 'known', sources: null });
+    expect(rollRecentWindow(manual, 7, '2026-10-15')).toBeNull();
   });
 });

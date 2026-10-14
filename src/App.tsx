@@ -7,25 +7,34 @@ import HeadlineStats from './components/HeadlineStats';
 import MapPanel from './components/MapPanel';
 import MethodologyPanel from './components/MethodologyPanel';
 import PeriodNavigator from './components/PeriodNavigator';
+import RecentCpdStatus from './components/RecentCpdStatus';
 import RecordsTable from './components/RecordsTable';
 import WarningList from './components/WarningList';
 import { useApiResource } from './hooks/useApiResource';
+import { useChicagoToday } from './hooks/useChicagoToday';
+import { useRecentRefresh } from './hooks/useRecentRefresh';
 import { useTheme } from './hooks/useTheme';
 import {
   DEFAULT_FILTERS,
   activeFilterChips,
   applyAreaScheme,
   applyAreasFilter,
+  applyRecentWindow,
   countActiveFilters,
   describeEmptySelection,
   filterKey,
   isEmptySelection,
+  matchesRecentWindow,
+  rollRecentWindow,
   validateFilters,
 } from './lib/filters';
 import type { Filters } from './lib/filters';
+import type { RecentDays } from './lib/dates';
+import { recentWindow } from './lib/dates';
 import { mergeWarnings } from './lib/format';
 import { DEFAULT_ZOOM, clampMapZoom, resolveClusterForAnchor } from './lib/geo';
 import type { ColorScaleMode } from './lib/palette';
+import { findCpdSource, modeForRecentWindow } from './lib/recent';
 import { mergeSourceCatalog, sourceNameMap, sumUndated } from './lib/sources';
 import { mergeTypeCatalog } from './lib/typeCatalog';
 import type {
@@ -58,8 +67,10 @@ export default function App() {
   const [methodologyOpen, setMethodologyOpen] = useState(false);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
 
-  // "Today" is fixed for the session so date presets stay stable between renders.
-  const today = useMemo(() => new Date(), []);
+  // Chicago calendar day; changes only at Chicago midnight so presets stay stable between renders.
+  const today = useChicagoToday();
+  // Explicit rolling-window intent (CPD only). Null whenever dates or sources were set otherwise.
+  const [recentDays, setRecentDays] = useState<RecentDays | null>(null);
 
   const rangeError = useMemo(() => validateFilters(filters), [filters]);
   const query = useMemo(() => filterKey(filters), [filters]);
@@ -68,12 +79,39 @@ export default function App() {
 
   const updateFilters = useCallback((next: Filters) => {
     setFilters(next);
+    // Unrelated edits that leave the same window and CPD-only scope keep the rolling intent.
+    setRecentDays((current) =>
+      current !== null && matchesRecentWindow(next, current, today) ? current : null,
+    );
     if (next.areaScheme && next.areaScheme !== boundaryScheme) {
       setBoundaryScheme(next.areaScheme);
     }
     setOffset(0);
     setFocus(null);
-  }, [boundaryScheme]);
+  }, [boundaryScheme, today]);
+
+  const handleRecentWindow = useCallback(
+    (days: RecentDays) => {
+      setFilters((current) => applyRecentWindow(current, days, today));
+      setRecentDays(days);
+      setMapMode((current) => modeForRecentWindow(current));
+      setOffset(0);
+      setFocus(null);
+    },
+    [today],
+  );
+
+  // Roll an active window forward at Chicago midnight; manual ranges are never overwritten.
+  useEffect(() => {
+    if (recentDays === null) return;
+    const rolled = rollRecentWindow(filters, recentDays, today);
+    if (rolled === null) {
+      setRecentDays(null);
+    } else if (rolled !== filters) {
+      setFilters(rolled);
+      setOffset(0);
+    }
+  }, [today, recentDays, filters]);
 
   const handleModeChange = useCallback((nextMode: MapMode) => {
     setMapMode(nextMode);
@@ -195,6 +233,15 @@ export default function App() {
     return `/api/map?${query}&mode=points`;
   }, [rangeError, query, mapMode, boundaryScheme, mapZoom, cellSize]);
   const map = useApiResource<MapResponse>(mapUrl);
+
+  useRecentRefresh(recentDays !== null && !rangeError, [meta, summary, analysis, events, map]);
+
+  // When this page last finished reading the local meta endpoint (a local read, not a source refresh).
+  const [localReadAt, setLocalReadAt] = useState<Date | null>(null);
+  useEffect(() => {
+    if (meta.data) setLocalReadAt(new Date());
+  }, [meta.data]);
+  const recentRange = recentDays !== null ? recentWindow(recentDays, today) : null;
 
   const extraCodes = useMemo(() => {
     const codes = new Set<string>(filters.types ?? []);
@@ -422,7 +469,10 @@ export default function App() {
               onChange={updateFilters}
               dateRangeFrom={meta.data?.dateRange.from}
               dateRangeTo={meta.data?.dateRange.to}
-              referenceYear={today.getFullYear()}
+              referenceYear={Number(today.slice(0, 4))}
+              recentDays={recentDays}
+              onRecentWindow={handleRecentWindow}
+              today={today}
             />
           </div>
 
@@ -461,6 +511,21 @@ export default function App() {
             emptySelection={emptySelection}
             emptyReason={emptyReason}
           />
+
+          {recentDays !== null && recentRange ? (
+            <RecentCpdStatus
+              days={recentDays}
+              from={recentRange.from}
+              to={recentRange.to}
+              source={findCpdSource(meta.data?.sources)}
+              metaLoading={meta.loading}
+              metaError={meta.error}
+              selectedTotal={summary.loading || !summary.data ? null : summary.data.total}
+              mapMode={mapMode}
+              boundaryScheme={boundaryScheme}
+              localReadAt={localReadAt}
+            />
+          ) : null}
 
           <AnalysisPanel
             data={analysis.data}

@@ -541,8 +541,8 @@ a:hover {
 }
 
 .pill--count {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-ink);
+  color: var(--surface);
 }
 
 .segmented {
@@ -2921,6 +2921,56 @@ input[type='checkbox'] {
   color: var(--accent-ink);
   background: var(--accent-wash);
   border-color: var(--accent);
+}
+
+/* Recent CPD window status: quiet strip under the map, same lake accent as the period bar */
+.period-nav__badge--recent {
+  white-space: nowrap;
+}
+
+.recent-status {
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.4;
+  max-width: 96ch;
+}
+
+.recent-status p {
+  margin: 0;
+}
+
+.recent-status p + p {
+  margin-top: 3px;
+}
+
+.recent-status__lead {
+  color: var(--ink);
+}
+
+.recent-status__lead strong {
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+}
+
+.recent-status__icon {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 5px;
+  color: var(--accent-ink);
+}
+
+.recent-status__line--caution {
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.recent-status__fine {
+  color: var(--muted);
 }
 
 /* Continuous single-hue blue ramp legend */

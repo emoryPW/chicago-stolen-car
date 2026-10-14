@@ -140,6 +140,44 @@ export function presetWindow(years: number | null, today: Date | string): DateWi
   return { from: shiftIsoDateYears(toIsoDate(today), -years), to: null };
 }
 
+/** Rolling windows offered for the Find My Car (CPD) copy, counted in calendar days including today. */
+export const RECENT_WINDOW_DAYS = [7, 30, 60] as const;
+export type RecentDays = (typeof RECENT_WINDOW_DAYS)[number];
+
+export const RECENT_OPTION_PREFIX = 'recent-';
+
+export function recentOptionValue(days: RecentDays): string {
+  return `${RECENT_OPTION_PREFIX}${days}`;
+}
+
+/** Parse a `recent-N` select value; anything that is not an offered window gives null. */
+export function parseRecentOptionValue(value: string): RecentDays | null {
+  if (!value.startsWith(RECENT_OPTION_PREFIX)) return null;
+  const days = Number(value.slice(RECENT_OPTION_PREFIX.length));
+  return (RECENT_WINDOW_DAYS as readonly number[]).includes(days) ? (days as RecentDays) : null;
+}
+
+/**
+ * Shift a YYYY-MM-DD calendar date by whole days using pure UTC calendar arithmetic. No
+ * local-zone or DST arithmetic is involved, so 23/25-hour days, year ends and leap days
+ * cannot skew the result.
+ */
+export function shiftIsoDateDays(isoDate: string, deltaDays: number): string {
+  const [year, month, day] = isoDate.split('-').map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = shifted.getUTCFullYear();
+  return `${String(y).padStart(4, '0')}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Rolling window of `days` calendar days that includes today in America/Chicago:
+ * `from = today - (days - 1)`, `to = today`. It is never anchored to the loaded date range.
+ */
+export function recentWindow(days: number, today: Date | string): { from: string; to: string } {
+  const to = toIsoDate(today);
+  return { from: shiftIsoDateDays(to, -(days - 1)), to };
+}
+
 export function activeDatePresetId(
   from: string | null,
   to: string | null,

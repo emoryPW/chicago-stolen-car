@@ -61,7 +61,7 @@ interface FilterPanelProps {
   catalog: TypeCatalogEntry[];
   sources: MetaSource[];
   sourceCatalog?: SourceCatalogEntry[];
-  today: Date;
+  today: Date | string;
   open: boolean;
   onClose: () => void;
   undatedTotal: number;

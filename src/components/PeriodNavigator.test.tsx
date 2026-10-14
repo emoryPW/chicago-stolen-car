@@ -83,4 +83,38 @@ describe('PeriodNavigator', () => {
     expect(html1999).toContain('1999 Autumn');
     expect(html1999).toContain('<option value="1999" selected="">1999</option>');
   });
+  it('offers rolling CPD windows as an optgroup in the existing Season or month select', () => {
+    const html = renderToStaticMarkup(
+      <PeriodNavigator filters={DEFAULT_FILTERS} onChange={() => {}} referenceYear={2026} />,
+    );
+    expect(html).toContain('aria-label="Season or month"');
+    expect(html).toContain('<optgroup label="Recent police search (rolling)">');
+    expect(html).toContain('<option value="recent-7">Last 7 days (Find My Car)</option>');
+    expect(html).toContain('<option value="recent-30">Last 30 days (Find My Car)</option>');
+    expect(html).toContain('<option value="recent-60">Last 60 days (Find My Car)</option>');
+    expect(html).not.toContain('period-nav__badge--recent');
+  });
+
+  it('selects the active rolling option, shows an honest badge and no stale year', () => {
+    const html = renderToStaticMarkup(
+      <PeriodNavigator
+        filters={{
+          ...DEFAULT_FILTERS,
+          from: '2026-10-08',
+          to: '2026-10-14',
+          dated: 'known',
+          sources: ['cpd-find-my-car'],
+        }}
+        onChange={() => {}}
+        referenceYear={2026}
+        recentDays={7}
+      />,
+    );
+    expect(html).toContain('<option value="recent-7" selected="">Last 7 days (Find My Car)</option>');
+    expect(html).toContain('Last 7 days · Find My Car only');
+    expect(html).toContain('period-nav__badge--recent');
+    expect(html).toContain('<option value="recent" selected="">Rolling window</option>');
+    expect(html).not.toContain('Custom year');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-label="Previous year"/);
+  });
 });

@@ -18,6 +18,7 @@ import {
   WEEKDAY_MAX,
   WEEKDAY_MIN,
 } from '../types/api';
+import { recentWindow } from './dates';
 import { formatDateRange } from './format';
 import { locationMethodLabel } from './geo';
 import { sourceName } from './sources';
@@ -635,6 +636,67 @@ export function applyDateBounds(
     to: nextTo,
     dated: nextDated,
   };
+}
+
+/** Source id of the Chicago Police Find My Car copy; the only source rolling windows cover. */
+export const CPD_SOURCE_ID = 'cpd-find-my-car';
+
+/** True when the selection is exactly the CPD Find My Car source (new `sources` or legacy `source`). */
+export function isCpdOnlySelection(filters: Filters): boolean {
+  const active = effectiveSources(filters);
+  return active !== null && active.length === 1 && active[0] === CPD_SOURCE_ID;
+}
+
+/**
+ * Select a rolling CPD window: dates become the last `days` calendar days including today
+ * (America/Chicago), the source scope becomes CPD only and `dated` becomes `known`. Every
+ * other dimension (record types, locations, block search, bbox, weekdays, areas, counting
+ * view) is preserved; record types are never reset.
+ */
+export function applyRecentWindow(
+  filters: Filters,
+  days: number,
+  today: Date | string,
+): Filters {
+  return {
+    ...applyDateBounds(filters, recentWindow(days, today)),
+    source: null,
+    sources: [CPD_SOURCE_ID],
+  };
+}
+
+/**
+ * Whether `filters` still express the active rolling window for `today`: CPD only, known
+ * dates, and exactly the window's bounds. Used to keep or clear the explicit rolling intent
+ * after an edit, and to roll the window forward when the Chicago day changes.
+ */
+export function matchesRecentWindow(
+  filters: Filters,
+  days: number,
+  today: Date | string,
+): boolean {
+  const window = recentWindow(days, today);
+  return (
+    isCpdOnlySelection(filters) &&
+    (filters.dated ?? 'all') === 'known' &&
+    filters.from === window.from &&
+    filters.to === window.to
+  );
+}
+
+/**
+ * Roll an active rolling window to a new Chicago day without touching anything else.
+ * Returns the same object when nothing changes, and null when the filters are no longer
+ * CPD-only (the rolling intent has ended and manual ranges must not be overwritten).
+ */
+export function rollRecentWindow(
+  filters: Filters,
+  days: number,
+  today: Date | string,
+): Filters | null {
+  if (!isCpdOnlySelection(filters)) return null;
+  if (matchesRecentWindow(filters, days, today)) return filters;
+  return { ...filters, ...recentWindow(days, today), dated: 'known' };
 }
 
 /** True when any combinable dimension (`types`, `sources`, `locations`, `weekdays`, `areas`) is explicitly empty. */

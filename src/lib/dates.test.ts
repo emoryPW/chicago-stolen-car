@@ -5,7 +5,11 @@ import {
   daysInCalendarMonth,
   derivePeriodSelection,
   periodBounds,
+  parseRecentOptionValue,
   presetWindow,
+  recentOptionValue,
+  recentWindow,
+  shiftIsoDateDays,
   shiftIsoDateYears,
   stepYearPeriod,
   toIsoDate,
@@ -252,5 +256,57 @@ describe('availableYearsList', () => {
     const yearsPrev = availableYearsList('2001-01-01', '2026-10-11', 2026, '1999');
     expect(yearsPrev).toContain('1999');
     expect(yearsPrev[yearsPrev.length - 1]).toBe('1999');
+  });
+});
+
+describe('rolling recent windows (7/30/60 calendar days including today)', () => {
+  it('counts today as day one: from = today - (N - 1), to = today', () => {
+    expect(recentWindow(7, '2026-10-14')).toEqual({ from: '2026-10-08', to: '2026-10-14' });
+    expect(recentWindow(30, '2026-10-14')).toEqual({ from: '2026-09-15', to: '2026-10-14' });
+    expect(recentWindow(60, '2026-10-14')).toEqual({ from: '2026-08-16', to: '2026-10-14' });
+  });
+
+  it('uses the America/Chicago date, not UTC or the host zone', () => {
+    // 2026-10-15T02:30Z is still 2026-10-14 21:30 CDT in Chicago.
+    expect(recentWindow(7, new Date('2026-10-15T02:30:00Z'))).toEqual({
+      from: '2026-10-08',
+      to: '2026-10-14',
+    });
+    // 2026-10-15T05:30Z is 2026-10-15 00:30 CDT: the window has rolled.
+    expect(recentWindow(7, new Date('2026-10-15T05:30:00Z')).to).toBe('2026-10-15');
+  });
+
+  it('is safe across DST transitions (23 and 25 hour days)', () => {
+    // US spring forward 2026-03-08, fall back 2026-11-01.
+    expect(recentWindow(7, '2026-03-10')).toEqual({ from: '2026-03-04', to: '2026-03-10' });
+    expect(recentWindow(7, '2026-11-03')).toEqual({ from: '2026-10-28', to: '2026-11-03' });
+    expect(recentWindow(60, '2026-11-02').from).toBe('2026-09-04');
+  });
+
+  it('crosses year boundaries and leap days with calendar arithmetic', () => {
+    expect(recentWindow(7, '2026-01-03')).toEqual({ from: '2025-12-28', to: '2026-01-03' });
+    expect(recentWindow(30, '2024-03-05')).toEqual({ from: '2024-02-05', to: '2024-03-05' });
+    expect(recentWindow(7, '2024-03-02')).toEqual({ from: '2024-02-25', to: '2024-03-02' });
+    expect(recentWindow(7, '2023-03-02')).toEqual({ from: '2023-02-24', to: '2023-03-02' });
+    expect(recentWindow(60, '2024-03-01').from).toBe('2024-01-02');
+    expect(shiftIsoDateDays('2024-02-29', 1)).toBe('2024-03-01');
+    expect(shiftIsoDateDays('2025-01-01', -1)).toBe('2024-12-31');
+  });
+
+  it('covers exactly N distinct calendar days', () => {
+    for (const n of [7, 30, 60]) {
+      const { from, to } = recentWindow(n, '2026-10-14');
+      const span = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000;
+      expect(span + 1).toBe(n);
+    }
+  });
+
+  it('round-trips select values and rejects look-alikes', () => {
+    expect(recentOptionValue(30)).toBe('recent-30');
+    expect(parseRecentOptionValue('recent-7')).toBe(7);
+    expect(parseRecentOptionValue('recent-60')).toBe(60);
+    expect(parseRecentOptionValue('recent-14')).toBeNull();
+    expect(parseRecentOptionValue('summer')).toBeNull();
+    expect(parseRecentOptionValue('07')).toBeNull();
   });
 });

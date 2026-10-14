@@ -2,13 +2,16 @@ import type { FC } from 'react';
 import { useMemo } from 'react';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { Filters } from '../lib/filters';
-import { applyDateBounds } from '../lib/filters';
-import type { PeriodCode } from '../lib/dates';
+import { applyDateBounds, applyRecentWindow } from '../lib/filters';
+import type { PeriodCode, RecentDays } from '../lib/dates';
 import {
+  RECENT_WINDOW_DAYS,
   SEASON_MONTH_OPTIONS,
   availableYearsList,
   derivePeriodSelection,
+  parseRecentOptionValue,
   periodBounds,
+  recentOptionValue,
   stepYearPeriod,
 } from '../lib/dates';
 
@@ -18,6 +21,12 @@ interface PeriodNavigatorProps {
   dateRangeFrom?: string | null;
   dateRangeTo?: string | null;
   referenceYear?: number;
+  /** Explicit active rolling window (CPD only), owned by the app; null/undefined when none. */
+  recentDays?: RecentDays | null;
+  /** Select a rolling window; the app also keeps the heatmap-style map mode. */
+  onRecentWindow?: (days: RecentDays) => void;
+  /** Chicago "today", used only by the fallback when no `onRecentWindow` handler is given. */
+  today?: Date | string;
 }
 
 export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
@@ -26,6 +35,9 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
   dateRangeFrom,
   dateRangeTo,
   referenceYear = 2026,
+  recentDays = null,
+  onRecentWindow,
+  today,
 }) => {
   const derived = useMemo(
     () => derivePeriodSelection(filters.from, filters.to, filters.dated),
@@ -63,6 +75,12 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
   };
 
   const handlePeriodChange = (nextPeriodValue: string) => {
+    const recent = parseRecentOptionValue(nextPeriodValue);
+    if (recent !== null) {
+      if (onRecentWindow) onRecentWindow(recent);
+      else onChange(applyRecentWindow(filters, recent, today ?? new Date()));
+      return;
+    }
     if (nextPeriodValue === 'all') {
       onChange(applyDateBounds(filters, { from: null, to: null }, true));
       return;
@@ -108,7 +126,7 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
             <span className="field__label visually-hidden">Year</span>
             <select
               aria-label="Year"
-              value={activeYear}
+              value={recentDays ? 'recent' : activeYear}
               onChange={(e) => handleYearChange(e.target.value)}
             >
               <option value="all">All years</option>
@@ -117,7 +135,8 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
                   {y}
                 </option>
               ))}
-              {activeYear === 'custom' ? <option value="custom">Custom year</option> : null}
+              {recentDays ? <option value="recent">Rolling window</option> : null}
+              {!recentDays && activeYear === 'custom' ? <option value="custom">Custom year</option> : null}
             </select>
           </label>
 
@@ -125,7 +144,7 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
             <span className="field__label visually-hidden">Season or month</span>
             <select
               aria-label="Season or month"
-              value={activePeriod}
+              value={recentDays ? recentOptionValue(recentDays) : activePeriod}
               onChange={(e) => handlePeriodChange(e.target.value)}
             >
               {SEASON_MONTH_OPTIONS.map((opt) => (
@@ -133,6 +152,13 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
                   {opt.label}
                 </option>
               ))}
+              <optgroup label="Recent police search (rolling)">
+                {RECENT_WINDOW_DAYS.map((days) => (
+                  <option key={days} value={recentOptionValue(days)}>
+                    Last {days} days (Find My Car)
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </label>
 
@@ -175,10 +201,19 @@ export const PeriodNavigator: FC<PeriodNavigatorProps> = ({
         <div className="period-nav__badge-slot">
           <span
             className={`period-nav__badge ${
-              activePeriod !== 'all' && activePeriod !== 'custom' ? 'period-nav__badge--active' : ''
+              recentDays
+                ? 'period-nav__badge--active period-nav__badge--recent'
+                : activePeriod !== 'all' && activePeriod !== 'custom'
+                  ? 'period-nav__badge--active'
+                  : ''
             }`}
+            title={
+              recentDays
+                ? `Rolling ${recentDays}-day window including today (Chicago time), Find My Car records only.`
+                : undefined
+            }
           >
-            {derived.label}
+            {recentDays ? `Last ${recentDays} days · Find My Car only` : derived.label}
           </span>
         </div>
       </div>
