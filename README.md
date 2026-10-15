@@ -155,6 +155,10 @@ python3 -B -s scripts/cpd_scheduler.py uninstall --db data/vehicles.sqlite   # u
 
 A scheduled run can still end partial (unreadable pages, unverified dates, a tail gap): a recent window may be empty or short simply because those days are not held, which is not evidence that nothing was towed. If you set `SOCRATA_APP_TOKEN` for collectors, launchd does not pass your shell environment; this CPD-only job does not use it.
 
+**Verify the first actual tick, not just `installed`/`loaded`.** macOS may deny a background interpreter access to a checkout or database under `Documents`, even when the same command works from Terminal. An interpreter startup error can exit before the wrapper creates `status.json`, leaving `run: null`. Inspect `launchctl print "gui/$(id -u)/local.chicago-vehicle-atlas.cpd-refresh"` for its last exit code. The owner must review and grant the required file access in macOS Privacy & Security; this tool does not grant permissions, modify the privacy database, or move protected data to bypass a refusal. The actual interpreter path is in the installed plist (on the current host, `/Library/Developer/CommandLineTools/usr/bin/python3`). Current-host startup diagnostics and any operator logging override are recorded in PROGRESS.md.
+
+After the owner has granted access and connected AC power with the lid open, `launchctl kickstart "gui/$(id -u)/local.chicago-vehicle-atlas.cpd-refresh"` requests one ordinary tick without killing an active job; then check `status --json`. A loaded job alone is not evidence of a successful source read, fresh data or a completed archive.
+
 ### Check the sources without importing
 
 ```sh
