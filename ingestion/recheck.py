@@ -603,8 +603,9 @@ def day_number(iso: str) -> int:
 
 
 def day_iso(number: int) -> str:
-    """The 'YYYY-MM-DD' date ``number`` whole days after 1970-01-01."""
-    return time.strftime("%Y-%m-%d", time.gmtime(number * 86400))
+    """The 'YYYY-MM-DD' date ``number`` whole days after 1970-01-01 (zero-padded: glibc's ``%Y`` is not)."""
+    moment = time.gmtime(number * 86400)
+    return "{:04d}-{:02d}-{:02d}".format(moment.tm_year, moment.tm_mon, moment.tm_mday)
 
 
 def chicago_day(timestamp: str) -> str:

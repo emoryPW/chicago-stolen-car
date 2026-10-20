@@ -970,9 +970,12 @@ def _format_instant(epoch: int) -> str:
     """The canonical ``YYYY-MM-DDTHH:MM:SSZ`` text of an epoch second, for any instant the parser accepts.
 
     Done as arithmetic on the epoch rather than ``datetime.fromtimestamp``, which raises on some
-    platforms for years the parser accepts.
+    platforms for years the parser accepts. The fields are formatted explicitly: glibc's ``%Y`` does not
+    zero-pad years below 1000, so ``strftime`` would give non-canonical text on Linux.
     """
-    return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=epoch)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    moment = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=epoch)
+    return "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z".format(
+        moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
 
 
 # What reconciliation can say about a success the state file claims for a run.
