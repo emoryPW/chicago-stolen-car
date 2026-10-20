@@ -33,7 +33,7 @@ describe('cpdBackfillWarning', () => {
 
   it('stays true after a refresh has loaded dated rows past the frontier', () => {
     const text = cpdBackfillWarning('2025-03-14', [], 'undated', '2025-03-20');
-    expect(text).toContain('were loaded by separate whole-date refresh reads (this copy holds dated records through 2025-03-20)');
+    expect(text).toContain('were loaded by independent refresh reads (this copy holds dated records through 2025-03-20)');
     expect(text).toContain('the newest day is always incomplete');
     expect(text).not.toMatch(/have not been collected/);
     expect(text).not.toMatch(/recheck/i);

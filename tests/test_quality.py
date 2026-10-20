@@ -177,6 +177,37 @@ class EmptyAndHealthyDatabaseTests(QualityBaseTestCase):
             check_by_id(report, "source_coverage_incomplete")["status"], "warn"
         )
 
+    def test_incremental_runs_are_valid_and_never_decide_coverage(self):
+        conn, salt = self.create_seeded_db()
+        self.add_event(conn, salt, CPD_SOURCE_ID, "SYNTH-INC-1")
+        self.add_event(conn, salt, CRIME_SOURCE_ID, "SYNTH-INC-C1")
+        conn.execute("BEGIN IMMEDIATE")
+        blank = {"source": CPD_SOURCE_ID, "record_type": "", "sortdir": "ASC"}
+        incremental = {
+            "source": CPD_SOURCE_ID, "record_type": "", "sort": "SOURCE_DEFAULT",
+            "sortdir": "SOURCE_DEFAULT", "mode": "incremental",
+        }
+        for run_id, status, reason, started, signature in (
+            ("r-hist", "partial", "budget_reached", "2026-10-07T10:00:00Z", blank),
+            ("r-inc", "complete", "overlap_reached", "2026-10-08T10:00:00Z", incremental),
+            ("r-inc2", "partial", "ordering_unverified", "2026-10-07T20:00:00Z", incremental),
+        ):
+            conn.execute(
+                "INSERT INTO import_runs (id, source_id, status, reason, started_at, heartbeat_at, "
+                "finished_at, schema_version, query_signature, cursor) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, '1', ?, '{}')",
+                (run_id, CPD_SOURCE_ID, status, reason, started, started, started, json.dumps(signature)),
+            )
+        conn.execute("COMMIT")
+        conn.close()
+        report = quality.run_quality(self.db_path, as_of=FIXED_AS_OF)
+        self.assertEqual(check_by_id(report, "import_runs_valid")["status"], "pass")
+        # The historical partial run still decides coverage; the later complete incremental
+        # run does not turn it complete.
+        self.assertEqual(
+            source_by_id(report, CPD_SOURCE_ID)["coverage_run_status"], "partial"
+        )
+
     def test_healthy_populated_database_passes_and_is_deterministic(self):
         conn, salt = self.create_seeded_db()
         self.add_event(

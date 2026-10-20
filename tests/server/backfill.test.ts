@@ -712,7 +712,7 @@ describe('the undated-stage warning follows what has been loaded', () => {
     });
     broadRun({ id: 'SYNTH-RUN-PAST', status: 'running', cursor: pastDatedCursor() });
     const { warnings } = await cpdMeta();
-    expect(warnings).toMatch(/were loaded by separate whole-date refresh reads \(this copy holds dated records through 2025-03-20\)/);
+    expect(warnings).toMatch(/were loaded by independent refresh reads \(this copy holds dated records through 2025-03-20\)/);
     expect(warnings).not.toMatch(/have not been collected/);
   });
 

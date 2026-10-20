@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional
 from . import CPD_SOURCE_ID, CRIME_SOURCE_ID
 from . import audit as source_audit
 from . import compare as source_compare
+from . import cpd_incremental
 from . import quality as local_quality
 from . import recheck as cpd_recheck
 from . import refresh as data_refresh
@@ -563,6 +564,8 @@ def cmd_refresh(args: argparse.Namespace) -> int:
         raise SystemExit("--interval-days must be 1 or 3")
     if args.sources not in data_refresh.VALID_SOURCES:
         raise SystemExit("--sources must be crimes, cpd, or both")
+    if args.cpd_mode not in data_refresh.VALID_CPD_MODES:
+        raise SystemExit("--cpd-mode must be recheck or incremental")
     max_dates = _bounded_int(
         args.max_dates,
         "max-dates",
@@ -595,6 +598,7 @@ def cmd_refresh(args: argparse.Namespace) -> int:
         force=args.force,
         sources=args.sources,
         max_dates=max_dates,
+        cpd_mode=args.cpd_mode,
         max_requests=max_requests,
         max_seconds=max_seconds,
         delay=delay,
@@ -652,6 +656,19 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_incremental_run(row: sqlite3.Row) -> bool:
+    """Whether a stored run row is a private incremental head-refresh run.
+
+    As with ``recheck.is_recheck_run``, a signature that cannot be read is not one: it counts
+    as the broad scope everywhere else, so reading it as maintenance here would quietly drop a
+    real run out of the report.
+    """
+    try:
+        signature = json.loads(row["query_signature"])
+    except (TypeError, ValueError):
+        return False
+    return cpd_incremental.is_incremental_signature(signature)
+
 
 def cmd_status(args: argparse.Namespace) -> int:
     conn = connect(args.db)
@@ -669,8 +686,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             # The latest run of any scope, as the API's latestRun means it: a typed pass that
             # finished after the broad traversal is genuinely the latest attempt. A recheck
             # run is not an attempt at coverage at all - it re-reads single dates of a pass
-            # that is still running - so it is passed over here exactly as the API passes it
-            # over, and this report goes on naming the collection's real latest run.
+            # that is still running - and neither is an incremental head refresh, which reads
+            # only the front of the listing. Both are private maintenance, so both are passed
+            # over here exactly as the API passes them over, and this report goes on naming
+            # the collection's real latest run.
             run = None
             for row in conn.execute(
                 "SELECT id, status, reason, started_at, finished_at, pages_committed, "
@@ -678,7 +697,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "ORDER BY started_at DESC, rowid DESC",
                 (source["id"],),
             ):
-                if cpd_recheck.is_recheck_run(row):
+                if cpd_recheck.is_recheck_run(row) or _is_incremental_run(row):
                     continue
                 # The signature is read to identify the run and then dropped: it is private
                 # replay detail, like the cursor, and this report must never print it.
@@ -1077,6 +1096,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum CPD dates to attempt in this refresh, 1-{} (default {})".format(
             data_refresh.MAX_MAX_DATES, data_refresh.DEFAULT_MAX_DATES
         ),
+    )
+    refresh_parser.add_argument(
+        "--cpd-mode",
+        choices=data_refresh.VALID_CPD_MODES,
+        default=data_refresh.DEFAULT_CPD_MODE,
+        help="how Find My Car is refreshed: recheck re-reads whole tow dates (default, "
+        "unchanged); incremental reads the source's default-ordered head (pages 1-11, then 5 "
+        "more at a time), stopping at a completed batch with any row held before the run. "
+        "--max-dates applies to recheck only",
     )
     refresh_parser.add_argument(
         "--max-requests",

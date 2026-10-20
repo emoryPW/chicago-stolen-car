@@ -161,6 +161,7 @@ class CommandAndPlistTests(unittest.TestCase):
                 "/abs/python3", "-B", "-s", "-m", "ingestion", "refresh",
                 "--db", "/abs/data/vehicles.sqlite",
                 "--sources", "cpd",
+                "--cpd-mode", "incremental",
                 "--interval-days", "1",
                 "--max-dates", "5",
                 "--max-requests", "252",

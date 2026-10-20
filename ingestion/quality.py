@@ -72,6 +72,11 @@ VALID_RUN_REASONS = (
     "no_results",
     "traversal_complete",
     "dates_unverified",
+    # Private incremental head-refresh outcomes (ingestion/cpd_incremental.py).
+    "overlap_reached",
+    "ordering_unverified",
+    "baseline_invalid",
+    "resume_unverified",
 )
 
 REQUIRED_TABLES: Dict[str, Tuple[str, ...]] = {
@@ -1039,7 +1044,7 @@ def run_quality(
                     stale_obs = int(f_row["stale_c"] or 0)
                     stale_observation_total += stale_obs
 
-            # Coverage run status for this source (excluding private recheck runs).
+            # Coverage run status for this source (excluding private recheck and incremental runs).
             cov_status = "not_imported" if s_raw_total == 0 else "partial"
             for r_row in run_rows:
                 if str(r_row["source_id"]) != sid:
@@ -1052,7 +1057,9 @@ def run_quality(
                     )
                 except (TypeError, ValueError):
                     sig = {}
-                if isinstance(sig, dict) and sig.get("mode") == "recheck":
+                # Private maintenance runs (recheck, incremental head refresh) never describe
+                # historical coverage.
+                if isinstance(sig, dict) and sig.get("mode") in ("recheck", "incremental"):
                     continue
                 scope = str(sig.get("record_type") or "") if isinstance(sig, dict) else ""
                 if scope == "":

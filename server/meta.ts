@@ -184,6 +184,66 @@ function jsonObject(text: string | null): Record<string, unknown> | null {
 }
 
 /**
+ * The text with each bare `NaN`, `Infinity` and `-Infinity` token outside a string literal read
+ * as `null`: the three tokens Python's json.loads accepts as numbers and JSON.parse refuses.
+ * Null when there is nothing to rewrite, so a caller never parses the same text twice. One
+ * linear pass with no recursion; the string state is tracked, so a token inside a string, or a
+ * quote escaped inside one, is never mistaken for the real thing. Only these tokens are touched:
+ * any other malformation is left for the parse to refuse, as the collector's parser would.
+ * Exported only so a test can pin the rewrite itself: what it leaves alone in a string is not
+ * visible in any response.
+ */
+export function withNonFiniteAsNull(text: string): string | null {
+  if (!text.includes('NaN') && !text.includes('Infinity')) return null;
+  let out = '';
+  let copied = 0;
+  let index = 0;
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (code === 0x22) {
+      // A string literal runs to its first unescaped quote; an escape consumes the next character.
+      index += 1;
+      while (index < text.length) {
+        const inner = text.charCodeAt(index);
+        if (inner === 0x22) break;
+        index += inner === 0x5c ? 2 : 1;
+      }
+      index += 1;
+      continue;
+    }
+    let length = 0;
+    if (code === 0x4e && text.startsWith('NaN', index)) length = 3;
+    else if (code === 0x49 && text.startsWith('Infinity', index)) length = 8;
+    else if (code === 0x2d && text.startsWith('-Infinity', index)) length = 9;
+    if (length === 0) {
+      index += 1;
+      continue;
+    }
+    out += text.slice(copied, index) + 'null';
+    index += length;
+    copied = index;
+  }
+  return copied === 0 ? null : out + text.slice(copied);
+}
+
+/**
+ * jsonObject, and for a document strict JSON refuses, the same read with its non-finite tokens as
+ * null (see withNonFiniteAsNull). The collector parses both private documents with json.loads,
+ * which takes those tokens, so a document it reads is one this must be able to read too; the rest
+ * of this file keeps to strict JSON. Guarded like jsonObject: nothing here can throw.
+ */
+function collectorJsonObject(text: string | null): Record<string, unknown> | null {
+  const strict = jsonObject(text);
+  if (strict !== null || !text) return strict;
+  try {
+    const tolerant = withNonFiniteAsNull(text);
+    return tolerant === null ? null : jsonObject(tolerant);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The two private records of a page the source would not render, read together because they
  * are the same loss to a reader.
  *
@@ -287,6 +347,70 @@ function isRecheck(signature: Record<string, unknown> | null): boolean {
   return signature?.mode === 'recheck';
 }
 
+/**
+ * The cursor keys only the incremental head refresh writes: the `_CURSOR_KEYS` of
+ * ingestion/cpd_incremental.py (the baseline, the algorithm frame, the saved walk state and the
+ * reset marker). Their presence is read, never their values, and no value is ever published.
+ */
+const INCREMENTAL_CURSOR_KEYS = [
+  'baseline_max_id',
+  'algorithm',
+  'head_anchor',
+  'deep_anchor',
+  'deep_next_page',
+  'deep_batch_size',
+  'deep_batch_done',
+  'deep_batch_has_old',
+  'deep_dated',
+  'walk_reset',
+];
+
+/** The `sort` / `sortdir` value the incremental refresh stores because it sends neither parameter. */
+const SOURCE_DEFAULT = 'SOURCE_DEFAULT';
+
+function hasKey(object: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+/**
+ * The incremental head refresh (`ingestion refresh --cpd-mode incremental`) reads the front of
+ * the source's own default-ordered listing and stops at overlap with what was already held. It
+ * is private maintenance exactly like a recheck: it reads a slice, not the source, so a finished
+ * one must never become the coverage run, the latest run, a covered type, a standing loss or
+ * `lastCompletedAt`, nor replace the historical backfill's status, order or frontier.
+ *
+ * It is recognised on the same evidence as the collector's `_has_incremental_evidence`, not on
+ * the mode marker alone, because the marker is exactly what a damaged record loses first and the
+ * collector refuses such a run as an incompatible incremental one. Any one of these is enough:
+ * `mode: "incremental"`; `sort` or `sortdir` equal to the SOURCE_DEFAULT sentinel; an `algorithm`
+ * key in the signature; or a key in the cursor that only this refresh writes. An intact
+ * historical traversal, a crimes run or a recheck carries none of them. The two JSON documents
+ * are read as defensively as everywhere else (an unreadable one contributes no evidence, and the
+ * other is still consulted), and only a yes or no leaves this function. They are read the way the
+ * collector reads them: a bare NaN, Infinity or -Infinity, which json.loads accepts and strict JSON
+ * does not, is no reason to see no evidence (`collectorJsonObject`). That reading serves this
+ * decision alone; everything a run publishes is still read from strict JSON.
+ */
+function isIncremental(signature: Record<string, unknown> | null, cursorText: string | null): boolean {
+  if (signature) {
+    if (signature.mode === 'incremental') return true;
+    if (signature.sort === SOURCE_DEFAULT || signature.sortdir === SOURCE_DEFAULT) return true;
+    if (hasKey(signature, 'algorithm')) return true;
+  }
+  const cursor = collectorJsonObject(cursorText);
+  return cursor !== null && INCREMENTAL_CURSOR_KEYS.some((key) => hasKey(cursor, key));
+}
+
+/** Private maintenance runs that are left out of the coverage ledger entirely. */
+function isPrivateMaintenanceRun(row: Row): boolean {
+  const signatureText = str(row.query_signature);
+  const signature = jsonObject(signatureText);
+  // Recheck recognition stays on strict JSON, here and in rereadDates: a recheck is known by its
+  // marker alone, and the two places that read it must keep agreeing.
+  if (isRecheck(signature)) return true;
+  return isIncremental(signature ?? collectorJsonObject(signatureText), str(row.cursor));
+}
+
 /** Every collection run of a source, newest first: the first entry of a scope is its latest. */
 function runLedger(db: DatabaseSync, sourceId: string, config: Config, now: Date): LedgerEntry[] {
   return all(
@@ -300,7 +424,7 @@ function runLedger(db: DatabaseSync, sourceId: string, config: Config, now: Date
   )
     // Filtered in JS, not in SQL: json_extract raises on a malformed document, and a stored
     // signature that will not parse must never take /api/meta down.
-    .filter((row) => !isRecheck(jsonObject(str(row.query_signature))))
+    .filter((row) => !isPrivateMaintenanceRun(row))
     .map((row) => ledgerEntry(row, config, now));
 }
 

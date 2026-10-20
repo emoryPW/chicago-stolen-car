@@ -153,7 +153,7 @@ def validate_config(
 
 
 def build_child_command(config: Config, python: Optional[str] = None) -> List[str]:
-    """The one fixed child command. Never --force, full, undated or reset runs."""
+    """The one fixed child command: incremental head refresh. Never --force, full, undated or reset."""
     return [
         python or sys.executable,
         "-B",
@@ -165,6 +165,8 @@ def build_child_command(config: Config, python: Optional[str] = None) -> List[st
         config.db,
         "--sources",
         "cpd",
+        "--cpd-mode",
+        "incremental",
         "--interval-days",
         str(config.interval_days),
         "--max-dates",

@@ -268,6 +268,14 @@ def retired_through(conn: sqlite3.Connection, source_id: str) -> Optional[int]:
 RECHECK_MODE = "recheck"
 RECHECK_SCOPE = "recheck"
 
+# The incremental head refresh (ingestion/cpd_incremental.py) reads the source's default-ordered
+# listing from page 1 and stops at overlap with what the database already held. It is neither the
+# blank traversal nor a recheck, so it takes a reserved scope of its own: nothing historical
+# resumes it, and it never resumes or hides a historical run. Lowercase for the same reason as
+# RECHECK_SCOPE: no record type can spell it.
+INCREMENTAL_MODE = "incremental"
+INCREMENTAL_SCOPE = "incremental"
+
 
 def signature_scope(signature: Dict[str, Any]) -> str:
     """The record-type scope a run covers.
@@ -282,6 +290,8 @@ def signature_scope(signature: Dict[str, Any]) -> str:
     """
     if signature.get("mode") == RECHECK_MODE:
         return RECHECK_SCOPE
+    if signature.get("mode") == INCREMENTAL_MODE:
+        return INCREMENTAL_SCOPE
     value = signature.get("record_type")
     return str(value) if value else ""
 
@@ -493,6 +503,7 @@ def resume_or_start_run(
     requested_to: Optional[str] = None,
     page_budget: Optional[int] = None,
     refresh: bool = False,
+    resume_row: Optional[sqlite3.Row] = None,
 ) -> Run:
     """Resumes the latest compatible unfinished run of this scope, or starts a new one.
 
@@ -504,9 +515,17 @@ def resume_or_start_run(
     Runs of a different record-type scope are neither resumed nor disturbed. A TOW-only pass
     can therefore run to completion beside an unfinished broad traversal, and the broad
     traversal afterwards continues from its own cursor rather than starting over.
+
+    A caller that has already chosen the run to continue, by rules of its own, passes it as
+    ``resume_row``: exactly that run is resumed and the scope search, which reads every stored
+    signature (retired runs included), is not repeated. Left out, nothing changes.
     """
     if not refresh:
-        existing = find_resumable_run(conn, source_id, signature_scope(query_signature))
+        existing = (
+            resume_row
+            if resume_row is not None
+            else find_resumable_run(conn, source_id, signature_scope(query_signature))
+        )
         if existing is not None:
             stored = stored_signature(existing)
             if stored != query_signature:

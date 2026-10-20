@@ -2508,6 +2508,88 @@ class SettledDatesTests(RecheckTestCase):
         )
         self.assertEqual(settled_dates(self.conn, 7), {"2026-09-20"})
 
+    def test_a_malformed_start_is_passed_over_without_being_converted(self):
+        # Malformed is decided by the text's shape before any conversion: such a run settles nothing, which
+        # costs a re-read, and nothing that converts a start is asked to read it.
+        for started in ("garbage", "", "2026-13-01T00:00:00Z", "2026-09-30T15:00:60Z", "2026-9-30T15:00:00Z",
+                        "2026-09-30 15:00:00", "2026-09-30T15:00:00z", "2026-09-30T15:00:00+00:00"):
+            with self.subTest(started=started):
+                self.conn.execute("DELETE FROM import_runs")
+                add_ledger_run(self.conn, started, {"2026-09-20": STATUS_VERIFIED})
+                with mock.patch.object(recheck_module, "chicago_day", side_effect=AssertionError("converted")):
+                    self.assertEqual(settled_dates(self.conn, 7), set())
+        self.conn.execute("DELETE FROM import_runs")
+        run_id = add_ledger_run(self.conn, "2026-09-30T15:00:00Z", {"2026-09-20": STATUS_VERIFIED})
+        for value in (b"2026-09-30T15:00:00Z", 1790000000):
+            with self.subTest(started=value):
+                self.conn.execute("UPDATE import_runs SET started_at = CAST(? AS BLOB) WHERE id = ?"
+                                  if isinstance(value, bytes) else
+                                  "UPDATE import_runs SET started_at = ? WHERE id = ?", (value, run_id))
+                with mock.patch.object(recheck_module, "chicago_day", side_effect=AssertionError("converted")):
+                    found = settled_dates(self.conn, 7)
+                self.assertEqual(found, set())
+
+    def test_a_failure_while_a_start_is_judged_is_not_read_as_a_malformed_start(self):
+        # Third handler review: the start's shape and the range of each field are decided by arithmetic on the
+        # text, so nothing that can fail for another reason (``datetime.strptime`` raising) stands for that verdict,
+        # and a settled date stays settled.
+        add_ledger_run(self.conn, "2026-09-30T15:00:00Z", {"2026-09-20": STATUS_VERIFIED})
+        real = recheck_module.datetime
+
+        class Refusing(object):
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def __call__(self, *args, **kwargs):
+                return real(*args, **kwargs)
+
+            @staticmethod
+            def strptime(*args):
+                raise ValueError("synthetic")
+
+        with mock.patch.object(recheck_module, "datetime", Refusing()):
+            self.assertEqual(settled_dates(self.conn, 7), {"2026-09-20"})
+
+    def test_the_text_test_of_a_start_is_the_calendar(self):
+        from datetime import datetime as real_datetime
+
+        def by_strptime(text):
+            if not recheck_module._STORED_INSTANT.fullmatch(text):
+                return False
+            try:
+                real_datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                return False
+            return True
+
+        for year in (0, 1, 1900, 1970, 2000, 2024, 2026, 2100, 9999):
+            for month in range(0, 14):
+                for day in (0, 1, 28, 29, 30, 31, 32):
+                    for hour, minute, second in ((0, 0, 0), (23, 59, 59), (24, 0, 0), (0, 60, 0), (0, 0, 60), (0, 0, 61)):
+                        text = "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z".format(year, month, day, hour, minute, second)
+                        self.assertIs(recheck_module._is_stored_instant(text), by_strptime(text), text)
+        for value in (None, 5, b"2026-09-30T15:00:00Z", "2026-09-30T15:00:00Z\n", "\uff12026-09-30T15:00:00Z"):
+            self.assertIs(recheck_module._is_stored_instant(value), False, repr(value))
+
+    def test_a_conversion_that_fails_on_a_valid_start_is_not_read_as_a_malformed_one(self):
+        # A start every writer produces that cannot be converted says something about the code, not the
+        # ledger: it reaches the caller (the planner's gate) instead of making a settled date look unread.
+        add_ledger_run(self.conn, "2026-09-30T15:00:00Z", {"2026-09-20": STATUS_VERIFIED})
+        for name in ("chicago_day", "epoch_seconds", "day_number"):
+            for error in (TypeError("synthetic"), ValueError("synthetic")):
+                with self.subTest(helper=name, error=type(error).__name__):
+                    real = getattr(recheck_module, name)
+
+                    def fail_on_the_start(value, _real=real, _error=error):
+                        if value in ("2026-09-30T15:00:00Z", "2026-09-30"):  # the start, or its Chicago day
+                            raise _error
+                        return _real(value)
+
+                    with mock.patch.object(recheck_module, name, fail_on_the_start):
+                        with self.assertRaises(type(error)) as caught:
+                            settled_dates(self.conn, 7)
+                    self.assertIs(caught.exception, error)
+
 
 class UnverifiedAttemptsTests(RecheckTestCase):
     def test_each_run_that_ended_a_date_without_a_verification_counts_once(self):

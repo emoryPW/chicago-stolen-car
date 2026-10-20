@@ -159,7 +159,7 @@ export const CPD_PAGE_SIZE = 20;
  * source's own end of dated records (`stage` is `undated`) and every claim above is false at
  * once: nothing dated lies ahead of it, so "only partially collected until it finishes" and
  * "underrepresented" no longer hold. What is true instead is said, and it says what THIS
- * TRAVERSAL did rather than what the collection holds: other reads (whole-date refreshes) can
+ * TRAVERSAL did rather than what the collection holds: other reads (whole-date rechecks and incremental head refreshes) can
  * load dated rows past the frontier while the stage stays `undated`, so "not collected" is
  * said only when the loaded date range ends at the frontier, and is otherwise told as what
  * those refreshes did. Both branches are true before and after such a refresh. "Not
@@ -203,7 +203,7 @@ function pastDatedRecordsWarning(frontierDate: string | null, loadedTo: string |
     later = `Find My Car records dated after ${after} have not been collected, and `;
   } else if (frontierDate !== null) {
     later =
-      `Find My Car records dated after ${after} were loaded by separate whole-date refresh reads (this copy holds dated records through ${loadedTo}), ` +
+      `Find My Car records dated after ${after} were loaded by independent refresh reads (this copy holds dated records through ${loadedTo}), ` +
       'not by this traversal, and the newest day is always incomplete; and ';
   } else {
     later = `Whether Find My Car records dated after ${after} are held depends on reads other than this traversal; and `;

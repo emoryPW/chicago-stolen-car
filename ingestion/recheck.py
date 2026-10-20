@@ -41,6 +41,8 @@ from __future__ import annotations
 
 import calendar
 import json
+import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -159,9 +161,10 @@ def _is_completed_verdict(date_str: Any, record: Any) -> bool:
         return False
     if record.get("interrupted"):
         return False
-    try:
-        day_number(date_str)
-    except ValueError:
+    # Decided by the text alone (``is_iso_date``), with nothing converted and nothing caught: a failure
+    # converting a date that is one is no property of the record and propagates to the caller's boundary,
+    # never a verdict dropped as if the date were malformed.
+    if not is_iso_date(date_str):
         return False
     status = record.get("status")
     return status == STATUS_VERIFIED or status in DATE_VERDICT_STATUSES
@@ -377,16 +380,52 @@ def is_coverage_signature(signature: Any) -> bool:
     )
 
 
-def _json_object(text: Optional[str]) -> Optional[Dict[str, Any]]:
+class _OversizedInteger(Exception):
+    """An integer in a stored JSON text with more digits than this interpreter converts (text, not a failure)."""
+
+
+def _bounded_int(text: str) -> int:
+    """``json``'s integer hook: the digit count is checked on the text before ``int`` converts it.
+
+    Python 3.11+ refuses to convert an integer of more than ``sys.get_int_max_str_digits()`` digits
+    (ValueError). That is a property of the text, so it is decided here from the text first, and the
+    conversion of an integer that passed cannot fail for the text's sake: anything it raises propagates.
+    """
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if limit and len(text.lstrip("-")) > limit:
+        raise _OversizedInteger(text[:16])
+    return int(text)
+
+
+def _json_object(text: Any) -> Optional[Dict[str, Any]]:
     """A stored JSON column as a dict, or None when it is absent or unreadable.
 
     A run whose signature cannot be read cannot be shown to be the coverage run, so it is
     passed over here rather than halting the derivation, exactly as ``traverse.run_state``
     passes over a run it cannot identify.
+
+    Unreadable is decided by the text alone: bytes that are not text in the encoding ``json`` detects,
+    what the decoder reports as invalid JSON (``json.JSONDecodeError``), or an integer longer than the
+    interpreter converts (checked on the text by ``_bounded_int``). Nothing else is caught: any other
+    exception while a readable text is decoded is no property of the text and propagates (to the
+    refresh's planning or readback boundary), never a coverage run, a cursor or a signature read as
+    absent. A value that is not text raises TypeError, as ``json.loads`` always did here.
     """
+    if not text:
+        return None
+    if isinstance(text, (bytes, bytearray)):
+        try:
+            text = bytes(text).decode(json.detect_encoding(text), "surrogatepass")
+        except UnicodeDecodeError:
+            # Narrowed: bytes that are not text (what ``json.loads`` raises for them, decided by the bytes).
+            return None
+    if not isinstance(text, str):
+        raise TypeError("the JSON object must be str, bytes or bytearray, not {}".format(type(text).__name__))
     try:
-        parsed = json.loads(text) if text else None
-    except ValueError:
+        parsed = json.loads(text, parse_int=_bounded_int)
+    except (json.JSONDecodeError, _OversizedInteger):
+        # Narrowed: the decoder's own verdict that the text is not JSON, and an integer the text makes too
+        # long to convert. A plain ValueError (or anything else) from inside the decoder propagates.
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -540,6 +579,24 @@ def verified_dates(conn) -> Set[str]:
     return done
 
 
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def is_iso_date(value: Any) -> bool:
+    """Whether ``value`` is the 'YYYY-MM-DD' text of a real calendar date, decided by the text alone.
+
+    The fixed shape every writer here produces, then arithmetic on the fields (the year 0, month 13 and
+    a day past its month are refused, as ``day_number`` refuses them). Nothing is converted and nothing
+    caught, so a caller that has validated a date this way converts it with ``day_number`` outside any
+    handler: a failure there is no property of the text and propagates instead of making a verified
+    date look malformed.
+    """
+    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+        return False
+    year, month, day = int(value[0:4]), int(value[5:7]), int(value[8:10])
+    return year >= 1 and 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]
+
+
 def day_number(iso: str) -> int:
     """Whole days since 1970-01-01 for a 'YYYY-MM-DD' date. ValueError if it is not one."""
     return calendar.timegm(time.strptime(iso, "%Y-%m-%d")) // 86400
@@ -556,12 +613,40 @@ def chicago_day(timestamp: str) -> str:
     return crimes.chicago_today(moment).isoformat()
 
 
+_STORED_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def _is_stored_instant(value: Any) -> bool:
+    """Whether a stored start is the canonical 'YYYY-MM-DDTHH:MM:SSZ' instant ``db.utcnow`` writes.
+
+    Decided by the text alone, before anything converts it: the fixed shape, then every field in range by
+    arithmetic (month 13, a day past its month, the year 0 and second 60 are refused, as ``datetime.strptime``
+    refuses them and ``time.strptime`` would roll some over). Nothing that can fail for another reason
+    decides it, so a failure is never read as a malformed start.
+    """
+    if not isinstance(value, str) or not _STORED_INSTANT.fullmatch(value):
+        return False
+    year, month, day = int(value[0:4]), int(value[5:7]), int(value[8:10])
+    hour, minute, second = int(value[11:13]), int(value[14:16]), int(value[17:19])
+    return (
+        year >= 1
+        and 1 <= month <= 12
+        and 1 <= day <= calendar.monthrange(year, month)[1]
+        and hour <= 23
+        and minute <= 59
+        and second <= 59
+    )
+
+
 def _recheck_records(conn):
     """Every stored recheck run's per-date records, oldest run first, as (read_on, records).
 
-    ``read_on`` is the Chicago day number the run started on, or None when its start cannot be
-    read. A run starts before it reads, so a date counted from it errs towards reading again.
-    Malformed anything is passed over: it makes a date look unread, which costs one re-read.
+    ``read_on`` is the Chicago day number the run started on, or None when its start is not a stored
+    instant (``_is_stored_instant``). A run starts before it reads, so a date counted from it errs
+    towards reading again. Malformed anything is passed over: it makes a date look unread, which costs
+    one re-read. Whether a start is malformed is decided by its text before it is converted, so a
+    failure converting a start that is a stored instant is no property of the ledger: it propagates to
+    the caller (the refresh planner's gate) instead of making a settled date look unread.
     """
     runs = []
     for row in conn.execute(
@@ -571,10 +656,8 @@ def _recheck_records(conn):
     ):
         if not is_recheck_signature(_json_object(row["query_signature"])):
             continue
-        try:
-            read_on = day_number(chicago_day(row["started_at"]))
-        except (TypeError, ValueError):
-            read_on = None
+        started = row["started_at"]
+        read_on = day_number(chicago_day(started)) if _is_stored_instant(started) else None
         cursor = _json_object(row["cursor"]) or {}
         runs.append((read_on, parse_date_results(cursor.get("dates"))))
     return runs
@@ -593,13 +676,12 @@ def settled_dates(conn, lookback: int) -> Set[str]:
         if read_on is None:
             continue
         for date, record in records.items():
+            # ``_is_completed_verdict`` has validated the date's text (``is_iso_date``), so converting it cannot
+            # fail on the text: a failure here is no property of the record and propagates.
             if not _is_completed_verdict(date, record) or record.get("status") != STATUS_VERIFIED:
                 continue
-            try:
-                if read_on - day_number(date) >= lookback:
-                    done.add(date)
-            except ValueError:
-                continue
+            if read_on - day_number(date) >= lookback:
+                done.add(date)
     return done
 
 
@@ -777,10 +859,8 @@ def resolve_recent(
     """
     run = coverage_run(conn, run_id)
     frontier = run.cursor.get("frontier_date")
-    try:
-        day_number(frontier if isinstance(frontier, str) else "")
-    except ValueError:
-        frontier = None
+    if not is_iso_date(frontier):
+        frontier = None  # decided by the text; a frontier that is a date is converted below with nothing caught
     if frontier is None or not boundary_reached(run):
         raise NoCoverageRun(
             "the coverage run has not reached the source's dated boundary, so the dates "

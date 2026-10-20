@@ -571,6 +571,30 @@ def build_url(page: int, record_type: Optional[str] = None, sortdir: Optional[st
     return "{}?{}".format(RESULTS_URL, urlencode(params))
 
 
+def build_default_order_url(page: int) -> str:
+    """Complete blank filters with ``sort`` and ``sortdir`` both omitted: the source's own order.
+
+    Used only by the incremental head refresh. Probed 2026-10-15: a blank DESC page 1 held twenty
+    undated rows, while the default order's first pages held dated rows all at the newest date. The
+    source's pagination links carry ``page`` only, so every request restates the whole filter set
+    and relies on no session state. ``build_url`` is deliberately untouched.
+    """
+    params = [
+        ("VIN", ""),
+        ("LCS_PLT", ""),
+        ("LCS_PLT_ST", ""),
+        ("YEAR", ""),
+        ("MAKE", ""),
+        ("RD_NUM", ""),
+        ("RECORD_TYPE", ""),
+        ("TOP_COLOR", ""),
+        ("BOTTOM_COLOR", ""),
+        ("submit", "Results"),
+        ("page", str(int(page))),
+    ]
+    return "{}?{}".format(RESULTS_URL, urlencode(params))
+
+
 # Observed live rows carry tow dates decades in the future (2032, 2091, 2093). They are real
 # source rows and are kept, but they cannot be treated as historical event dates: they would
 # stretch the loaded date range and every trend. The date is not corrected or guessed - it is
