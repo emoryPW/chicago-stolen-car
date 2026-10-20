@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { parse as parseDotenv } from 'dotenv';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../server/config';
 import { publicRunReason } from '../../server/catalog';
@@ -112,6 +115,48 @@ describe('loadConfig reads the environment it is given', () => {
     expect(() => loadConfig({ API_RATE_LIMIT_MAX: 'abc' })).toThrow(/API_RATE_LIMIT_MAX/);
     expect(() => loadConfig({ API_RATE_LIMIT_MAX: '1e4' })).toThrow(/API_RATE_LIMIT_MAX/);
     expect(() => loadConfig({ API_RATE_LIMIT_MAX: '1000001' })).toThrow(/API_RATE_LIMIT_MAX/);
+  });
+});
+
+describe('.env.example documents every server configuration knob', () => {
+  const root = path.resolve(__dirname, '..', '..');
+  const configSource = fs.readFileSync(path.join(root, 'server', 'config.ts'), 'utf8');
+  const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+
+  /** Every variable name server/config.ts reads, derived from its source so new knobs are caught. */
+  function readEnvNames(source: string): string[] {
+    const names = new Set<string>();
+    const helperCall = /\b(?:strFromEnv|intFromEnv|boolFromEnv)\(\s*env\s*,\s*['"]([A-Z][A-Z0-9_]*)['"]/g;
+    const propertyAccess = /\benv\.([A-Z][A-Z0-9_]*)\b/g;
+    const indexAccess = /\benv\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\]/g;
+    for (const pattern of [helperCall, propertyAccess, indexAccess]) {
+      for (const match of source.matchAll(pattern)) names.add(match[1]);
+    }
+    return [...names].sort();
+  }
+
+  it('finds the knobs the server reads (guards the scanner itself)', () => {
+    expect(readEnvNames(configSource)).toEqual(
+      expect.arrayContaining([
+        'DATABASE_PATH',
+        'HOST',
+        'PORT',
+        'CPD_FRESHNESS_TTL_SECONDS',
+        'REQUIRE_DATA',
+        'API_RATE_LIMIT_MAX',
+      ]),
+    );
+  });
+
+  it('shows every variable loadConfig reads as an active or commented assignment', () => {
+    const missing = readEnvNames(configSource).filter(
+      (name) => !new RegExp(`^\\s*#?\\s*${name}=`, 'm').test(envExample),
+    );
+    expect(missing, `undocumented in .env.example: ${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('keeps defaults when .env.example is copied to .env', () => {
+    expect(loadConfig(parseDotenv(envExample))).toEqual(loadConfig({}));
   });
 });
 

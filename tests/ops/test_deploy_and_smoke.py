@@ -470,11 +470,18 @@ class HostDirectoryRecipeTests(unittest.TestCase):
         docker_bin = shutil.which("docker")
         if not docker_bin:
             self.skipTest("docker CLI not installed")
-        img_check = subprocess.run(
-            [docker_bin, "image", "inspect", "nginx:1.28.0"],
-            capture_output=True,
-            text=True,
-        )
+        # Every docker call below is bounded: a wedged daemon accepts the connection and never
+        # answers, which once held a full suite for hours. subprocess.run and check_output kill
+        # the child on timeout, so nothing is left waiting on it.
+        try:
+            img_check = subprocess.run(
+                [docker_bin, "image", "inspect", "nginx:1.28.0"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except subprocess.TimeoutExpired:
+            self.skipTest("docker daemon did not respond to `docker image inspect` within 20 s")
         if img_check.returncode != 0:
             self.skipTest("nginx:1.28.0 image not available locally")
 
@@ -486,6 +493,24 @@ class HostDirectoryRecipeTests(unittest.TestCase):
             "'sha256-rs+++hLvipMu7nOm81P28dogBjtGvQUsEtealVIspYQ='"
         )
         fallback_csp = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+        # The proxy admits `burst=20 nodelay` at 10r/s, so one probe after a burst is timing
+        # dependent. The API_429 case instead sends 60 requests over one keep-alive connection
+        # and counts every status. The awk programs run inside the container on the header
+        # dump (CRs already stripped): the first prints only the first complete 429 header
+        # block, the second prints the counters (LEADING_200 is the run of 200s before the
+        # first non-200).
+        first_429_awk = (
+            'p == 0 && /^HTTP\\// && $2 == "429" {p = 1} '
+            "p == 1 {print} "
+            "p == 1 && /^$/ {exit}"
+        )
+        count_awk = (
+            '/^HTTP\\// {n++; if ($2 == "200") {a++; if (!seen) lead++} '
+            'else if ($2 == "429") {r++; seen = 1} else {o++; seen = 1}} '
+            'END {printf "TOTAL=%d\\nADMITTED=%d\\nREJECTED=%d\\nLEADING_200=%d\\nOTHER=%d\\n", '
+            "n, a, r, lead, o}"
+        )
 
         container_script = f"""
 set -e
@@ -544,9 +569,23 @@ head -c 20000 /dev/zero | tr "\\0" "x" | curl -sk -X GET --data-binary @- -D - -
 echo "===CASE:API_414==="
 Q=$(head -c 1100 /dev/zero | tr "\\0" "a")
 curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/api/summary?$Q"
+API_URL="https://atlas.example.invalid/api/summary"
+BURST_ARGS=""
+for i in $(seq 1 60); do BURST_ARGS="$BURST_ARGS -o /dev/null $API_URL"; done
+rm -f /tmp/cva_api429.hdr
+CURL_RC=0
+T0=$(date +%s%N)
+curl -sk -D /tmp/cva_api429.hdr $RESOLVE $BURST_ARGS || CURL_RC=$?
+T1=$(date +%s%N)
+ELAPSED_MS=$(( (T1 - T0) / 1000000 ))
+tr -d '\\r' < /tmp/cva_api429.hdr > /tmp/cva_api429.clean
 echo "===CASE:API_429==="
-for i in $(seq 1 25); do curl -sk -o /dev/null $RESOLVE "https://atlas.example.invalid/api/summary"; done
-curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/api/summary"
+awk '{first_429_awk}' /tmp/cva_api429.clean
+echo "===DIAG:API_429==="
+echo "CURL_RC=$CURL_RC"
+echo "ELAPSED_MS=$ELAPSED_MS"
+awk '{count_awk}' /tmp/cva_api429.clean
+echo "===ENDDIAG:API_429==="
 echo "===CASE:DOTFILE_404==="
 curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/.env"
 echo "===CASE:HTML_200==="
@@ -557,7 +596,8 @@ curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/assets/index-
 
         cid = (
             subprocess.check_output(
-                [docker_bin, "create", "nginx:1.28.0", "sh", "-c", container_script]
+                [docker_bin, "create", "nginx:1.28.0", "sh", "-c", container_script],
+                timeout=30,
             )
             .decode()
             .strip()
@@ -567,14 +607,38 @@ curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/assets/index-
                 [docker_bin, "start", "-a", cid], stderr=subprocess.STDOUT, timeout=30
             ).decode()
         finally:
-            subprocess.call(
-                [docker_bin, "rm", "-f", cid],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            try:
+                subprocess.call(
+                    [docker_bin, "rm", "-f", cid],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                pass  # best-effort cleanup must not hang, or mask the failure being unwound
 
         self.assertIn("syntax is ok", out)
         self.assertIn("test is successful", out)
+
+        # Diagnostic blocks are parsed on their own and removed before the case split, so they
+        # can never be mistaken for a case or leak into a case's headers.
+        diagnostics: Dict[str, Dict[str, int]] = {}
+
+        def _take_diagnostics(match: "re.Match[str]") -> str:
+            values: Dict[str, int] = {}
+            for diag_line in match.group(2).splitlines():
+                key, sep, raw_value = diag_line.strip().partition("=")
+                if sep and raw_value.lstrip("-").isdigit():
+                    values[key] = int(raw_value)
+            diagnostics[match.group(1)] = values
+            return ""
+
+        out = re.sub(
+            r"===DIAG:(\w+)===\r?\n(.*?)===ENDDIAG:\1===\r?\n",
+            _take_diagnostics,
+            out,
+            flags=re.DOTALL,
+        )
 
         cases: Dict[str, Tuple[int, Dict[str, List[str]]]] = {}
         for part in out.split("===CASE:")[1:]:
@@ -617,6 +681,38 @@ curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/assets/index-
                 [expected_csp],
                 f"{case_name} CSP mismatch or duplicate",
             )
+
+        # API_429 burst: 60 requests over one keep-alive connection. Count every status rather
+        # than relying on one post-burst probe, which can be admitted as the bucket drains.
+        burst = diagnostics.get("API_429")
+        self.assertIsNotNone(burst, "API_429 diagnostics block missing from container output")
+        assert burst is not None
+        for key in ("CURL_RC", "ELAPSED_MS", "TOTAL", "ADMITTED", "REJECTED", "LEADING_200", "OTHER"):
+            self.assertIn(key, burst, f"API_429 diagnostics missing {key}: {burst}")
+        elapsed_ms = burst["ELAPSED_MS"]
+        self.assertEqual(burst["CURL_RC"], 0, f"API_429 burst curl failed: {burst}")
+        self.assertLess(
+            elapsed_ms,
+            3900,
+            f"environment too slow to exercise the rate limit: 60 requests took {elapsed_ms} ms "
+            "(10r/s with burst 20 would admit all 60 after about 3900 ms); this is not a proxy "
+            "defect, rerun on an idle host",
+        )
+        self.assertEqual(burst["TOTAL"], 60, f"API_429 burst did not count 60 responses: {burst}")
+        self.assertEqual(burst["OTHER"], 0, f"API_429 burst saw a status other than 200/429: {burst}")
+        self.assertEqual(burst["ADMITTED"] + burst["REJECTED"], 60, f"API_429 burst: {burst}")
+        self.assertGreaterEqual(burst["REJECTED"], 1, f"API_429 burst was never rate limited: {burst}")
+        self.assertGreaterEqual(
+            burst["LEADING_200"],
+            15,
+            f"burst=20 nodelay not honored (leading 200s too few): {burst}",
+        )
+        admitted_bound = 22 + -(-elapsed_ms // 100)
+        self.assertLessEqual(
+            burst["ADMITTED"],
+            admitted_bound,
+            f"rate bound exceeded: admitted more than 22 + ceil({elapsed_ms}/100) = {admitted_bound}: {burst}",
+        )
 
         # Upstream API 200
         self.assertEqual(cases["API_200"][0], 200)
