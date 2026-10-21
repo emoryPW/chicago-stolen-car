@@ -3677,3 +3677,11 @@ Restart: `cd ~/Documents/chicago_stolen_car && git log --oneline -5 && gh run li
 **Local results after the pin:** `DockerCallBoundsTests` OK on both interpreters, with and without the variable. The ops suite reported 99 OK with 1 skip; the digest-pinned image reference did not resolve on the daemon that was found running. That is the documented local default, and CI is the authority.
 
 The next commit, which records this entry, is documentation-only. Its CI result is reported in the owner hand-off rather than in this file, to avoid a record-the-record loop.
+
+**CI on `3ffb226` (run 39537880513).**
+- Attempt 1 **failed**. One Playwright test, `atlas.spec.ts:2358` ("renders stale map areas inert…"), hit a 5 s wait for a map-area popup that never opened, at `expectSettledPopup`; the other 27 passed.
+- The commit changed only ACCEPTANCE.md and PROGRESS.md, and the same test passed on identical code in the previous CI runs.
+- A local stress run of that test, 30 repetitions on an owned server with a fresh build of the head, gave **30/30 passed**.
+- Attempt 2 (`gh run rerun --failed`) **succeeded**: nginx test ok twice, Python 1,181 + 99 OK, 0 skipped, Playwright 28 passed.
+- **Classified as a timing flake**, first observed on 2026-10-21; Playwright `retries: 0` keeps it visible.
+- **Known non-blocking item:** harden `expectSettledPopup`'s wait, or investigate popup opening under CI load, if it recurs. It is not changed speculatively here.

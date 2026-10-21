@@ -229,6 +229,7 @@ Known non-blocking limitations recorded from the reviews (not fixed in this cand
 - **Contained `_reconcile` failure:** drops the bootstrap date-queue ordering hint.
 - **`_CommitGuard` reason:** relabels a classified fault reason to `ledger_damaged` when a later save fails.
 - **Double Ctrl+C:** in a foreground scheduler run, this can latch `ledger_damaged` (needs `--force`).
+- **E2E timing flake:** `atlas.spec.ts:2358` map-area popup wait timed out once in CI on a docs-only commit (run 39537880513, attempt 1). It passed 30/30 under local stress and on the CI rerun. Recorded and kept visible (`retries: 0`); not yet hardened.
 - **Commit trailers:** resolved on 2026-10-20 (owner-approved). CLAUDE.md now requires trailers that name the model actually used (`4110850`).
 
 ### 9.4 Status after the Nginx CI enablement (2026-10-20/21)
