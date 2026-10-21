@@ -3625,3 +3625,55 @@ Restart: `cd ~/Documents/chicago_stolen_car && git status --short && git log --o
 - Docker image build and all runtime guards: passed, 0 vulnerabilities in the image.
 
 The commit after it, the one adding this entry, is documentation-only. Release status stays **NOT_READY_TO_PUBLISH**. The remaining gates await owner authorization: the Nginx runtime test (needs Docker Desktop started, which also restarts an unrelated container, or a CI image-pull step), then the paired release and scheduler re-enable, then the first reviewed live incremental tick.
+
+## 2026-10-20/21: Nginx ingress runtime test enabled in CI (owner-approved limited actions)
+
+Status: **NOT_READY_TO_PUBLISH.** Approved scope: CI and tests, the CLAUDE.md trailer rule, and docs on the feature branch. Not done, as instructed: no local Docker Desktop start, no deployment, no scheduler re-enable, no live collection, no production change, no merge. `RALPH_GOAL.md` stays local.
+
+**Commits on `feat/cpd-rolling-heatmaps`:**
+- `e290740` ci: pull `nginx:1.28.0` before the Python suites. Set `CVA_REQUIRE_NGINX_RUNTIME=1` so a missing docker CLI, an unresponsive daemon or a missing image fails the test instead of skipping it. The local default skip is unchanged.
+- `4110850` CLAUDE.md: commit trailers must name the model actually used; the fixed "Claude Fable 5" rule is gone.
+- `c3581eb` test: `DockerCallBoundsTests` runs the real nginx test in process against stand-ins, and inherited the CI variable. It now pins the variable, with two new required-mode cases: a hung daemon and a missing image each fail.
+
+**CI:**
+- Run 39534962627 on `4110850`: **failure**.
+  - The image pulled (digest `sha256:552e7481…c609`), and the nginx runtime test reported **ok**.
+  - The only failure was the stand-in skip expectation above. That is a genuine test-isolation defect, not an ingress defect.
+- Run 39535911037 on `c3581eb`: **success**.
+  - Nginx runtime test **ok** in both the full and the ops discovery runs.
+  - Python 1,181 + 99 OK with **0 skipped**.
+  - Playwright 28 passed; release smoke and Docker guards passed; audit 0 vulnerabilities.
+
+**Local results:**
+- Before the fix (Docker not running): the nginx test skipped without the variable and failed when the variable was set, on Python 3.12 and 3.9.
+- After the fix: `DockerCallBoundsTests` passed on both interpreters, with and without the variable.
+- Full suite 1,181 tests, 1 skip on each interpreter; ops suite 99 tests on each.
+
+**Docker note:**
+- Docker Desktop was found running from 21:56:07 CDT (02:56Z), during the local suite runs. No command in this session started it; the only Docker calls were the tests' bounded `docker image inspect/create/start/rm`.
+- It brought up two unrelated containers. It was left as found and not stopped.
+- With the daemon up, the 3.9 ops run executed the nginx test locally; it **passed** against the same image digest. CI remains the authorized evidence.
+
+**Review (`wf_46ec0f8b-4dc`, Claude Opus 5.5, `865e04e..c3581eb`): 0 release-blocking.**
+- Confirmed:
+  - Both discovery runs inherit the variable.
+  - All three prerequisite branches fail when required.
+  - The stand-ins restore `os.environ`.
+  - Nothing under deploy/, the Dockerfile, compose.yaml or server code changed.
+- Two non-blocking points were addressed in the next commit:
+  - The image is pinned by digest (`nginx:1.28.0@sha256:552e…c609`) in CI and in the test.
+  - The CLAUDE.md trailer rule now says to name the model that wrote all of a change, add one trailer per contributing model, and use real names, including non-Claude models.
+- Matching-SHA CI for that commit is recorded below.
+
+**Remaining blockers (owner authorization required):** the paired backend release, the scheduler re-enable and first reviewed live incremental tick, the merge into the production branch, and the public hosting decisions.
+
+Restart: `cd ~/Documents/chicago_stolen_car && git log --oneline -5 && gh run list --branch feat/cpd-rolling-heatmaps --limit 3 && launchctl print-disabled gui/501 | grep atlas`. Next task: wait for the owner's authorization of the release and re-enable, then follow the paired-release steps in `docs/RELEASE.md` on normal cadence without `--force`.
+
+**CI on `1db5f4c` (run 39536977254): success.**
+- The pinned image pulled (`sha256:552e…c609`), and the Nginx runtime test reported **ok** in both discovery runs.
+- Python 1,181 + 99 OK, **0 skipped**.
+- Playwright 28 passed; smoke, Docker guards and audit all clean.
+
+**Local results after the pin:** `DockerCallBoundsTests` OK on both interpreters, with and without the variable. The ops suite reported 99 OK with 1 skip; the digest-pinned image reference did not resolve on the daemon that was found running. That is the documented local default, and CI is the authority.
+
+The next commit, which records this entry, is documentation-only. Its CI result is reported in the owner hand-off rather than in this file, to avoid a record-the-record loop.
