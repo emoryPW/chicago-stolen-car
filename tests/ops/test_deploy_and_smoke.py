@@ -466,10 +466,17 @@ class HostDirectoryRecipeTests(unittest.TestCase):
             self.assertIn(expected_hide, server_level_only)
             self.assertIn(expected_hide, loc_api)
 
+    def _nginx_prerequisite_missing(self, reason: str) -> None:
+        # CI pulls the image and sets CVA_REQUIRE_NGINX_RUNTIME=1, so a missing prerequisite there
+        # is a failure, not a skip that silently leaves the ingress unverified.
+        if os.environ.get("CVA_REQUIRE_NGINX_RUNTIME") == "1":
+            self.fail("nginx runtime test required but " + reason)
+        self.skipTest(reason)
+
     def test_nginx_1_28_runtime_headers_and_cache_preservation(self) -> None:
         docker_bin = shutil.which("docker")
         if not docker_bin:
-            self.skipTest("docker CLI not installed")
+            self._nginx_prerequisite_missing("docker CLI not installed")
         # Every docker call below is bounded: a wedged daemon accepts the connection and never
         # answers, which once held a full suite for hours. subprocess.run and check_output kill
         # the child on timeout, so nothing is left waiting on it.
@@ -481,9 +488,9 @@ class HostDirectoryRecipeTests(unittest.TestCase):
                 timeout=20,
             )
         except subprocess.TimeoutExpired:
-            self.skipTest("docker daemon did not respond to `docker image inspect` within 20 s")
+            self._nginx_prerequisite_missing("docker daemon did not respond to `docker image inspect` within 20 s")
         if img_check.returncode != 0:
-            self.skipTest("nginx:1.28.0 image not available locally")
+            self._nginx_prerequisite_missing("nginx:1.28.0 image not available locally")
 
         conf_content = (DEPLOY_DIR / "nginx" / "chicago-vehicle-atlas.conf").read_text(
             encoding="utf-8"

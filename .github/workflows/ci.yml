@@ -25,7 +25,11 @@ jobs:
           fi
       - run: npm test
       - run: npm run build
+      - name: Pull Nginx image for the ingress runtime test
+        run: docker pull nginx:1.28.0
       - name: Collector and operations unit tests
+        env:
+          CVA_REQUIRE_NGINX_RUNTIME: '1'
         run: |
           python -B -s -m unittest discover -s tests -p 'test_*.py' -v
           python -B -s -m unittest discover -s tests/ops -p 'test_*.py' -v
