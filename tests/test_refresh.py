@@ -380,7 +380,7 @@ class DockerCallBoundsTests(unittest.TestCase):
 
     NAME = "test_nginx_1_28_runtime_headers_and_cache_preservation"
 
-    def _run_ops_test(self, run=None, check_output=None, call=None):
+    def _run_ops_test(self, run=None, check_output=None, call=None, required=False):
         import subprocess
         from tests.ops import test_deploy_and_smoke as ops
 
@@ -401,7 +401,13 @@ class DockerCallBoundsTests(unittest.TestCase):
             "call": hang("call", call or wedged),
         }
         result = unittest.TestResult()
-        with mock.patch.object(ops.shutil, "which", return_value="/synthetic/docker"), mock.patch.object(
+        # CI sets CVA_REQUIRE_NGINX_RUNTIME for the real test; these stand-ins choose it explicitly.
+        env = {k: v for k, v in os.environ.items() if k != "CVA_REQUIRE_NGINX_RUNTIME"}
+        if required:
+            env["CVA_REQUIRE_NGINX_RUNTIME"] = "1"
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            ops.shutil, "which", return_value="/synthetic/docker"
+        ), mock.patch.object(
             ops.subprocess, "run", stand_ins["run"]
         ), mock.patch.object(ops.subprocess, "check_output", stand_ins["check_output"]), mock.patch.object(
             ops.subprocess, "call", stand_ins["call"]
@@ -414,6 +420,26 @@ class DockerCallBoundsTests(unittest.TestCase):
         self.assertEqual((result.errors, result.failures), ([], []))
         self.assertEqual(len(result.skipped), 1)
         self.assertIn("docker daemon did not respond", result.skipped[0][1])
+
+    def test_a_daemon_that_does_not_answer_fails_the_test_when_the_runtime_is_required(self):
+        result = self._run_ops_test(required=True)  # CI: a skip would leave the ingress unverified
+        self.assertEqual((result.errors, result.skipped), ([], []))
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("required but docker daemon did not respond", result.failures[0][1])
+
+    def test_a_missing_image_fails_the_test_when_the_runtime_is_required(self):
+        import subprocess
+
+        def missing(args, kwargs):
+            return subprocess.CompletedProcess(args, 1, "", "No such image")
+
+        skipped = self._run_ops_test(run=missing)
+        self.assertEqual(len(skipped.skipped), 1)
+        self.assertIn("not available locally", skipped.skipped[0][1])
+        failed = self._run_ops_test(run=missing, required=True)
+        self.assertEqual((failed.errors, failed.skipped), ([], []))
+        self.assertEqual(len(failed.failures), 1)
+        self.assertIn("required but nginx:1.28.0 image not available", failed.failures[0][1])
 
     def test_container_create_start_and_cleanup_are_bounded(self):
         import subprocess
