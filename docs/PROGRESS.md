@@ -3357,7 +3357,7 @@ The one-time fallback fired and auto-deleted (CronList empty). Both final-review
 
 Coordinator: Opus 5.5 (`claude-opus-5-5`, xhigh) in an interactive ralph-loop session. Requested routing for this mission: plan Opus 5.5 xhigh, code Sonnet 5.5 xhigh (`claude-sonnet-5-5`), check GPT 6.1 Sol xhigh (`gpt-6.1-sol` through the local CLIProxyAPI gateway). Gateway labels are recorded from transcript metadata, not as provider attestations. The earlier 2026-10-15 direct Opus reviewer never returned a recorded report; no independent review of the staged diff is credited from that session.
 
-**Git/work state at start (15:26Z).** Branch `feat/cpd-rolling-heatmaps`, HEAD `5c329c1`, the same 21 staged paths (staged tree `7982971fa79c3667b36eb87d59303049ceb2e58e`, identical to the goal checkpoint), no unstaged edits, untracked `ACCEPTANCE.md`/`RALPH_GOAL.md`. Fresh local-only recovery ref `refs/checkpoints/ralph-exec-20261016T153024Z` → `d5de015` (temporary index; HEAD/index/working files untouched; tree `826f57b` = staged tree plus the two untracked documents). Not pushed. No other session on this machine is working in this repository (ListAgents peers: project-tracker, memer, job-helper×2, documents).
+**Git/work state at start (15:26Z).** Branch `feat/cpd-rolling-heatmaps`, HEAD `5c329c1`, the same 21 staged paths (staged tree `7982971fa79c3667b36eb87d59303049ceb2e58e`, identical to the goal checkpoint), no unstaged edits, untracked `ACCEPTANCE.md`/`RALPH_GOAL.md`. Fresh local-only recovery ref `refs/checkpoints/ralph-exec-20261016T153024Z` → `d5de015` (temporary index; HEAD/index/working files untouched; tree `826f57b` = staged tree plus the two untracked documents). Not pushed. No other session on this machine is working in this repository.
 
 **The race was real and had already fired.** The owned launchd job `local.chicago-vehicle-atlas.cpd-refresh` executes `scripts/cpd_scheduler.py` from this checkout every 900 s, and its child imports the staged working tree. At **2026-10-16T15:12:09Z**, the first AC-powered/open-lid tick after the 24-hour cooldown expired, it took backup `data/backups/cva-backup-20261016T151209Z-109dab04.sqlite` and ran the **unreviewed staged incremental collector** against the original `data/vehicles.sqlite`. Ledger run `e0d815ba` ended **failed/request_failed** at 15:16:55Z after 101 committed pages (2,020 upserts) when one request failed after 2 attempts. The child exited 5 with an empty stdout (no JSON summary) and one sanitized stderr line; the wrapper recorded `failed`/`exit_5`. Read-only SQL (timestamps wrapped in `datetime()`): **2,015 new CPD rows**, 0 previously held rows re-seen; dated rows are TOW 694 + PVTTOW 718 for October 10..16, plus 603 undated (REPOSS 286, STLPLT 155, STLVEH 134, FRGNREC 24, FLNYVEH 4). 1,504 rows have `block-centroid` positions and 511 are unmapped, so post-write geocode ran. Private state: maintenance_pending=false, operator_review_required=false, latched_fault=null, last_success_at=null, cpd.last_attempt_mode=incremental. Overlap was NOT reached: the database held nothing for October 7..9 before the run, so the stop rule never fired, and no false completion was recorded. These are real source observations, not corruption. They are also not a reviewed or accepted collection. Nothing was deleted or rolled back.
 
@@ -3405,12 +3405,12 @@ All evidence below is for the frozen staged tree `7982971` with HEAD `5c329c1`. 
 
 - **Round 2 `wf_c1f9d38d-06e`, server-fixture lane: PASS.** The Sonnet 5.5 fix changes the v2 fixture cursor to `deep_dated: 0` and adds a TypeScript mirror of `load_state`. GPT 6.1 Sol's check fed the literal fixture to the repository's real `load_state(cursor, wrote=True)` on both Python versions and accepted it. It also ran the real collector on a synthetic 101-page listing that fails at page 102. The persisted cursor equals the fixture (digests aside): baseline 1, invocations 1, head ordinal 0, deep ordinal 2000, next page 102, batch 5/0/false/0. This independently confirms that the real e0d815ba-shaped cursor is a valid resumable state for the fixed collector. The collector and refresh round-2 fixes and their GPT checks are still running.
 - **No host sleep.** `pmset -g log` for 20:00–22:59Z has only assertion entries and no Sleep/Wake events. The observed gap was session-side, not a sleeping Mac.
-- **Docker daemon unresponsive since about 19:59Z.** The early container drill (`container/drill.sh early`) stalled at its first command (`docker compose config`), and a separate `docker ps` and `docker version` hung for minutes. Docker Desktop's backend processes have been up for 7 days. Only this execution's own hung drill and probe tasks were stopped. Docker Desktop was **not** restarted, because that would also stop an unrelated project's long-running `zed2api` container. A non-accumulating probe now watches for the daemon to recover. Until it does, the container gate (OPS-18, GAP-09 local packaging) cannot be run locally. GitHub CI's Docker job will still exercise the same image steps for the pushed SHA. If the daemon does not recover, an owner decision is needed on restarting Docker Desktop.
+- **Docker daemon unresponsive since about 19:59Z.** The early container drill (`container/drill.sh early`) stalled at its first command (`docker compose config`), and a separate `docker ps` and `docker version` hung for minutes. Docker Desktop's backend processes have been up for 7 days. Only this execution's own hung drill and probe tasks were stopped. Docker Desktop was **not** restarted, because that would also stop an unrelated project's long-running container. A non-accumulating probe now watches for the daemon to recover. Until it does, the container gate (OPS-18, GAP-09 local packaging) cannot be run locally. GitHub CI's Docker job will still exercise the same image steps for the pushed SHA. If the daemon does not recover, an owner decision is needed on restarting Docker Desktop.
 - **Real-copy browser pass (22:36Z, actual data).** Owned candidate server PID 66035 on 3115 served a private copy of the fresh snapshot `snapshot2/cva-backup-20261016T195716Z-e5f45111.sqlite`, which is identical to the 15:35Z snapshot (694,047 events, 26 runs, same salt prefix). It used the staged backend and private client build, with `REQUIRE_DATA=true`; the copy was deleted afterwards and the server exited 0. Script `browser/verify.mjs` (Chromium, Playwright 1.63.0) covered 8 views: desktop light default, desktop dark default with reduced motion, desktop dark 30-day grid, desktop light 60-day community areas, 390px light 7-day police areas, 390px dark default, 320px light 60-day police and 320px dark 30-day grid. **All pass**: no horizontal overflow, 14px body, OpenStreetMap attribution present, 0 page/console errors, **0 scoped own-text contrast findings** (752–1,160 text nodes per view). On both 390px views the native filter dialog takes focus inside, has no overflow, and Escape restores focus to the Filters trigger. Headline totals equal the API reconciliation exactly: 693,986 default, 5,689 / 13,742 / 1,412 for the 30/60/7-day windows. The recent notice states "Held through 2026-10-16. That is the latest tow date held, not proof that every day in this window was read" and "Partial coverage … counts are lower bounds". The coordinator inspected the 320px dark and desktop community screenshots and found no visual defect. Screenshots are private under `browser/shots/`. The client and server code are unchanged by the fix lanes, so this pass applies to the candidate's UI and API.
 
 ### 2026-10-17 03:30Z: Docker restarted with owner authorization; round 2 collector PASS
 
-- The owner authorized one Docker Desktop restart (answered at about 03:30Z). The daemon was still hung, and no virtualization process was present. A graceful `quit app "Docker"` and `docker desktop restart` both failed to finish (120 s and 45 s). The coordinator sent SIGTERM to Docker Desktop's own UI (98765) and backend (98725) PIDs; the backend ignored it and got SIGKILL after 20 s. Docker was relaunched with `open -a Docker` at 03:35:18Z, and the daemon answered `29.7.2` at 03:35:25Z. The unrelated `zed2api_docker-zed2api-1` container restarted under its own restart policy (health starting). No container, image, volume or build cache was removed.
+- The owner authorized one Docker Desktop restart (answered at about 03:30Z). The daemon was still hung, and no virtualization process was present. A graceful `quit app "Docker"` and `docker desktop restart` both failed to finish (120 s and 45 s). The coordinator sent SIGTERM to Docker Desktop's own UI and backend processes; the backend ignored it and got SIGKILL after 20 s. Docker was relaunched with `open -a Docker` at 03:35:18Z, and the daemon answered `29.7.2` at 03:35:25Z. The unrelated container restarted under its own restart policy (health starting). No container, image, volume or build cache was removed.
 - **Round 2 collector (Sonnet 5.5 fix, GPT 6.1 Sol check: PASS).** `_open_run` now passes the exact row `inspect_predecessor` validated into `resume_or_start_run(..., resume_row=row)`. This optional parameter in `ingestion/db.py` leaves the generic search unchanged for `cpd.py` and `crimes.py`. Retired runs, including later-dated ones with unreadable signatures, can no longer replace the resume candidate. The terminal-replay completion checks `stopped()` first. The checker reran all three reproductions and its own 7 adversarial probes (retired/corrupt ledgers, ties, crashes right after opening, 54 terminal-replay cancellation/budget cases) and the 203 focused tests, on both 3.9.6 and 3.12.14. The full suite gave 943 OK with 1 Docker skip on each. The five new regressions fail against a byte-exact reconstruction of round 1.
 - **Round 2 refresh (Sonnet 5.5) finished; its GPT check is running.** Lost-state recovery now orders by each run's latest valid activity (max of started/heartbeat/finished). It latches if any run tied for latest, or any run with unreadable timestamps, carries a latch reason. It sets `maintenance_pending` when any unretired refresh-type run has committed pages or unreadable counters. The coder could run the full root suite only with `docker` off PATH, because the daemon was hung at the time. The coordinator reruns all suites on the integrated candidate.
 
@@ -3535,3 +3535,82 @@ Status: **NOT_READY_TO_PUBLISH.** Nothing committed, pushed or released in this 
 - **Path audit (read-only, Sonnet 5.5).** No secrets, VINs, plates, databases or build output were found. `.gitignore` covers `data/`, `dist/`, `*.sqlite*` and `.env*`. A private session-transcript path in this file was redacted. `.env.example`, `tests/server/config.test.ts` and `tests/ops/test_deploy_and_smoke.py` are release-readiness work outside the CPD scope, so they will go in a separate commit. `RALPH_GOAL.md` stays uncommitted pending an owner decision.
 
 Restart: `cd ~/Documents/chicago_stolen_car && git status --short && launchctl print-disabled gui/501 | grep atlas`. Then read the `wf_e0283c86-072` journal. Next task: if both lenses pass, rerun all gates on the frozen tree, make explicit-path commits, push, run matching-SHA CI and do the whole-candidate review.
+
+## 2026-10-20: release candidate frozen, verified and reviewed (still NOT_READY_TO_PUBLISH)
+
+**Round 4 outcome (`wf_e0283c86-072`, then `wf_1e991c06-92f`).**
+- The Opus 5.5 coder fixed P1–P3 and the class behind them:
+  - validate-then-convert in `recheck.py`;
+  - `refresh._CommitGuard`, which keeps maintenance owed, saves a ledger verdict and preserves the original fault after any commit;
+  - successful recheck and incremental InjectionCase baselines with post-collector injection.
+- GPT 6.1 Sol hit its token limit, so both GPT checkers stalled from 00:19Z. The owner then directed the `cpa` **claude** profile: reviewer `claude-opus-5-5` high, coder `claude-sonnet-5-5` medium.
+- Two Opus 5.5 lenses (transcript-verified; Bash/Write only, no Skill/Agent; writes only in `/tmp`) both returned **PASS** with non-blocking findings only.
+  - Post-collector matrix: 45/45.
+  - About 13k independent sweep runs per interpreter.
+  - Interrupt sweep: 314/314.
+  - Mutants: 7 of 9 killed; the 2 survivors are redundant code.
+  - Healthy parity is unchanged, and live-v1 state stays legacy-valid.
+
+**Commits (explicit paths, no force, no history rewrite), pushed to `origin/feat/cpd-rolling-heatmaps`:**
+- `ee6f7e1` release candidate (26 paths);
+- `a55cc51` `.env.example`/config test/deploy smoke readiness;
+- `7d4668c` Linux zero-padding fix.
+
+`RALPH_GOAL.md` stays untracked (owner decision). `ACCEPTANCE.md` is committed with this entry.
+
+**CI.**
+- Run 39385292363 on `a55cc51` **failed** 2 of 1,179 tests. glibc `strftime("%Y")` does not zero-pad years below 1000, which broke the `_format_instant`/`day_iso` canonical round trip on Linux. macOS pads, so local runs passed.
+- Fixed in `7d4668c` with explicit field formatting.
+- Run 39387248569 on `7d4668c`: **success**. Covered: npm ci/audit 0 vulnerabilities, vitest and build, Linux CPython 3.12.15 1,179 OK and ops 99 OK (one skip each), Playwright 28 passed, release smoke, Docker image and runtime guards.
+
+**Local gates (sequential, no I/O errors).**
+
+| Commit | Gate | Result |
+| --- | --- | --- |
+| `a55cc51` | `npm audit` | 0 |
+| `a55cc51` | vitest | 784/784 |
+| `a55cc51` | `tsc` | 0 |
+| `a55cc51` | isolated build | 0 |
+| `7d4668c` | Python 3.12.14 | 1,179 OK, ops 99 OK |
+| `7d4668c` | Python 3.9.6 | 1,179 OK, ops 99 OK |
+
+Vitest was re-run 784/784 after the `.env.example` comment edit. The only skip anywhere, local or CI, is `test_nginx_1_28_runtime_headers_and_cache_preservation` ("nginx:1.28.0 image not available locally"). The Nginx ingress runtime test has therefore not executed on this candidate.
+
+**Real-copy gates on `7d4668c`.** Private snapshot2 of 2026-10-16: 694,047 events, 26 runs.
+- **WAL-mode snapshot.** The snapshot itself has been in WAL mode without sidecars since 2026-10-17 00:59 (an earlier session's server). The read-only gates correctly refused it: `wal_sidecar_missing`, and then `open_failed` on a stray `-shm`.
+- **Rollback copy.** A private copy was switched to the rollback journal (quick_check ok) and its stray `-shm` from that switch removed. The copy and the companion state copy were byte-identical before and after all dry runs, with no sidecars created.
+- `quality`: pass, 9/9 invariants, 3 warning checks, raw 694,047.
+- Incremental dry run, with and without the private live state copy: `planned`, algorithm `batch_any_baseline_v2`, **resumes_incomplete_run=true, blocked=false**, writes_performed=false. `maintenance_pending` is false with the legacy-v1 state and true without a state file (conservative).
+- Default dry run: crimes and CPD due, no writes.
+- Owned servers, stopped by their own PIDs: local Playwright 28/28 plus release smoke pass; real-copy API reconciliation **pass**, 32 cases, 0 failures.
+- **Restore drill** from the scheduler's pre-write backup `…151209Z-109dab04`:
+  - Verify passed before and after the restore, and the SHA is identical.
+  - Newer-state, lost-state and default plans: rc 0, and the dry run created no state file.
+  - The restored quality check passed.
+  - Public ids and totals are identical to the snapshot on three populations. CPD differs by exactly the 2,015 rows of e0d815ba.
+  - The drill's `exit=127` lines are `wait` on non-child PIDs. Both servers were confirmed gone and their ports free.
+
+**Independent whole-candidate review (`wf_e0d27435-94f`, `5c329c1..a55cc51`).**
+- Three Claude Opus 5.5 reviewers (ingestion; server/API contract; ops/docs/privacy) found **0 release-blocking** and 15 non-blocking findings, so no skeptic stage was needed.
+- The factual doc findings are corrected in this commit:
+  - the RELEASE review history and heading;
+  - stale PLAN/SOURCES claims (live run e0d815ba, disabled job, superseded two-old-page wording);
+  - the README scheduler suspend/resume recipe;
+  - a note that `quality` checks the ledger far less strictly than Gate B;
+  - a `.env.example` warning that Compose reads `.env` with different defaults;
+  - unrelated host-workload names and PIDs removed from earlier entries.
+- Remaining non-blocking limitations are listed in `ACCEPTANCE.md` §9.3.
+- **Post-range review (`wf_73bbecfd-a72`, two Claude Opus 5.5 reviewers, before this commit): 0 release-blocking.**
+  - Code: `_format_instant` fuzzed over the parser's full range and `day_iso` over every day from 0001 to 9999 on both interpreters; byte-identical to the old output for years 1000+, zero-padded for 1–999. Non-blocking: `day_iso` is non-canonical outside 0001–9999, which predates the fix and is unreachable from real dates.
+  - Docs: every factual claim was spot-checked against compose.yaml, `cpd_scheduler.py status`, the launchctl forms and the quality-vs-Gate-B checks, with no overclaim. The one wording point (this review was described as done before it finished) is corrected here.
+  - An earlier attempt at this review was stopped by the owner before it reported and is not counted.
+
+**Not performed, as instructed.** No launchd re-enable (the label is still `disabled`), no live collection, no deployment or paid service. Nothing was listening on :3001 during these checks.
+
+**Awaiting owner authorization or decision:**
+1. Starting Docker Desktop locally to pull `nginx:1.28.0` and run the Nginx runtime test. Starting it also restarts an unrelated project's container. Alternatively, approve adding a `docker pull nginx:1.28.0` step to CI.
+2. The paired backend release and scheduler re-enable, followed by the first reviewed live incremental tick (OPS-12/13 live, OPS-17, GAP-07).
+3. CLAUDE.md commit-trailer rule (`Claude Fable 5`) versus actual-model trailers.
+4. Whether `RALPH_GOAL.md` is versioned.
+
+Restart: `cd ~/Documents/chicago_stolen_car && git status --short && git log --oneline -5 && launchctl print-disabled gui/501 | grep atlas && gh run list --branch feat/cpd-rolling-heatmaps --limit 3`. Next task: on owner approval, run the Nginx runtime test on the head commit. Then the paired release and re-enable on normal cadence without `--force`, and record the first reviewed tick.
