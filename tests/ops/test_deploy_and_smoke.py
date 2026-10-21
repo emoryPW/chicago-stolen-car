@@ -33,6 +33,8 @@ from ingestion.db import connect, ensure_salt
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = PROJECT_ROOT / "deploy"
+# The exact image the ingress runtime test verifies (CI pulls this reference; a retag cannot swap it).
+NGINX_RUNTIME_IMAGE = "nginx:1.28.0@sha256:552e7481ca93ffccd046aa658dbbed22caefbc09c66fa7cd247cbb90b8a5c609"
 SYSTEMD_DIR = DEPLOY_DIR / "systemd"
 
 
@@ -482,7 +484,7 @@ class HostDirectoryRecipeTests(unittest.TestCase):
         # the child on timeout, so nothing is left waiting on it.
         try:
             img_check = subprocess.run(
-                [docker_bin, "image", "inspect", "nginx:1.28.0"],
+                [docker_bin, "image", "inspect", NGINX_RUNTIME_IMAGE],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -603,7 +605,7 @@ curl -sk -D - -o /dev/null $RESOLVE "https://atlas.example.invalid/assets/index-
 
         cid = (
             subprocess.check_output(
-                [docker_bin, "create", "nginx:1.28.0", "sh", "-c", container_script],
+                [docker_bin, "create", NGINX_RUNTIME_IMAGE, "sh", "-c", container_script],
                 timeout=30,
             )
             .decode()
