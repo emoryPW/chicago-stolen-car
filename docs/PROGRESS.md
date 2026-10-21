@@ -3616,3 +3616,12 @@ Vitest was re-run 784/784 after the `.env.example` comment edit. The only skip a
 Restart: `cd ~/Documents/chicago_stolen_car && git status --short && git log --oneline -5 && launchctl print-disabled gui/501 | grep atlas && gh run list --branch feat/cpd-rolling-heatmaps --limit 3`. Next task: on owner approval, run the Nginx runtime test on the head commit. Then the paired release and re-enable on normal cadence without `--force`, and record the first reviewed tick.
 
 **Dependency advisory after the docs commit (2026-10-20).** CI run 39532075858 on `4382000` failed only at `npm audit`. A newly published high advisory affects `vite <=6.4.3` through `launch-editor` (GHSA-698v-4r3x-3vcv, GHSA-r825-w8mm-5pxw, GHSA-587h-7wmj-h5pm). It hits the dev server's open-in-editor path, not the production server or the built client. The same audit had passed at 07:15Z and 07:33Z. Fix: a targeted patch bump to `vite 6.4.4` (published 2026-10-06), not `npm audit fix`. The lockfile diff touches only vite's version, resolved URL and integrity. The `package.json` floor moved to `^6.4.4`. Local results after `npm ci`: audit 0 vulnerabilities; vitest 784/784; `tsc` 0; isolated build OK; Playwright 28/28 and release smoke pass on the new build (owned server, synthetic DB). The matching-SHA CI result is in the next entry.
+
+**Matching-SHA CI on `ed1b952` (run 39532284334): success.**
+- npm ci and `npm audit`: 0 vulnerabilities.
+- `npm test` and `npm run build`: passed.
+- Linux CPython 3.12.15: 1,179 OK and ops 99 OK, one skip each (the nginx 1.28 runtime test, image not available).
+- Playwright: 28 passed. Release smoke: passed.
+- Docker image build and all runtime guards: passed, 0 vulnerabilities in the image.
+
+The commit after it, the one adding this entry, is documentation-only. Release status stays **NOT_READY_TO_PUBLISH**. The remaining gates await owner authorization: the Nginx runtime test (needs Docker Desktop started, which also restarts an unrelated container, or a CI image-pull step), then the paired release and scheduler re-enable, then the first reviewed live incremental tick.
